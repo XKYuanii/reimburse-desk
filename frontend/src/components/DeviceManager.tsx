@@ -1,0 +1,184 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { get, mutate, errorText, type DeviceRecord, type DeviceListResponse } from '../api'
+import { getDesktopRuntimeInfo } from '../desktop/bridge'
+import { copyText, Icon } from '../ui'
+
+export function DeviceManager({ notify }: { notify: (message: string) => void }) {
+  const [port, setPort] = useState<string | null>(null)
+  const [devices, setDevices] = useState<DeviceRecord[] | null>(null)
+  const [lanIps, setLanIps] = useState<string[]>([])
+  const [deviceName, setDeviceName] = useState('我的 iPhone')
+  const [minted, setMinted] = useState<{ device: DeviceRecord; token: string } | null>(null)
+  const [deviceError, setDeviceError] = useState('')
+  const [customBase, setCustomBase] = useState<string | null>(null)
+  const [pairLink, setPairLink] = useState('')
+  const [shortCode, setShortCode] = useState<{ deviceId: string; code: string; expires: number } | null>(null)
+  const [issuing, setIssuing] = useState(false)
+  const [deletingDevices, setDeletingDevices] = useState(false)
+  useEffect(() => {
+    if (!shortCode) return
+    const timer = window.setTimeout(() => setShortCode(null), shortCode.expires * 1000 - Date.now())
+    return () => window.clearTimeout(timer)
+  }, [shortCode])
+  const loadDevices = useCallback(async () => {
+    try {
+      const [res, runtime] = await Promise.all([get<DeviceListResponse>('/devices'), getDesktopRuntimeInfo()])
+      setPort(new URL(runtime.backend_url).port)
+      setDevices(res.devices)
+      setLanIps(res.lan_ips)
+      setDeviceError('')
+    } catch {
+      setDeviceError('无法读取配对设备，请重新加载')
+      setDevices(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadDevices()
+  }, [loadDevices])
+
+  async function createDevice(event: FormEvent) {
+    event.preventDefault()
+    if (!deviceName.trim()) return
+    setDeviceError('')
+    setIssuing(true)
+    try {
+      const res = await (await mutate('/devices', 'POST', { name: deviceName.trim() })).json() as {
+        device: DeviceRecord
+        token: string
+      }
+      setMinted(res)
+      await loadDevices()
+      await generateShortCode(res.device.device_id)
+    } catch (e) {
+      setDeviceError(errorText(e))
+    } finally { setIssuing(false) }
+  }
+
+  async function revoke(id: string) {
+    try {
+      await mutate('/devices/' + encodeURIComponent(id), 'DELETE')
+      setPairLink('')
+      if (shortCode?.deviceId === id) setShortCode(null)
+      if (minted?.device.device_id === id) setMinted(null)
+      await loadDevices()
+      notify('已吊销该设备凭据')
+    } catch (e) {
+      setDeviceError(errorText(e))
+    }
+  }
+
+  async function deleteRevoked(id?: string) {
+    setDeletingDevices(true)
+    setDeviceError('')
+    try {
+      const path = id ? '/devices/' + encodeURIComponent(id) + '/record' : '/devices/revoked'
+      const { deleted } = await (await mutate(path, 'DELETE')).json()
+      await loadDevices()
+      notify(id ? '已删除设备记录' : `已清理 ${deleted} 条已吊销设备记录`)
+    } catch (e) {
+      setDeviceError(errorText(e))
+    } finally { setDeletingDevices(false) }
+  }
+
+  const revokedCount = devices?.filter(d => d.revoked_at).length ?? 0
+  const baseLanUrl = lanIps[0] && port !== null ? 'http://' + lanIps[0] + (port ? ':' + port : '') : ''
+  function dailyAddress() {
+    const base = new URL((customBase ?? baseLanUrl).trim())
+    if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
+      throw new Error('请填写完整的 HTTP 或 HTTPS 服务根地址')
+    }
+    return base.origin + '/capture'
+  }
+  async function generateShortCode(id: string) {
+    setIssuing(true)
+    try {
+      const res = await (await mutate('/devices/' + encodeURIComponent(id) + '/pairing-code?numeric=true', 'POST')).json()
+      setShortCode({ deviceId: id, code: res.code, expires: res.expires_at })
+      setDeviceError('')
+    } catch (e) { setDeviceError(errorText(e)) } finally { setIssuing(false) }
+  }
+  async function copyPairingLink(id: string) {
+    setPairLink('')
+    try {
+      const base = dailyAddress()
+      const result = await (await mutate('/devices/' + encodeURIComponent(id) + '/pairing-code', 'POST')).json()
+      const link = base + '?code=' + encodeURIComponent(result.code)
+      if (await copyText(link)) notify('已复制配对链接，5 分钟内可兑换一次')
+      else { setPairLink(link); notify('请选中并复制配对链接') }
+      setDeviceError('')
+    } catch (e) { setDeviceError(errorText(e)) }
+  }
+
+  if (!devices) return <p className="hint">{deviceError || '正在读取设备…'} <button className="text-button" onClick={() => void loadDevices()}>刷新</button></p>
+  return <section className="card capture-card">
+    <div className="section-head">
+      <div className="heading-icon"><Icon name="shield" size={19} /><h2>设备配对管理</h2></div>
+      {revokedCount > 0 && <button type="button" className="text-button" disabled={deletingDevices}
+        onClick={() => void deleteRevoked()}>清理已吊销（{revokedCount}）</button>}
+    </div>
+    <p className="hint">
+      在电脑的设置中开启局域网访问并重启报销台，让手机连接同一网络后打开下方地址。
+    </p>
+    <div className="pairing-section">
+      <h3>手机日常访问地址</h3>
+      <p className="hint">配对一次后，收藏这个地址或添加到手机主屏幕即可长期访问。地址本身永不过期，电脑 IP 或端口变化时请改用新地址。</p>
+      <div className="token-bar"><input aria-label="手机日常访问地址" type="url" placeholder="http://电脑局域网IP:8000"
+        value={customBase ?? baseLanUrl} onFocus={e => e.target.select()} onChange={e => { setCustomBase(e.target.value); setPairLink('') }} />
+        <button className="btn secondary" onClick={async () => {
+          try {
+            const copied = await copyText(dailyAddress())
+            notify(copied ? '已复制手机日常访问地址' : '请选中地址并手动复制')
+            setDeviceError('')
+          } catch { setDeviceError('请先填写有效的服务根地址') }
+        }}>复制访问地址</button></div>
+    </div>
+    <div className="pairing-section"><h3>手机配对码</h3>
+      <p className="hint">在手机上打开日常访问地址，输入电脑显示的 6 位数字。配对码 10 分钟内可用一次，浏览器授权持续到你吊销设备。</p>
+      {pairLink && <label className="capture-field">配对链接（5 分钟内单次有效）
+        <input readOnly value={pairLink} onFocus={e => e.target.select()} /></label>}
+      <form className="token-bar" onSubmit={createDevice}>
+        <input aria-label="设备名称" value={deviceName} onChange={e => setDeviceName(e.target.value)} placeholder="设备名称，例如：我的 iPhone" maxLength={120} />
+        <button className="btn primary" type="submit" disabled={issuing}>添加设备并生成 6 位配对码</button>
+      </form>
+    </div>
+    {deviceError && <p className="error">{deviceError}</p>}
+    {minted && (
+      <div className="minted-box" role="status">
+        <strong>新设备「{minted.device.name}」设备凭据（请立即复制，刷新后不再显示明文）：</strong>
+        <code>{minted.token}</code>
+        <div className="minted-actions">
+          <button type="button" className="btn secondary" onClick={async () => notify(await copyText(minted.token) ? '已复制设备凭据' : '复制失败，请手动选中')}>
+            复制设备凭据（给快捷指令）
+          </button>
+        </div>
+      </div>
+    )}
+    {devices.length > 0 && (
+      <ul className="queue-list">
+        {devices.map(d => (
+          <li key={d.device_id} className="queue-row">
+            <div>
+              <strong>{d.name}</strong>
+              {shortCode?.deviceId === d.device_id && <output className="pairing-digits" aria-label="6 位配对码">{shortCode.code}</output>}
+              <small>创建：{d.created_at.replace('T', ' ').replace('Z', '')} · 最近活跃：{d.last_seen_at ? d.last_seen_at.replace('T', ' ').replace('Z', '') : '尚未使用'}</small>
+            </div>
+            {d.revoked_at ? (
+              <div className="actions">
+                <span className="badge revoked">已吊销</span>
+                <button type="button" className="text-button danger" disabled={deletingDevices}
+                  aria-label={'删除设备记录：' + d.name} onClick={() => void deleteRevoked(d.device_id)}>删除</button>
+              </div>
+            ) : (
+              <div className="actions">
+                <button type="button" className="btn secondary" disabled={issuing} onClick={() => void generateShortCode(d.device_id)}>生成 6 位配对码</button>
+                <button type="button" className="text-button" onClick={() => void copyPairingLink(d.device_id)}>复制一键配对链接</button>
+                <button type="button" className="text-button danger" onClick={() => void revoke(d.device_id)}>吊销</button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    )}
+  </section>
+}

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "报销台",
+  "mainBinaryName": "报销台",
+  "version": "1.0.0",
+  "identifier": "app.reimburse.desk",
+  "build": {
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeDevCommand": { "script": "npm run dev", "cwd": "../frontend" },
+    "beforeBuildCommand": { "script": "npm run build", "cwd": "../frontend" },
+    "frontendDist": "../frontend/dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main", "title": "报销台", "center": true, "decorations": false,
+      "shadow": true, "resizable": true, "width": 1240, "height": 800,
+      "minWidth": 960, "minHeight": 640, "visible": false, "dragDropEnabled": true
+    }],
+    "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: http://127.0.0.1:*; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*; frame-src 'self' blob:; object-src 'none'" }
+  },
+  "bundle": {
+    "active": true, "targets": ["nsis"],
+    "icon": ["icons/256x256.png", "icons/128x128.png", "icons/32x32.png", "icons/icon.ico"],
+    "useLocalToolsDir": true,
+    "resources": {
+      ".desktop-stage/runtime": "runtime",
+      ".desktop-stage/app": "app",
+      ".desktop-stage/fonts": "fonts",
+      ".desktop-stage/THIRD-PARTY-LICENSES.txt": "THIRD-PARTY-LICENSES.txt",
+      ".desktop-stage/release-manifest.json": "release-manifest.json"
+    },
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese"],
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "compression": "zlib"
+      }
+    }
+  }
+}
+

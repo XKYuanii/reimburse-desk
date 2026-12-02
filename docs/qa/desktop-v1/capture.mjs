@@ -1,0 +1,585 @@
+// node docs/qa/desktop-v1/capture.mjs (after building frontend/dist)
+// Add --empty-states to capture only the desktop empty states, inbox error and appearance.
+// Use --inbox-states for only the off, ready and read-error inbox screenshots.
+// Use --about for the public About screenshot with its workspace path abbreviated.
+import assert from 'node:assert/strict'
+import {spawn} from 'node:child_process'
+import {once} from 'node:events'
+import {copyFile,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises'
+import {basename,dirname,join,resolve} from 'node:path'
+import {createInterface} from 'node:readline'
+import {fileURLToPath} from 'node:url'
+import {setTimeout as delay} from 'node:timers/promises'
+
+const out = dirname(fileURLToPath(import.meta.url))
+const root = await realpath(resolve(out,'../../..'))
+const emptyStatesOnly = process.argv.includes('--empty-states')
+const inboxStatesOnly = process.argv.includes('--inbox-states')
+const aboutOnly = process.argv.includes('--about')
+const focusedRun = emptyStatesOnly || inboxStatesOnly || aboutOnly
+const scratch = await mkdtemp(join(root,'.desktop-v1-'))
+const profile = join(scratch,'browser')
+const workspace = join(scratch,'报销工作区')
+const chromePath = process.env.UI_AUDIT_BROWSER || join(process.env.ProgramFiles,'Google/Chrome/Application/chrome.exe')
+let chrome, server, socket
+const errors = []
+const screenshots = []
+const pending = new Map()
+let sequence = 0
+function cdp(method,params={}) {
+  const id=++sequence
+  return new Promise((resolve,reject)=>{
+    pending.set(id,{resolve,reject})
+    socket.send(JSON.stringify({id,method,params}))
+  })
+}
+async function evaluate(expression) {
+  const r=await cdp('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true})
+  if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description || expression)
+  return r.result.value
+}
+async function wait(test) {
+  for(let n=0;n<120;n++){if(await evaluate('(async()=>Boolean(await ('+test+')))()'))return;await delay(75)}
+  throw Error('Timed out: '+test)
+}
+async function click(selector) {
+  const node='document.querySelector('+JSON.stringify(selector)+')'
+  await wait(node+' && !'+node+'.disabled')
+  await evaluate(node+'.click()')
+}
+// Check the pixels of the actual saved frame: the embedded PDF surface can repaint
+// independently of both the outer page and a separate clipped capture.
+async function captureFrame() {
+  const rect=await evaluate(`(() => {
+    const pdf=document.querySelector('.inline-original iframe')
+    if (!pdf) return null
+    const {x,y,width,height}=pdf.getBoundingClientRect()
+    if (y < 0 || y + height > innerHeight) return null
+    return [Math.ceil(x),Math.ceil(y),Math.floor(width*.85),Math.floor(height*.85)]
+  })()`)
+  for(let attempt=0;attempt<60;attempt++){
+    const {data}=await cdp('Page.captureScreenshot',{format:'png',captureBeyondViewport:false})
+    if(!rect) return data
+    const painted=await evaluate(`(async()=>{
+      const image=new Image();image.src='data:image/png;base64,'+${JSON.stringify(data)};await image.decode()
+      const canvas=document.createElement('canvas');canvas.width=image.width;canvas.height=image.height
+      const ctx=canvas.getContext('2d');ctx.drawImage(image,0,0)
+      const px=ctx.getImageData(...${JSON.stringify(rect)}).data
+      let ink=0,paper=0
+      for(let i=0;i<px.length;i+=4){
+        if(px[i]>95 && px[i]-px[i+1]>35 && px[i+1]-px[i+2]>5) ink++
+        if(px[i]>225 && px[i+1]>220 && px[i+2]>210) paper++
+      }
+      return ink>35 && paper>px.length/12
+    })()`)
+    if(painted) return data
+    await delay(125)
+  }
+  throw Error('发票预览尚未绘制')
+}
+async function shot(filename,width,height) {
+  await evaluate(`(async()=>{
+    await document.fonts.ready
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
+    await Promise.allSettled(document.getAnimations().filter(a=>a.effect.getTiming().iterations!==Infinity).map(a=>a.finished))
+  })()`)
+  const sizes=await evaluate('[innerWidth,innerHeight,document.documentElement.scrollWidth,document.querySelector(".workspace").scrollWidth,document.querySelector(".workspace").clientWidth]')
+  assert.deepEqual(sizes.slice(0,3),[width,height,width]);assert.equal(sizes[3],sizes[4],filename)
+  await writeFile(join(scratch,filename),Buffer.from(await captureFrame(),'base64'))
+  screenshots.push(filename)
+  console.log(filename+'  '+width+'x'+height+'  overflow=0')
+}
+
+// Generate synthetic originals. Only raster pixels and fixed sample text enter the temporary ledger.
+function receipt(kind,title,price,index) {
+  const canvas=document.createElement('canvas')
+  canvas.width=600;canvas.height=400
+  const ctx=canvas.getContext('2d')
+  const invoice=kind==='invoice'
+  ctx.fillStyle=invoice?'#fff9f4':'#fafbf8';ctx.fillRect(0,0,600,400)
+  const ink=invoice?'#985748':'#32624e'
+  function label(text,x,y,px=20,color='#353b37',bold=false){
+    ctx.fillStyle=color;ctx.font=(bold?'600 ':'')+px+'px "Microsoft YaHei UI",sans-serif';ctx.fillText(text,x,y)
+  }
+  ctx.strokeStyle=ink;ctx.lineWidth=2;ctx.strokeRect(18,18,564,364)
+  label(invoice?'电子发票（示例）':kind==='payment'?'支付成功':'订单明细',42,72,34,ink,true)
+  label('示例工作区  /  2026.12',42,109,17)
+  ctx.fillStyle=ink;ctx.fillRect(42,132,516,2)
+  label(title,42,185,27);label('¥ '+(price/100).toFixed(2),42,249,45,ink,true)
+  label(invoice?'价税合计':'交易金额',42,286,19)
+  label('校验样本  '+String(index).padStart(3,'0'),42,351,16)
+  return canvas.toDataURL('image/jpeg',.90).split(',')[1]
+}
+const records=[['会议资料装订',12800],['市内调研交通费',8650],['档案收纳用品',24500],['实验耗材采购',48600],['项目文献印刷',16800]]
+const fixture = String.raw`
+import io, json, os, socket, sys, threading
+from pathlib import Path
+import uvicorn
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+from backend.main import create_app
+from backend.core.models import ExpenseFields, ExpenseAttachment, SourceFile, InvoiceRecord
+root = Path(os.environ["REIMBURSE_DATA"])
+app = create_app(root, listen_lan=False, start_worker=False)
+service = app.state.service
+service.initialize()
+service.lan_addresses = lambda: ['192.0.2.8']
+records = json.loads((root.parent / "records.json").read_text(encoding="utf8"))
+def pdf_image(image):
+    pdf = PdfWriter()
+    page = pdf.add_blank_page(width=600, height=400)
+    picture = DecodedStreamObject()
+    picture.set_data(image)
+    for key, val in {"Type":"/XObject","Subtype":"/Image","ColorSpace":"/DeviceRGB","Filter":"/DCTDecode"}.items():
+        picture[NameObject("/"+key)] = NameObject(val)
+    for key, val in {"BitsPerComponent":8,"Width":600,"Height":400}.items():
+        picture[NameObject("/"+key)] = NumberObject(val)
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"):DictionaryObject({NameObject("/Img"):pdf._add_object(picture)})})
+    content=DecodedStreamObject()
+    content.set_data(b"q 600 0 0 400 0 0 cm /Img Do Q")
+    page[NameObject("/Contents")] = pdf._add_object(content)
+    buf=io.BytesIO();pdf.write(buf);return buf.getvalue()
+def seed():
+    for i, (title, cents) in enumerate(records):
+        day = f"2026-11-{24+max(0,i-1):02d}"
+        item = service.create(ExpenseFields(title=title,claim_amount_cents=cents,expense_date=day,reason="课题项目材料"))
+        roles = ["payment","detail","invoice"] if i % 2 == 0 else ["payment"]
+        for role in roles:
+            image=(root.parent/f"{i}-{role}.jpg").read_bytes()
+            data=pdf_image(image) if role=="invoice" else image
+            ext="pdf" if role=="invoice" else "jpg"
+            digest=service.store.put(service.store.originals,data)
+            name={"payment":"支付回单","invoice":"电子发票","detail":"订单详情"}[role]
+            record=SourceFile(sha256=digest,role=role,format=ext,original_name=f"{title}－{name}.{ext}",
+                item_title=title,merchant="示例采购服务",event_date=day,status="parsed",amount_cents=cents,
+                paid_amount_cents=cents if role=="payment" else None,
+                invoice=InvoiceRecord(invoice_no=f"{i+1:020d}",amount_cents=cents,issue_date=day) if role=="invoice" else None)
+            with service.db.transaction(write=True) as db:
+                db.execute("INSERT INTO sources VALUES (?, ?, ?)",(digest,role,record.model_dump_json()))
+            service.attach(ExpenseAttachment(expense_id=item.id,sha256=digest))
+sock=socket.socket()
+sock.bind(("127.0.0.1",0))
+server=uvicorn.Server(uvicorn.Config(app,log_level="error",access_log=False,proxy_headers=False))
+def stop():
+    for command in sys.stdin:
+        if command.strip() == "seed":
+            seed()
+        elif command.strip() == "lan-on":
+            app.state.listen_lan = True
+        else:
+            break
+    server.should_exit=True
+threading.Thread(target=stop,daemon=True).start()
+print(sock.getsockname()[1],flush=True)
+server.run(sockets=[sock])
+`
+async function capture() {
+  await mkdir(profile)
+  chrome=spawn(chromePath,['--headless=new','--disable-extensions','--disable-background-networking','--no-first-run','--no-default-browser-check',
+    '--no-proxy-server','--host-resolver-rules=MAP capture.test 127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{windowsHide:true,stdio:'ignore'})
+  let port
+  for(let n=0;n<100&&!port;n++){await delay(100);try{port=(await readFile(join(profile,'DevToolsActivePort'),'utf8')).split(/\r?\n/)[0]}catch{}}
+  assert.ok(port,'Chromium startup failed')
+  const targets=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()
+  socket=new WebSocket(targets.find(t=>t.type==='page').webSocketDebuggerUrl);await once(socket,'open')
+  socket.onmessage=({data})=>{
+    const r=JSON.parse(data)
+    if(r.method==='Runtime.exceptionThrown' || r.method==='Runtime.consoleAPICalled' && r.params.type==='error' || r.method==='Log.entryAdded' && r.params.entry.level==='error') errors.push(r.params)
+    const handler=pending.get(r.id);if(!handler)return
+    pending.delete(r.id);if(r.error)handler.reject(Error(r.error.message));else handler.resolve(r.result)
+  }
+  await cdp('Page.enable');await cdp('Runtime.enable');await cdp('Log.enable')
+  await writeFile(join(scratch,'records.json'),JSON.stringify(records))
+  for(const [index,[title,cents]] of records.entries()){
+    for(const role of ['payment','detail','invoice']){
+      const data=await evaluate('('+receipt.toString()+')('+[role,title,cents,index].map(x=>JSON.stringify(x)).join(',')+')')
+      await writeFile(join(scratch,index+'-'+role+'.jpg'),Buffer.from(data,'base64'))
+    }
+  }
+  server=spawn(join(root,'.venv/Scripts/python.exe'),['-B','-u','-c',fixture],{cwd:root,windowsHide:true,
+    env:{...process.env,REIMBURSE_DATA:workspace,PYTHONUTF8:'1'},stdio:['pipe','pipe','inherit']})
+  let backendPort
+  for await(const line of createInterface({input:server.stdout})){backendPort=Number(line);break}
+  assert.ok(backendPort,'Backend startup failed')
+  const origin='http://127.0.0.1:'+backendPort
+  const localApi=async(path,init)=>{const r=await fetch(origin+'/api'+path,init);assert.ok(r.ok,path+' '+r.status);return r.json()}
+  const viewport = (width,height,mobile=false) => cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile})
+  async function go(route,ready) {
+    await cdp('Page.navigate',{url:origin+'/#'+route})
+    await wait(ready)
+    await evaluate('document.fonts.ready.then(()=>new Promise(requestAnimationFrame))')
+  }
+  async function equalEdges(label,selector) {
+    const boxes=await evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(selector)}),e=>{
+      const {top,bottom,height,width}=e.getBoundingClientRect();return {top,bottom,height,width}
+    })`)
+    assert.equal(boxes.length,2,label)
+    const [a,b]=boxes
+    assert.ok(a.height>0 && a.width>0 && b.width>0,label)
+    assert.equal(a.top,b.top,label+' top');assert.equal(a.bottom,b.bottom,label+' bottom')
+    console.log(label+'  top/bottom delta=0px; height='+a.height+'px')
+  }
+  async function toolbar(height) {
+    const heights=await evaluate(`Array.from(document.querySelector('.library-toolbar').children,e=>e.getBoundingClientRect().height)`)
+    assert.ok(heights.length>=3)
+    assert.ok(heights.every(h=>h===height),'toolbar heights: '+heights)
+    console.log('materials toolbar  '+heights.join('/')+'px')
+  }
+  async function change(selector,value) {
+    await evaluate(`(() => {
+      const input=document.querySelector(${JSON.stringify(selector)})
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input),'value').set.call(input,${JSON.stringify(value)})
+      input.dispatchEvent(new Event(input instanceof HTMLSelectElement?'change':'input',{bubbles:true}))
+    })()`)
+  }
+  async function fonts(selector) {
+    await evaluate(`(async()=>{
+      document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:'nearest'})
+      await document.fonts.ready
+      await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
+    })()`)
+    await cdp('DOM.enable');await cdp('CSS.enable')
+    const {root:doc}=await cdp('DOM.getDocument')
+    const {nodeId}=await cdp('DOM.querySelector',{nodeId:doc.nodeId,selector})
+    const {fonts}=await cdp('CSS.getPlatformFontsForNode',{nodeId})
+    const names=fonts.filter(f=>f.glyphCount).map(f=>f.familyName)
+    assert.ok(names.length && !names.some(n=>/simsun|宋体/i.test(n)),selector+' '+names)
+    console.log(selector+'  '+names.join(' / '))
+  }
+  async function sidebarEdge(panel) {
+    const edges=await evaluate(`[document.querySelector('${panel}'),document.querySelector('.engine-card')].map(e=>e.getBoundingClientRect().bottom)`)
+    assert.equal(edges[0],edges[1],panel+' bottom '+edges)
+    assert.equal(await evaluate('innerHeight')-edges[0],12,panel+' bottom inset')
+    console.log(panel+' / sidebar bottom delta=0px; inset=12px')
+  }
+  async function clearMaterialFilter() {
+    await change('[aria-label="搜索材料"]','无匹配材料')
+    await wait('document.querySelector(".library-empty button")')
+    await click('.library-empty button')
+    await wait('document.querySelectorAll(".library-row").length===11')
+  }
+  async function appearance() {
+    await go('settings?tab=appearance','document.querySelector(".theme-fields:not([disabled]) .preset[aria-pressed=true]")')
+    assert.ok(await evaluate('document.querySelector("[data-choice=custom] .mini-window svg") !== null'))
+    await shot('theme-settings.png',1240,800)
+  }
+  async function seedLongList() {
+    for(let i=0;i<24;i++){
+      await localApi('/expenses',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'差旅核对 '+(i+1),claim_amount_cents:1000+i})})
+    }
+  }
+  const setLan=listen_lan=>localApi('/settings',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({desktop:{listen_lan}})})
+  const focusInbox=()=>evaluate("window.dispatchEvent(new Event('focus'))")
+  const status=message=>wait('document.querySelector(".inbox-status")?.textContent.includes('+JSON.stringify(message)+')')
+  const inboxEmptyText=()=>evaluate('document.querySelector(".inbox-panel .empty-state p")?.textContent')
+  const beforePairing='手机完成配对后，上传的材料会显示在这里。'
+  const afterPairing='手机上传的材料会自动显示在这里。'
+  const inboxPanelTop=()=>evaluate('document.querySelector(".inbox-panel").getBoundingClientRect().top')
+  async function inboxStateShot(name,offTop) {
+    const top=await inboxPanelTop()
+    assert.equal(top,offTop,name+' panel top vs inbox-off')
+    console.log(name+' top='+top+'px, inbox-off top='+offTop+'px')
+    if (!inboxStatesOnly || name==='inbox-ready' || name==='inbox-error') await shot(name+'.png',1240,800)
+  }
+  async function inboxOff() {
+    await go('inbox','document.querySelector(".inbox-status a")?.textContent==="前往开启"')
+    await sidebarEdge('.inbox-panel')
+    assert.equal(await evaluate('document.querySelector(".inbox-panel .empty-state strong")?.textContent'),'暂无手机来件')
+    assert.equal(await inboxEmptyText(),beforePairing)
+    assert.equal(await evaluate('getComputedStyle(document.querySelector(".inbox-panel>.section-head")).borderBottomWidth'),'1px')
+    await shot('inbox-off.png',1240,800)
+    assert.equal(await evaluate('document.querySelectorAll(".capture-controls,.capture-settings-link").length'),0)
+    return inboxPanelTop()
+  }
+  async function pairedInbox(offTop) {
+    await setLan(true)
+    if (!emptyStatesOnly) {
+      await focusInbox();await status('局域网接收已保存，重启后生效')
+      assert.equal(await evaluate('document.querySelector(".inbox-status a")'),null)
+      assert.equal(await inboxEmptyText(),beforePairing)
+      await inboxStateShot('inbox-restart',offTop)
+    }
+    server.stdin.write('lan-on\n')
+    await wait("fetch('/api/settings/runtime').then(r=>r.json()).then(r=>r.listen_lan)")
+    if (!emptyStatesOnly) {
+      await focusInbox();await status('配对手机')
+      assert.equal(await inboxEmptyText(),beforePairing)
+      await inboxStateShot('inbox-pair',offTop)
+    }
+    const device=await localApi('/devices',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'快照测试设备'})})
+    if (!emptyStatesOnly) {
+      await focusInbox();await status('继续配对')
+      assert.equal(await inboxEmptyText(),beforePairing)
+      await inboxStateShot('inbox-continue',offTop)
+    }
+    await localApi('/expenses',{headers:{'X-Device-Token':device.token}})
+    await focusInbox();await status('局域网接收已开启')
+    assert.equal(await evaluate('document.querySelector(".inbox-status a")'),null)
+    assert.equal(await evaluate('document.querySelector(".inbox-address").textContent'),'http://192.0.2.8:'+backendPort+'/capture')
+    assert.equal(await inboxEmptyText(),afterPairing)
+    await inboxStateShot('inbox-ready',offTop)
+    return device
+  }
+  async function inboxReadError(offTop) {
+    // Fail the next scheduled list read after the successful empty response.
+    await evaluate(`(() => {
+      const fetch=window.fetch
+      window.fetch=(url,init)=>url==='/api/captures?origin=device'
+        ? Promise.reject(new TypeError('Failed to fetch')) : fetch(url,init)
+      window.restoreInboxFetch=()=>{window.fetch=fetch;delete window.restoreInboxFetch}
+    })()`)
+    try {
+      await wait('document.querySelector(".inbox-status button")?.textContent==="重试"')
+      await status('无法连接本地服务，请检查连接后重试')
+      assert.equal(await evaluate('document.querySelector(".inbox-panel .empty-state strong")?.textContent'),'暂时无法读取收件')
+      assert.equal(await evaluate('document.querySelectorAll(".inbox-panel :is(p,button,a),.inbox-status span,.inbox-status a").length'),0)
+      await inboxStateShot('inbox-error',offTop)
+    } finally {
+      await evaluate('window.restoreInboxFetch()')
+    }
+    await click('.inbox-status button')
+    await status('局域网接收已开启')
+    assert.equal(await inboxEmptyText(),afterPairing)
+  }
+  async function about() {
+    await go('settings?tab=about','document.querySelector(".data-path")?.textContent.endsWith("报销工作区")')
+    assert.equal(await evaluate('document.querySelector(".data-path").textContent'),workspace)
+    await fonts('.data-path')
+    await evaluate(`document.querySelector(".data-path").textContent = ${JSON.stringify('…\\' + basename(workspace))}`)
+    await shot('settings-about.png',1240,800)
+  }
+  const boardCards='.workbench>.board-list,.workbench>.review-pane'
+  await viewport(1240,800)
+  await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'light'}]})
+  if (aboutOnly) return about()
+  await go('board','document.querySelector(".board-list .empty-state") && document.querySelector(".review-empty")')
+  if (!inboxStatesOnly) {
+    assert.equal(await evaluate('document.querySelector(".board-list .empty-state strong")?.textContent'),'暂无报销事项')
+    assert.equal(await evaluate('document.querySelector(".board-list .empty-state p")?.textContent'),'拖入报销材料可自动创建草稿，也可点击「新建事项」。')
+    assert.equal(await evaluate('document.querySelectorAll(".board-list :is(table,.table-foot,.list-tools,.export),.workspace-path").length'),0)
+    await sidebarEdge('.board-list')
+    await equalEdges('board empty',boardCards)
+    await shot('board-empty.png',1240,800)
+    await go('materials','document.querySelector(".library-empty strong")?.textContent==="暂无材料"')
+    assert.equal(await evaluate('document.querySelector(".library-empty p")?.textContent'),'拖入或选择 PDF、OFD、XML 或图片后，可在这里查看原件。')
+    assert.ok(await evaluate('document.querySelector(".library-empty").getBoundingClientRect().height>=180'))
+    await toolbar(34)
+    await sidebarEdge('.library')
+    await shot('materials-empty.png',1240,800)
+  }
+  if (!focusedRun) {
+    await viewport(390,844,true)
+    await toolbar(44)
+    assert.ok(await evaluate('document.documentElement.scrollWidth===innerWidth'))
+    await viewport(1240,800)
+  }
+
+  server.stdin.write('seed\n')
+  await wait(`fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.length===${records.length})`)
+  // The final original is attached after its expense is created.
+  await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length===11)")
+  if (focusedRun) {
+    if (!inboxStatesOnly) {
+      await appearance()
+      await go('materials','document.querySelectorAll(".library-row").length===11')
+      await clearMaterialFilter()
+    }
+    await seedLongList()
+    const offTop=await inboxOff()
+    await pairedInbox(offTop)
+    await inboxReadError(offTop)
+    return
+  }
+  await go('board','document.querySelector(".inline-original img")?.naturalWidth && document.querySelector(".inline-original iframe")')
+  await sidebarEdge('.board-list')
+  await equalEdges('board populated',boardCards)
+  await shot('warm-craft-light.png',1240,800)
+  await click('[aria-label="切换明暗"]')
+  await wait('document.documentElement.dataset.mode==="dark"')
+  await shot('warm-craft-dark.png',1240,800)
+  await click('[aria-label="切换明暗"]')
+  await wait('document.documentElement.dataset.mode==="light"')
+  await click('.bundle-card summary')
+  await wait('document.querySelector(".bundle-card[open] .bundle-compare")')
+  await equalEdges('board expanded suggestion',boardCards)
+  await shot('board-suggestion.png',1240,800)
+  await click('.bundle-card summary')
+  await wait('document.querySelector(".workspace").dataset.layout==="fit"')
+  await change('[aria-label="搜索事项"]',records.at(-1)[0])
+  await wait('document.querySelectorAll(".expense-table tbody tr").length===1')
+  await equalEdges('board one visible item',boardCards)
+  await click('.expense-table tbody input')
+  await change('[aria-label="搜索事项"]','无匹配事项')
+  await wait('document.querySelector(".board-list .empty-state button") && document.querySelector(".table-foot b")?.textContent==="1"')
+  await click('.board-list .empty-state button')
+  await wait('document.querySelectorAll(".expense-table tbody tr").length===5')
+  await evaluate('window.dispatchEvent(new KeyboardEvent("keydown",{ctrlKey:true,key:"k",bubbles:true}))')
+  await wait('document.activeElement===document.querySelector(".command-search input") && !!document.activeElement.closest("dialog")')
+  await change('.command-search input','导出')
+  assert.equal(await evaluate('document.querySelector(".command-results button span")?.textContent'),'导出所选')
+  await change('.command-search input','00000000000000000005')
+  await click('.command-results button')
+  await wait('document.querySelectorAll(".library-row").length===1 && document.querySelector(".library-row .number")?.textContent==="00000000000000000005"')
+  await click('.library-row input[type=checkbox]')
+  await toolbar(34)
+  await clearMaterialFilter()
+
+  const [expense]=await localApi('/expenses')
+  await go('expense/'+expense.id,'document.querySelector(".detail-workbench .evidence-grid")')
+  assert.equal(await evaluate('document.querySelectorAll(".detail-workbench .review-heading").length'),0)
+  await click('.more-actions')
+  await wait('document.querySelector(".expense-menu:popover-open")')
+  await click('.more-actions')
+  await go('settings/phone','document.querySelector(".setting-tabs button[aria-pressed=true]")?.textContent==="手机与网络" && document.querySelector(".capture-card")')
+  await shot('settings-network.png',1240,800)
+  await about()
+  await go('settings?tab=backup','document.querySelector(".restore-guide")')
+  await click('.restore-guide summary')
+  await fonts('.restore-command code')
+  await shot('settings-backup.png',1240,800)
+  await go('settings?tab=models','document.querySelectorAll(".model-card").length===2')
+  await equalEdges('model cards','.settings-grid>.model-card')
+  await shot('settings-models.png',1240,800)
+  await click('.model-card .disclosure')
+  await equalEdges('model cards expanded','.settings-grid>.model-card')
+  await viewport(1024,768)
+  await equalEdges('1024px model cards','.settings-grid>.model-card')
+  await shot('settings-models-1024.png',1024,768)
+  await viewport(1240,800)
+  await appearance()
+
+  const fixed=['warm-craft','custom','slate-mist','graphite-gray']
+  const cardOrder=()=>evaluate('Array.from(document.querySelectorAll(".recent-presets button"),e=>e.dataset.choice)')
+  assert.deepEqual(await cardOrder(),fixed)
+  await click('.theme-head button')
+  assert.equal(await evaluate('document.querySelectorAll(".theme-picker .preset").length'),5)
+  await click('.theme-picker [data-choice=anon-sakura]')
+  await wait('document.querySelector(".theme-head button").textContent==="当前：千早爱音"')
+  assert.deepEqual(await cardOrder(),fixed)
+  assert.equal(await evaluate('document.querySelectorAll(".recent-presets [aria-pressed=true],.title-brand img").length'),0)
+  assert.ok(await evaluate('document.querySelector(".title-brand svg").getBoundingClientRect().width===20 && !!document.querySelector(".app-icon-row img")'))
+  await shot('theme-member.png',1240,800)
+  await click('.recent-presets [data-choice=warm-craft]')
+
+  await seedLongList()
+  await go('board','document.querySelectorAll(".board-rows tbody tr").length===29')
+  await equalEdges('board long list',boardCards)
+  assert.ok(await evaluate('document.querySelector(".board-rows").scrollHeight>document.querySelector(".board-rows").clientHeight'))
+  await viewport(1024,768)
+  await equalEdges('board at 1024px',boardCards)
+  await viewport(960,640)
+  await wait('document.querySelector(".workspace").dataset.layout==="flow" && !document.querySelector(".workbench .review-pane")')
+  assert.ok(await evaluate('document.querySelector(".workspace").scrollHeight>document.querySelector(".workspace").clientHeight'))
+  await shot('board-960.png',960,640)
+  const overhead=await evaluate('document.querySelector(".workbench").getBoundingClientRect().top+12')
+  await evaluate(`window.layoutChanges=[];new MutationObserver(rows=>layoutChanges.push(...rows.map(r=>r.oldValue))).observe(document.querySelector('.workspace'),{attributes:true,attributeOldValue:true,attributeFilter:['data-layout']})`)
+  for(const [available,mode] of [[380,'flow'],[401,'fit'],[380,'fit'],[359,'flow']]){
+    await viewport(960,Math.ceil(overhead)+available)
+    await evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
+    assert.equal(await evaluate('document.querySelector(".workspace").dataset.layout'),mode,'available '+available)
+  }
+  assert.deepEqual(await evaluate('layoutChanges'),['flow','fit'])
+  console.log('layout hysteresis: 380 flow / 401 fit / 380 fit / 359 flow; 2 transitions')
+  await viewport(1240,800)
+  const offTop=await inboxOff()
+  function pasteSamples(selector) {
+    return evaluate(`(() => {
+      const target=document.querySelector(${JSON.stringify(selector)})
+      const paste=data=>target.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}))
+      const text=new DataTransfer();text.setData('text/plain','手机快传')
+      const image=new DataTransfer();image.items.add(new File(['sample'],'sample.png',{type:'image/png'}))
+      const fileAccepted=paste(image)
+      image.setData('text/html','<img alt="图片">')
+      return [paste(text),fileAccepted,paste(image)]
+    })()`)
+  }
+  await click('.command-trigger')
+  assert.deepEqual(await pasteSamples('.command-search input'),[true,true,true])
+  assert.equal(await evaluate('!!document.querySelector(".toast")'),false)
+  await change('.command-search input','打开手机快传')
+  await click('.command-results button')
+  assert.deepEqual(await pasteSamples('body'),[true,false,false])
+  await wait('document.querySelector(".toast")?.textContent.includes("手机收件页仅接收手机上传")')
+  await click('.toast .icon-button')
+  assert.ok(await evaluate(`(() => {
+    const files=new DataTransfer();files.items.add(new File(['sample'],'sample.pdf'))
+    return !document.body.dispatchEvent(new DragEvent('drop',{dataTransfer:files,bubbles:true,cancelable:true}))
+  })()`))
+  await wait('document.querySelector(".toast")?.textContent.includes("手机收件页仅接收手机上传")')
+  await click('.toast .icon-button')
+  const device=await pairedInbox(offTop)
+  await inboxReadError(offTop)
+  await setLan(false);await focusInbox();await status('重启后停止接收')
+  await setLan(true);await focusInbox();await wait('!document.querySelector(".inbox-status").textContent.includes("重启后停止接收")')
+
+  // Drive the real frontend Tauri subscription in Chromium. Only the native IPC boundary is simulated.
+  const health=await localApi('/health')
+  const identity=await localApi('/health',{headers:{'X-Reimburse-Workspace':health.workspace_id}})
+  await go('materials','document.querySelector(".library-toolbar")')
+  await evaluate(`(() => {
+    const callbacks=new Map(), events=new Map();let id=0
+    window.isTauri=true
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:(event,id)=>events.get(event)?.delete(id)}
+    window.__TAURI_INTERNALS__={
+      metadata:{currentWindow:{label:'main'}},
+      transformCallback:fn=>{callbacks.set(++id,fn);return id},
+      invoke:async(cmd,args)=>{
+        if(cmd==='plugin:event|listen'){
+          if(!events.has(args.event))events.set(args.event,new Set())
+          events.get(args.event).add(args.handler);return args.handler
+        }
+        if(cmd==='plugin:window|is_visible')return true
+        if(cmd==='get_desktop_runtime_info')return ${JSON.stringify({backend_url:origin,workspace_id:identity.workspace_id,instance_token:identity.instance_token})}
+      }
+    }
+    window.emitVisible=value=>{const name='desktop-window-visible';for(const id of events.get(name)||[])callbacks.get(id)({event:name,id,payload:value})}
+  })()`)
+  const polls=[]
+  await cdp('Network.enable')
+  socket.addEventListener('message',({data})=>{
+    const event=JSON.parse(data)
+    if(event.method==='Network.requestWillBeSent' && event.params.request.url===origin+'/api/captures?origin=device')polls.push(event.params.timestamp)
+  })
+  await go('inbox','document.querySelector(".inbox-panel .empty-state") && document.querySelector(".inbox-status .inbox-address")')
+  const form=new FormData()
+  form.set('capture_id','qa-first-device')
+  // A fresh original queues recognition and switches the inbox to its faster polling interval.
+  form.set('file',new Blob([await readFile(join(scratch,'1-detail.jpg'))],{type:'image/jpeg'}),'手机收件样本.jpg')
+  await localApi('/capture',{method:'POST',headers:{'X-Device-Token':device.token},body:form})
+  await wait('document.querySelector(".inbox-row a")?.textContent==="手机收件样本.jpg"')
+  assert.equal(await evaluate('getComputedStyle(document.querySelector(".inbox-row")).borderTopWidth'),'0px')
+  await shot('inbox-received.png',1240,800)
+  const nextPoll=async count=>{for(let i=0;i<90 && polls.length<count;i++)await delay(80);assert.ok(polls.length>=count)}
+  await nextPoll(3)
+  const [idle,working]=[polls[1]-polls[0],polls[2]-polls[1]]
+  assert.ok(idle>=4.8 && idle<7 && working>=1.4 && working<3,'poll intervals '+[idle,working])
+  await evaluate('emitVisible(false);window.dispatchEvent(new Event("focus"))')
+  const hidden=polls.length
+  await delay(5400)
+  assert.equal(polls.length,hidden)
+  await evaluate('emitVisible(true)')
+  await delay(400)
+  assert.equal(polls.length,hidden+1)
+  console.log('desktop-window-visible IPC: hidden 5400ms, 0 polls; restored 400ms, 1 poll; idle/active='+[idle,working].map(n=>n.toFixed(2)).join('/')+'s')
+  const {code}=await localApi('/devices/'+device.device.device_id+'/pairing-code',{method:'POST'})
+  await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+  await cdp('Page.navigate',{url:'http://capture.test:'+backendPort+'/capture?code='+encodeURIComponent(code)})
+  await wait('document.querySelector(".capture-controls") && !location.search && !document.querySelector(".capture-actions .secondary")?.disabled')
+  assert.ok(await evaluate('!document.querySelector(".sidebar").getClientRects().length && !document.querySelector(".titlebar").getClientRects().length'))
+  assert.equal(await evaluate('[...document.querySelectorAll("main input,main select,main textarea")].filter(e=>e.getClientRects().length && parseFloat(getComputedStyle(e).fontSize)<16).length'),0)
+  assert.equal(await evaluate('[...document.querySelectorAll("main button,main input,main select,main a,main summary")].filter(e=>{const r=e.getBoundingClientRect();return r.width && (r.height<44 || r.width<44)}).length'),0)
+  await shot('capture-390.png',390,844)
+}
+try {
+  await capture()
+  assert.deepEqual(errors,[])
+  for (const filename of screenshots) await copyFile(join(scratch,filename),join(out,filename))
+  console.log(screenshots.length+' screenshots; console errors=0'+(focusedRun?'':'; mobile controls >=44px; mobile fields >=16px'))
+} finally {
+  if(server && server.exitCode===null){const stopped=once(server,'exit');server.stdin.end('\n');await stopped}
+  if(socket?.readyState===WebSocket.OPEN){socket.send(JSON.stringify({id:++sequence,method:'Browser.close'}));await delay(300);socket.close()}
+  if(chrome && chrome.exitCode===null){const stopped=once(chrome,'exit');chrome.kill();await stopped}
+  const checked=await realpath(scratch)
+  assert.equal(dirname(checked),root);assert.match(basename(checked),/^\.desktop-v1-/)
+  await rm(checked,{recursive:true,force:true,maxRetries:8,retryDelay:200})
+}

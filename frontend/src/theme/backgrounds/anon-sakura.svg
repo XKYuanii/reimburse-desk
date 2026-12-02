@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 720" fill="none">
+<metadata>SPDX-License-Identifier: MIT
+MIT License
+
+Copyright (c) 2026 reimburse-desk contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</metadata>
+<defs>
+  <radialGradient id="blush"><stop stop-color="#e4a0b5" stop-opacity=".65"/><stop offset=".6" stop-color="#e5a5bc" stop-opacity=".36"/><stop offset="1" stop-color="#f5cbd5" stop-opacity="0"/></radialGradient>
+  <path id="petal" d="M0 0Q-24-5-18-25l9 4 4-8Q11-18 0 0Z"/>
+  <path id="note" d="M0 0v-30q10 8 7 14M0 0c-1 8-15 9-15 3s9-10 15-7" fill="none" stroke-linejoin="round" stroke-width="2.5"/>
+</defs>
+<circle cx="290" cy="281" r="190" fill="url(#blush)"/>
+<g fill="none" stroke="#c37a94">
+  <circle cx="290" cy="281" r="109" stroke-dasharray="154 61 8 72" transform="rotate(-28 290 281)"/>
+  <path d="M-40 536C86 555 120 290 272 379S432 518 567 241M-40 550C93 561 125 308 274 395S441 526 570 261"/>
+</g>
+<g fill="#d58aa3"><use href="#petal" transform="translate(176 232) rotate(40)"/><use href="#petal" transform="translate(306 147) rotate(120) scale(.65)"/>
+  <use href="#petal" transform="translate(348 330) rotate(-50) scale(.8)"/><use href="#petal" transform="translate(160 546) rotate(92) scale(.65)"/></g>
+<g stroke="#b86384"><use href="#note" transform="translate(205 363) rotate(-11)"/><use href="#note" transform="translate(363 435) scale(.68)"/></g>
+<g fill="#d898a9"><circle cx="127" cy="292" r="3"/><circle cx="364" cy="240" r="2"/><circle cx="263" cy="524" r="3"/></g>
+</svg>

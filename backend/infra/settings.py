@@ -1,0 +1,186 @@
+"""Machine-local preferences. settings.json contains a secret and must stay user-private."""
+import csv
+import ipaddress
+import os
+from pathlib import Path
+import re
+import subprocess
+from tempfile import NamedTemporaryFile
+from threading import RLock
+from urllib.parse import urlsplit
+
+from pydantic import ConfigDict, Field, ValidationError, ValidationInfo, field_validator, model_validator
+
+from backend.core.models import Model
+
+
+class StrictSettings(Model):
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
+
+
+class EndpointChanged(ValueError):
+    pass
+
+
+class DesktopSettings(StrictSettings):
+    listen_lan: bool = False
+    port: int = Field(default=8000, ge=1, le=65535)
+
+
+def public_address(host):
+    ip = ipaddress.ip_address(host)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+class ModelEndpoint(StrictSettings):
+    enabled: bool = False
+    base_url: str = Field(default="", max_length=2048)
+    model: str = Field(default="", max_length=256)
+    api_key: str = Field(default="", max_length=4096, repr=False)
+    timeout_seconds: int = Field(default=30, ge=1, le=120)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_url(cls, value, info: ValidationInfo):
+        if not value:
+            return value
+        if any(ord(c) < 33 or ord(c) > 126 for c in value) or any(c in value for c in "\\?#%"):
+            raise ValueError("端点包含非法字符")
+        url = urlsplit(value)
+        host = url.hostname
+        legacy = cls is LLMSettings and (info.context or {}).get("read_legacy")
+        if url.scheme != "https" and not (url.scheme == "http" and legacy):
+            raise ValueError("远端服务仅支持 HTTPS，请将端点升级为 https://")
+        if (not host or url.username is not None
+                or url.password is not None or url.port == 0):
+            raise ValueError("端点须为无凭据的 HTTPS URL")
+        try:
+            public = public_address(host)
+        except ValueError:
+            public = bool(re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*", host, re.I))
+            public &= not host.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+        if not public:
+            raise ValueError("端点须使用公网域名或地址")
+        return value.rstrip("/")
+
+    @field_validator("api_key")
+    @classmethod
+    def header_safe(cls, value):
+        if any(ord(c) < 33 or ord(c) > 126 for c in value):
+            raise ValueError("密钥格式无效")
+        return value
+
+    @model_validator(mode="after")
+    def configured(self):
+        if self.enabled and not (self.base_url and self.model.strip()):
+            raise ValueError("启用大模型需要端点和模型名")
+        return self
+
+
+class LLMSettings(ModelEndpoint):
+    send_payment_images: bool = False
+    send_detail_images: bool = True
+    send_invoice_images: bool = False
+
+
+class TextLLMSettings(ModelEndpoint):
+    monthly_max_calls: int = Field(default=200, ge=0, le=100000)
+    max_input_chars: int = Field(default=4000, ge=1, le=32000)
+
+
+class Settings(StrictSettings):
+    desktop: DesktopSettings = DesktopSettings()
+    llm: LLMSettings = LLMSettings()
+    text_llm: TextLLMSettings = TextLLMSettings()
+
+    def client_patch(self, changes):
+        changes = dict(changes)
+        for group in ("llm", "text_llm"):
+            if isinstance(changes.get(group), dict):
+                patch = changes[group] = dict(changes[group])
+                if "expected_base_url" in patch or "api_key" in patch:
+                    expected = patch.pop("expected_base_url", patch.get("base_url"))
+                    if expected != getattr(self, group).base_url:
+                        raise EndpointChanged("模型端点已变更或尚未确认，请刷新设置并重新输入密钥")
+        return self.patched(changes)
+
+    def public(self):
+        view = self.model_dump(exclude={"llm": {"api_key"}, "text_llm": {"api_key"}})
+        view["text_llm"]["has_api_key"] = bool(self.text_llm.api_key)
+        key = self.llm.api_key
+        view["llm"].update(has_api_key=bool(key), api_key_mask=("****" + (key[-4:] if len(key) > 4 else "")) if key else "")
+        return view
+
+    def patched(self, changes):
+        if not isinstance(changes, dict) or changes.keys() - {"desktop", "llm", "text_llm"}:
+            raise ValueError("设置字段无效")
+        values = self.model_dump()
+        for group, updates in changes.items():
+            if not isinstance(updates, dict):
+                raise ValueError("设置分组无效")
+            values[group].update(updates)
+            if group in ("llm", "text_llm"):
+                url = values[group]["base_url"]
+                moved = isinstance(url, str) and url.rstrip("/") != getattr(self, group).base_url
+                if (moved and "api_key" not in updates) or values[group]["api_key"] is None:
+                    values[group]["api_key"] = ""
+        try:
+            # A disabled, untouched vision endpoint can remain on disk until its
+            # owner edits it. Editing or testing that group always requires HTTPS.
+            preserve_legacy = "llm" not in changes and not self.llm.enabled
+            return Settings.model_validate(values, context={"read_legacy": preserve_legacy})
+        except ValidationError as exc:
+            # Never echo submitted values (including keys) in API errors.
+            message = exc.errors(include_input=False, include_context=False)[0]["msg"]
+            raise ValueError(f"设置无效：{message}") from None
+
+
+def _restrict_file(path: Path):
+    # mkstemp uses mode 0600 on POSIX. Windows chmod cannot set a DACL.
+    if os.name == "nt":
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        options = dict(check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        row = subprocess.run([system / "whoami.exe", "/user", "/fo", "csv", "/nh"], **options).stdout
+        sid = next(csv.reader([row.decode("ascii", errors="replace").strip()]))[-1]
+        if not re.fullmatch(r"S-1-(?:[0-9]+-)+[0-9]+", sid):
+            raise OSError("无法获取当前用户 SID")
+        subprocess.run([system / "icacls.exe", path, "/inheritance:r", "/grant:r", f"*{sid}:F"], **options)
+
+
+class SettingsStore:
+    def __init__(self, root: Path):
+        self.path = root / "settings.json"
+        self.lock = RLock()
+
+    def load(self):
+        try:
+            # Expose the old address for repair. Writes and the network boundary
+            # separately enforce HTTPS, including when given this loaded object.
+            return Settings.model_validate_json(self.path.read_bytes(), context={"read_legacy": True})
+        except FileNotFoundError:
+            return Settings()
+        except ValidationError:
+            raise ValueError("settings.json 无效，请检查本地配置") from None
+
+    def save(self, settings):
+        with self.lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
+                path = Path(tmp.name)
+            try:
+                _restrict_file(path)
+                with path.open("wb") as stream:
+                    stream.write(settings.model_dump_json(indent=2).encode("utf-8"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(path, self.path)
+            finally:
+                path.unlink(missing_ok=True)
+
+    def update(self, changes):
+        with self.lock:
+            updated = self.load().patched(changes)
+            self.save(updated)
+            return updated

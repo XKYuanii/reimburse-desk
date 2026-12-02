@@ -1,0 +1,32 @@
+{
+  "identifier": "desktop-main",
+  "description": "本机主窗口操作与原生文件拖放通知",
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "windows"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:window:allow-is-visible",
+    "core:event:allow-unlisten",
+    "allow-minimize-window",
+    "allow-toggle-maximize",
+    "allow-is-maximized",
+    "allow-hide-to-tray",
+    "allow-quit-app",
+    "allow-start-window-drag",
+    "allow-get-desktop-runtime-info",
+    "allow-open-data-dir",
+    "allow-reveal-path-in-explorer",
+    "allow-pick-import-files",
+    "allow-pick-theme-image",
+    "allow-read-selected-file",
+    "allow-save-export-file",
+    "allow-get-autostart",
+    "allow-set-autostart",
+    "allow-set-app-icon",
+    "allow-reset-app-icon"
+  ]
+}

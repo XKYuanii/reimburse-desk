@@ -1,0 +1,34 @@
+name: 问题反馈
+description: 报告可复现的故障或界面异常。
+body:
+  - type: markdown
+    attributes:
+      value: 请使用合成数据。向公开 Issue 附加截图或日志前，请移除票据、姓名、路径和凭据。
+  - type: input
+    id: version
+    attributes:
+      label: 版本与环境
+      description: 填写报销台版本、Windows 版本和安装形式。手机问题请附 iOS 与浏览器版本。
+      placeholder: v1.0.0，Windows 11，便携版
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 从打开的页面开始，按顺序描述操作和所需设置。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 如有错误提示，请附脱敏后的原文。
+    validations:
+      required: true

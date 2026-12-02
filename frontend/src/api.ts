@@ -1,0 +1,305 @@
+import { getDesktopRuntimeInfo, isDesktop, localWorkspace, saveExportFile } from './desktop/bridge'
+
+export const roleNames = {
+  payment: '支付记录', invoice: '发票', detail: '订单详情', itinerary: '行程单', other: '其他材料',
+} as const
+export type Role = keyof typeof roleNames
+export const categoryNames = { general: '一般报销', transport: '交通费' }
+export type Category = keyof typeof categoryNames
+export interface TextModelSettings {
+  enabled: boolean
+  base_url: string
+  model: string
+  timeout_seconds: number
+  monthly_max_calls: number
+  max_input_chars: number
+  has_api_key: boolean
+  usage: { month: string; calls: number; cache_hits: number; successes: number; failures: number; estimated_tokens: number }
+}
+export type Mode = 'overlay' | 'appendix'
+export const modeNames = { overlay: '叠加', appendix: '附页' }
+export const parseNames = {
+  parsed: '已解析', unrecognized: '待人工核对', failed: '识别失败', encrypted: '文件已加密', invalid: '格式异常', limited: '超出解析范围',
+}
+export type GroupMode = 'none' | 'new' | 'recent' | 'expense' | 'auto'
+export const groupModeNames: Record<GroupMode, string> = {
+  auto: '逐件自动草稿', new: '新建一笔', recent: '追加到最近一笔', expense: '指定事项', none: '仅入材料库',
+}
+export type JobStatus = 'queued' | 'running' | 'done' | 'failed'
+export const jobStatusNames: Record<JobStatus, string> = {
+  queued: '排队识别中', running: '识别中', done: '已完成识别', failed: '识别失败',
+}
+export interface DeviceRecord {
+  device_id: string
+  name: string
+  created_at: string
+  last_seen_at: string | null
+  revoked_at: string | null
+}
+export interface DeviceListResponse {
+  devices: DeviceRecord[]
+  lan_ips: string[]
+}
+export interface CaptureReceipt {
+  capture_id: string
+  sha256: string
+  size_bytes: number
+  original_name: string
+  format: string
+  received_at: string
+  group_mode: GroupMode
+  expense_id: string | null
+  job_status: JobStatus
+  job_error: string | null
+  deduplicated: boolean
+  file_reused: boolean
+}
+
+export interface SourceFile {
+  sha256: string
+  original_name: string
+  format: string
+  role: Role
+  merchant: string | null
+  item_title: string | null
+  order_no: string | null
+  paid_amount_cents: number | null
+  list_amount_cents: number | null
+  discount_amount_cents: number | null
+  manually_verified: boolean
+  role_review_required: boolean
+  role_source?: 'filename' | 'llm' | null
+  ocr_error: string | null
+  llm_error?: string | null
+  text_llm_notice?: string | null
+  status: keyof typeof parseNames
+  amount_cents: number | null
+  event_date: string | null
+  invoice: { invoice_no: string; amount_cents: number; issue_date: string | null } | null
+}
+export interface ExpenseFields {
+  title: string
+  category: Category
+  claim_amount_cents: number
+  expense_date: string | null
+  reason: string
+}
+export interface Copy { sha256: string; mode: Mode }
+export interface Attachment {
+  expense_id: string
+  sha256: string
+  allocation_cents: number | null
+  derived: Copy | null
+}
+export interface Transaction {
+  id: string
+  expense_id: string
+  source_hashes: string[]
+  title: string
+  merchant: string | null
+  date: string | null
+  roles: Role[]
+  paid_cents: number | null
+  original_paid_cents: number | null
+  invoice_cents: number | null
+}
+export interface BundleSuggestion {
+  id: string; kind: 'bind' | 'combine'; left: Transaction; right: Transaction
+  left_transactions: Transaction[]; right_transactions: Transaction[]
+}
+export interface Expense extends ExpenseFields {
+  transactions: Transaction[]
+  excel_project?: string
+  sealed: boolean
+  title_locked: boolean
+  category_locked: boolean
+  reason_locked: boolean
+  id: string
+  amount_source: 'manual' | 'payment' | 'estimated' | 'pending'
+  auto_created: boolean
+  amount_locked: boolean
+  confirmed_amount_cents: number | null
+  manual_amount_cents: number | null
+  payment_state: 'missing' | 'review' | 'confirmed'
+  payment_warning: string
+  status: { materials_complete: boolean; payment_confirmed: boolean; light: 'red' | 'green'; missing: (Role | 'reason' | 'invoice_amount' | 'invoice_coverage' | 'itinerary_copy')[]; conflicts: string[] }
+  attachments: Attachment[]
+}
+
+export function amountLabel(item: Expense) {
+  if (item.confirmed_amount_cents === null) return item.payment_state === 'missing' ? '待支付确认 · 缺支付记录' : '待核对实付'
+  if (item.amount_locked) return '已人工核对锁定'
+  return { estimated: '暂估（待支付确认）', pending: '待确认实付', manual: '', payment: '支付记录实付' }[item.amount_source]
+}
+
+const currency = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+export const yuan = (cents: number) => currency.format(cents / 100)
+export const money = (cents: number | null) => cents === null ? '—' : '¥' + yuan(cents)
+export function inputCents(amount: string) {
+  const normalized = amount.trim().normalize('NFKC')
+  if (!/^\d{1,10}(\.\d{1,2})?$/.test(normalized)) return null
+  const [whole, fraction = ''] = normalized.split('.')
+  return Number(whole) * 100 + Number(fraction.padEnd(2, '0'))
+}
+// Only present user-facing diagnostics. Provider errors and validation payloads may include private input.
+export function friendlyMessage(value: unknown, fallback: string) {
+  if (typeof value !== 'string') return fallback
+  const message = value.trim().replace(/^Value error,\s*/, '')
+    .replaceAll('（X-Device-Token）', '').replaceAll('设备配对凭据', '设备凭据')
+    .replaceAll('X-Device-Token', '设备凭据').replace(/(?:设备\s*)?Token/gi, '设备凭据')
+    .replaceAll('支付凭证', '支付记录').replaceAll('消费明细', '订单详情')
+    .replaceAll('SQLite', '数据库').replaceAll('SHA-256', '文件指纹').replaceAll('schema_version', '数据版本')
+    .replace(/(?:Windows\s*)?OCR/g, '文字识别').replaceAll('API Key', '密钥')
+  if (!/\p{Script=Han}/u.test(message) || /[\r\n]|traceback|exception|error:|[a-z]+_[a-z]+|[a-z]:\\|\b[a-z]{2,} [a-z]{2,}\b/i.test(message)) return fallback
+  return message
+}
+
+export const errorText = (e: unknown) => friendlyMessage(e instanceof Error ? e.message : e, '操作未完成，请重试')
+
+const requestFailures: Record<number, string> = {
+  400: '请核对填写内容后重试', 401: '设备凭据无效或已失效，请重新配对', 403: '当前设备没有此操作权限',
+  404: '记录不存在，请刷新后重试', 409: '记录已变更，请刷新后重新核对', 413: '文件过大，请选择较小的文件',
+  415: '文件格式不支持，请重新选择', 422: '填写内容有误，请检查必填项和格式', 429: '操作过于频繁，请稍后重试',
+}
+export const expensePath = (id: string) => '/expenses/' + encodeURIComponent(id)
+export const attachmentPath = (id: string, digest: string) => expensePath(id) + '/attachments/' + digest
+export function issues(item: Expense) {
+  const result: string[] = item.payment_warning ? [friendlyMessage(item.payment_warning, '请核对支付记录与实付金额')] : []
+  if (item.status.missing.length) {
+    result.push('缺少' + item.status.missing.map(key => key === 'reason' ? '事由' : key === 'invoice_amount' ? '发票未解析出金额' : key === 'invoice_coverage' ? '足额发票' : key === 'itinerary_copy' ? '需重新生成行程单事由副本' : roleNames[key as Role]).join('、'))
+  }
+  if (item.status.conflicts.length) result.push('票面金额冲突 · ' + item.status.conflicts.join('、'))
+  return result.join(' ｜ ')
+}
+
+const TOKEN_KEY = 'reimburse_device_token'
+export const deviceToken = () => localStorage.getItem(TOKEN_KEY) ?? ''
+export function storeToken(value: string) {
+  if (value) localStorage.setItem(TOKEN_KEY, value)
+  else localStorage.removeItem(TOKEN_KEY)
+}
+
+export function readRoute() {
+  const [page, query] = location.hash.slice(1).split('?')
+  const params = new URLSearchParams(query)
+  const code = (page === 'capture' && params.get('code')) || new URLSearchParams(location.search).get('code')
+  return { page: page === 'settings/phone' ? 'settings' : page === 'inbox' && !localWorkspace() ? 'capture' : page || (code || location.pathname.replace(/\/$/, '') === '/capture' ? 'capture' : 'board'), code, settingsTab: page === 'settings/phone' ? 'network' : params.get('tab'), materialDigest: params.get('file'), productNameDigest: params.get('product_name') }
+}
+
+export function clearPairingCode() {
+  const url = new URL(location.href)
+  const [page, query] = url.hash.slice(1).split('?')
+  const params = new URLSearchParams(query)
+  params.delete('code')
+  url.searchParams.delete('code')
+  url.hash = (page || 'capture') + (params.size ? '?' + params : '')
+  history.replaceState(null, '', url)
+}
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
+export const staleWorkspaceMessage = '工作区或后台服务已变更，当前窗口已停止读写。请从托盘完全退出后重新打开报销台，或刷新窗口重新连接。'
+let workspaceExpired = false
+export const isWorkspaceExpired = () => workspaceExpired
+
+export async function request(path: string, init?: RequestInit) {
+  let response: Response
+  const token = !localWorkspace() || readRoute().page === 'capture' || path === '/session' || path === '/capture' ? deviceToken() : ''
+  const desktop = isDesktop()
+  if (workspaceExpired) throw new ApiError(409, staleWorkspaceMessage)
+  try {
+    const headers = new Headers(init?.headers)
+    if (token && !path.startsWith('/devices') && !headers.has('X-Device-Token')) headers.set('X-Device-Token', token)
+    let base = ''
+    if (desktop) {
+      const info = await getDesktopRuntimeInfo()
+      if (!info.instance_token || !info.workspace_id) throw new Error('缺少工作区标识')
+      headers.set('X-Reimburse-Instance', info.instance_token)
+      headers.set('X-Reimburse-Workspace', info.workspace_id)
+      base = info.backend_url
+    }
+    if (workspaceExpired) throw new ApiError(409, staleWorkspaceMessage)
+    response = await fetch(base + '/api' + path, { ...init, headers, redirect: 'error', cache: 'no-store' })
+  } catch (e) {
+    if (init?.signal?.aborted || e instanceof ApiError) throw e
+    throw new Error('无法连接本地服务，请检查连接后重试')
+  }
+  if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/devices') && path !== '/session' && deviceToken() === token) {
+      window.dispatchEvent(new Event('workspace-unauthorized'))
+    }
+    const data = await response.json().catch(() => ({}))
+    if (desktop && response.status === 409 && data?.code === 'workspace_instance_changed') {
+      if (!workspaceExpired) {
+        workspaceExpired = true
+        window.dispatchEvent(new Event('workspace-expired'))
+      }
+      throw new ApiError(409, staleWorkspaceMessage)
+    }
+    const fallback = requestFailures[response.status] ?? '本地服务暂时无法完成请求，请稍后重试'
+    const details = Array.isArray(data?.detail) ? data.detail.map((entry: { msg?: unknown } | null) => entry?.msg) : [data?.detail]
+    const messages = details.map((detail: unknown) => friendlyMessage(detail, fallback))
+    throw new ApiError(response.status, [...new Set(messages)].join('；') || fallback)
+  }
+  return response
+}
+export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return (await request(path, { signal })).json()
+}
+export async function findCapture(id: string) {
+  try { return await get<CaptureReceipt>('/captures/' + encodeURIComponent(id)) }
+  catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null
+    throw e
+  }
+}
+export function mutate(path: string, method: 'PUT' | 'PATCH' | 'POST' | 'DELETE', body?: object) {
+  return request(path, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  })
+}
+
+export function deleteFile(digest: string) {
+  return mutate('/files/' + encodeURIComponent(digest), 'DELETE')
+}
+
+export async function redeemCode(code: string): Promise<string> {
+  const result = await (await mutate('/devices/exchange', 'POST', { code })).json()
+  return result.token
+}
+
+export async function authorizeLink(code: string) {
+  if (deviceToken()) {
+    try {
+      await request('/session')
+      return
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) throw e
+    }
+  }
+  storeToken(await redeemCode(code))
+}
+export async function exportSelected(ids: string[], saved?: (path: string) => void) {
+  if (!ids.length) throw new Error('请先选择报销事项')
+  const search = new URLSearchParams()
+  ids.forEach(id => search.append('item_id', id))
+  const path = await saveExportFile(await request('/export?' + search), '报销材料.zip')
+  if (path) saved?.(path)
+  return !isDesktop() || path !== null
+}
+export async function downloadZip(response: Response, filename: string) {
+  const path = await saveExportFile(response, filename)
+  return !isDesktop() || path !== null
+}
+export async function uploadCapture(form: FormData): Promise<CaptureReceipt> {
+  const response = await request('/capture', {
+    method: 'POST',
+    body: form,
+  })
+  if (response.status !== 200 && response.status !== 201) throw new Error('尚未收到入库回执')
+  return response.json()
+}

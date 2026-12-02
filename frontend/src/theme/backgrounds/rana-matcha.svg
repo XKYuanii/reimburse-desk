@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 720" fill="none">
+<metadata>SPDX-License-Identifier: MIT
+MIT License
+
+Copyright (c) 2026 reimburse-desk contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</metadata>
+<defs>
+  <linearGradient id="mint" x2="1" y2=".8"><stop stop-color="#a8c9a0"/><stop offset="1" stop-color="#589a89"/></linearGradient>
+  <path id="pick" d="M0-38c28-2 47 8 41 27C33 14 13 38 3 42-9 43-39 8-43-12c-3-16 17-25 43-26Z"/>
+  <pattern id="fleck" width="96" height="118" patternUnits="userSpaceOnUse">
+    <path d="m18 32 4-6m35 68 7-4" stroke="#81ad97" stroke-linecap="round"/><circle cx="73" cy="38" r="2" fill="#a0bc91"/>
+  </pattern>
+</defs>
+<path fill="url(#fleck)" d="M0 0h520v720H0z"/>
+<g fill="none" stroke="#73a68e" transform="rotate(-27 260 360)">
+  <path d="M-42 315h604M-42 323h604M-42 331h604M-42 339h604" opacity=".7"/>
+</g>
+<g transform="translate(259 298) rotate(28)">
+  <use href="#pick" fill="url(#mint)" transform="scale(1.45)"/><use href="#pick" fill="none" stroke="#548579" transform="scale(1.68)"/>
+  <path d="M-30-19q11-11 26-10" stroke="#d1e2c9" stroke-width="3" fill="none" stroke-linecap="round"/>
+</g>
+<g fill="none" stroke="#77a587"><use href="#pick" transform="translate(143 454) rotate(-18) scale(.65)"/>
+  <use href="#pick" transform="translate(370 536) rotate(80) scale(.4)"/><path d="m335 163 16-15 17 16-17 14Z"/></g>
+</svg>

@@ -1,0 +1,110 @@
+name: Build & Verify Windows Desktop Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build-windows:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $pins = Get-Content scripts/exe-wheels.json -Raw | ConvertFrom-Json -AsHashtable
+          $constraints = Join-Path $env:RUNNER_TEMP 'reimburse-constraints.txt'
+          $pins.Keys | ForEach-Object { "$_==$($pins[$_].version)" } | Set-Content -Encoding ascii $constraints
+          .\.venv\Scripts\python.exe -m pip install -c $constraints -e ".[test]"
+
+      - name: Prepare verified font and audit inputs
+        run: |
+          .\.venv\Scripts\python.exe -c "from scripts.release_inputs import EMBED, pinned; pinned(EMBED); pinned('NotoSansSC.ttf')"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "REIMBURSE_FONT=$((Resolve-Path 'build/exe-inputs/NotoSansSC.ttf').Path)" >> $env:GITHUB_ENV
+          "CARGO_HOME=$PWD/src-tauri/target/cargo-home" >> $env:GITHUB_ENV
+      - name: Frontend typecheck & build
+        working-directory: frontend
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run typecheck
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: |
+          cargo fetch --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --offline
+
+      - name: Python test suite
+        run: .\.venv\Scripts\python.exe -m pytest -q --ignore=tests/integration/test_desktop_release.py
+
+      - name: Tri-stack license audit
+        run: |
+          .\.venv\Scripts\python.exe scripts/audit_licenses.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe scripts/audit_licenses.py --cargo-lock src-tauri/Cargo.lock --allow-desktop-runtime-exceptions
+
+      - name: Build NSIS installer and portable archive
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: |
+          .\.venv\Scripts\python.exe scripts/build_desktop.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe scripts/audit_licenses.py --artifact release/reimburse-desk-1.0.0-win-x64-portable --allow-desktop-runtime-exceptions
+
+      - name: Verify desktop release payloads and cold starts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: .\.venv\Scripts\python.exe -m pytest -q tests/integration/test_desktop_release.py
+
+      - name: Write checksums for release assets
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: |
+          $report = Get-Content build/desktop-artifact-audit.json -Raw | ConvertFrom-Json -AsHashtable
+          $lines = foreach ($name in $report.artifacts.Keys) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path release $name)).Hash.ToLowerInvariant()
+            if ($hash -ne $report.artifacts[$name]) { throw "SHA-256 mismatch for $name" }
+            "$hash  $name"
+          }
+          $lines | Set-Content -Encoding utf8NoBOM release/SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reimburse-desk-windows-x64
+          if-no-files-found: error
+          path: |
+            release/报销台_*_x64-setup.exe
+            release/reimburse-desk-*-win-x64-portable.zip
+            release/SHA256SUMS.txt
+            build/desktop-artifact-audit.json

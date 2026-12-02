@@ -1,0 +1,330 @@
+[
+  {
+    "file": "desktop-board.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 1,
+    "smallControls": 12
+  },
+  {
+    "file": "desktop-board-list.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 1,
+    "smallControls": 12
+  },
+  {
+    "file": "desktop-new.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 5,
+    "smallControls": 7
+  },
+  {
+    "file": "desktop-materials.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 5,
+    "smallControls": 21
+  },
+  {
+    "file": "desktop-delete-material.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 3
+  },
+  {
+    "file": "desktop-invoice.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 3,
+    "smallControls": 7
+  },
+  {
+    "file": "desktop-detail.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 1,
+    "smallControls": 19
+  },
+  {
+    "file": "desktop-attachments.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 1,
+    "smallControls": 19
+  },
+  {
+    "file": "desktop-edit.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 5,
+    "smallControls": 11
+  },
+  {
+    "file": "desktop-delete-expense.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 3
+  },
+  {
+    "file": "desktop-itinerary.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 1,
+    "smallControls": 4
+  },
+  {
+    "file": "desktop-batch-preview.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 1
+  },
+  {
+    "file": "desktop-capture.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 8,
+    "smallControls": 28
+  },
+  {
+    "file": "desktop-devices.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 8,
+    "smallControls": 28
+  },
+  {
+    "file": "desktop-queue.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 8,
+    "smallControls": 29
+  },
+  {
+    "file": "desktop-remove-pending.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 3
+  },
+  {
+    "file": "desktop-settings.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 11,
+    "smallControls": 21
+  },
+  {
+    "file": "desktop-model.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 11,
+    "smallControls": 21
+  },
+  {
+    "file": "desktop-verify.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 11,
+    "smallControls": 21
+  },
+  {
+    "file": "desktop-pairing.png",
+    "width": 1440,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 1,
+    "smallControls": 4
+  },
+  {
+    "file": "390-board.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-board-list.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-new.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-materials.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-delete-material.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-invoice.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-detail.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-attachments.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-edit.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-delete-expense.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-itinerary.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-itinerary-preview.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-batch-preview.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-capture.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-devices.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-queue.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-remove-pending.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-settings.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-model.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-verify.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  },
+  {
+    "file": "390-pairing.png",
+    "width": 390,
+    "pageOverflow": 0,
+    "boxOverflow": 0,
+    "smallFields": 0,
+    "smallControls": 0
+  }
+]

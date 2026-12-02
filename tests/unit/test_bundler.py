@@ -1,0 +1,99 @@
+from datetime import date, timedelta
+from hashlib import sha256
+from itertools import permutations
+
+from backend.core.bundler import Transaction, candidate_pairs, draft_title, reconcile_expense, relation, transaction_payment
+from backend.core.models import ExpenseItem, InvoiceRecord, SourceFile
+
+
+DAY = date(2026, 1, 8)
+
+
+def material(role, label, cents=7000, **fields):
+    return SourceFile(sha256=sha256(label.encode()).hexdigest(), original_name=label, role=role,
+                      status="parsed", event_date=DAY, format="pdf", amount_cents=cents, **fields)
+
+
+def tx(*files):
+    ident = min(f.sha256 for f in files)
+    return Transaction(ident, ident, tuple(files))
+
+
+def test_all_arrival_orders_converge_via_invoice_and_order_bridge():
+    invoice = InvoiceRecord(invoice_no="00000000000000000123", amount_cents=7000)
+    files = [material("payment", "p", 6990, order_no="ＡＢ 012345", paid_amount_cents=6990),
+             material("invoice", "x.xml", invoice=invoice, remarks="订单编号：ab012345"),
+             material("invoice", "p.pdf", invoice=invoice)]
+    for order in permutations(files):
+        groups = []
+        for f in order:
+            groups.append(tx(f))
+            while True:
+                pair = next(((a,b) for a,b in candidate_pairs(groups, strong_only=True)
+                             if relation(a,b,set()) == "strong"), None)
+                if not pair:
+                    break
+                a,b = pair
+                groups = [g for g in groups if g not in pair] + [tx(*a.files,*b.files)]
+        group, = groups
+        assert group.hashes == {f.sha256 for f in files}
+        assert group.summary()["invoice_cents"] == 7000
+        assert transaction_payment(group.files, {}) == (6990, [])
+
+
+def test_ambiguous_equal_amount_discount_window_and_permanent_block():
+    p = material("payment", "alpha", paid_amount_cents=7000)
+    q = material("payment", "beta", paid_amount_cents=7000)
+    invoice = material("invoice", "bill", invoice=InvoiceRecord(invoice_no="0"*20, amount_cents=7000))
+    assert relation(tx(p),tx(q),set()) == "combine"
+    assert relation(tx(p),tx(invoice),set()) == "bind"
+    discounted = p.model_copy(update={"paid_amount_cents":6990, "event_date": DAY+timedelta(days=3)})
+    assert relation(tx(discounted),tx(invoice),set()) == "bind"
+    assert relation(tx(discounted.model_copy(update={"event_date":DAY+timedelta(days=4)})),tx(invoice),set()) is None
+    p = p.model_copy(update={"order_no":"ORD001"})
+    detail = material("detail", "detail", order_no="ORD001", item_title="合成配件")
+    block = {tuple(sorted((p.sha256, detail.sha256)))}
+    assert relation(tx(p),tx(detail),block) is None
+    assert relation(tx(p),tx(detail),set(),sealed=True) is None
+    assert draft_title([p,detail]) == draft_title([detail,p]) == "合成配件"
+
+
+def test_payment_exceptions_and_conflicts_apply_per_transaction():
+    po = material("payment","one", paid_amount_cents=2780)
+    other = material("payment","two", paid_amount_cents=3880)
+    assert sum(transaction_payment([p], {})[0] for p in [po,other]) == 6660
+    assert transaction_payment([po,other], {})[0] is None
+    refund = other.model_copy(update={"extracted_facts":[{"field":"payment_exception","value":"退款"}]})
+    assert transaction_payment([refund], {})[0] is None
+    assert transaction_payment([po], {po.sha256: None})[0] is None
+    assert transaction_payment([material("detail","only")], {})[0] is None
+    item = ExpenseItem(id="item", title="合成事项", claim_amount_cents=0)
+    groups = [tx(po), tx(other)]
+    assert reconcile_expense(item, groups, set()).confirmed_amount_cents == 6660
+    assert reconcile_expense(item, groups[:1], set()).confirmed_amount_cents == 2780
+    assert reconcile_expense(item, [tx(po), tx(refund)], set()).confirmed_amount_cents is None
+
+
+def test_rereads_need_agreement_and_cannot_override_an_exception_or_shop_role():
+    from backend.core.parsers.screenshot_parser import parse_screenshot, reconcile_debit_reads
+    initial = parse_screenshot("账单详情\n支付时间 2026-01-08")
+    debit = parse_screenshot("账单详情\n-23.71")
+    refund = parse_screenshot("账单详情\n退款成功\n-23.71")
+    shop = parse_screenshot("交易成功\n订单信息\n商品总价 23.71\n申请售后\n实付款 23.71")
+    assert shop.role == "detail"
+    assert reconcile_debit_reads(initial, [debit, debit]).paid_amount_cents == 2371
+    for other in (refund, shop, parse_screenshot("账单详情\n-24.71")):
+        assert reconcile_debit_reads(initial, [debit, debit, other]).paid_amount_cents is None
+    assert reconcile_debit_reads(refund, [debit, debit]).paid_amount_cents is None
+    assert reconcile_debit_reads(initial, [debit]).paid_amount_cents is None
+
+
+def test_distinct_numbered_payments_and_transitive_aliases_in_existing_transaction():
+    p = material("payment", "platform", order_no="TXN001", paid_amount_cents=7000)
+    q = material("payment", "merchant", order_no="SHOP01", paid_amount_cents=7000)
+    assert transaction_payment([p, q], {}) == (14000, [])
+    bridge = material("payment", "both", order_no="SHOP01", paid_amount_cents=7000,
+                      extracted_facts=[{"field": "order_no", "value": "ｔｘｎ 001"}])
+    for order in permutations([p, q, bridge]):
+        assert transaction_payment(order, {}) == (7000, [])
+

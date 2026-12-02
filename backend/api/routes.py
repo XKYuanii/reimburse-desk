@@ -1,0 +1,559 @@
+from typing import Annotated, Literal
+from urllib.parse import quote
+from uuid import uuid4
+import sqlite3
+import os
+from threading import BoundedSemaphore
+
+from fastapi import APIRouter, Body, Depends, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
+from fontTools.ttLib import TTFont, TTLibError
+from datetime import date
+from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
+
+from backend.core.capture import DeviceName, GroupMode
+from backend.core.matcher import invoice_index
+from backend.core.models import (Category, Cents, Digest, ExpenseAttachment, ExpenseFields, Mode, InvoiceRecord,
+                                 Model, Reason, Role, Title)
+from backend.infra.db import source, sources
+from backend.infra import clipboard
+from backend.core.itinerary import check_font_license
+from backend.infra.backup import MAX_ARCHIVE, backup_filename, create_backup, verify_backup
+from backend.infra.documents import PREVIEW_TYPES, preview_type, system_font
+from backend.infra.ocr import llm_vision
+from backend.infra.service import PairingRateLimited, Service
+from desktop import autostart
+from backend.infra.themes import MAX_ICON_PNG, MAX_IMAGE, Theme
+from .access import MAX_UPLOAD, require_local
+
+router = APIRouter(prefix="/api")
+management = APIRouter(dependencies=[Depends(require_local)])
+
+
+def service(request: Request) -> Service:
+    return request.app.state.service
+
+
+AppService = Annotated[Service, Depends(service)]
+
+
+@router.get("/health")
+def health(request: Request):
+    state = request.app.state
+    result = {"status": "ok", "app": "reimburse-desk", "service": "reimburse-desk",
+              "workspace_id": state.workspace_id, "version": "1.0.0",
+              "instance": os.environ.get("REIMBURSE_STOP_EVENT")}
+    # Only the native loopback handshake needs the token. WorkspaceAccess has
+    # already checked every supplied identity header before reaching this route.
+    if ("origin" not in request.headers and "x-reimburse-workspace" in request.headers
+            and (state.dev_reuse or "x-reimburse-instance" in request.headers)):
+        require_local(request)
+        result["instance_token"] = state.instance_token
+    return result
+
+
+@management.get("/theme")
+def get_theme(request: Request):
+    return request.app.state.themes.load(prepare_icon=True)
+
+
+@management.put("/theme")
+def put_theme(request: Request, body: Theme):
+    return request.app.state.themes.save(body)
+
+
+@management.get("/theme/assets")
+def theme_assets(request: Request):
+    return request.app.state.themes.list_assets()
+
+
+@management.post("/theme/assets", status_code=201)
+def add_theme_asset(request: Request, file: UploadFile, icon_png: UploadFile | None = None):
+    data = file.file.read(MAX_IMAGE + 1)
+    if len(data) > MAX_IMAGE:
+        raise HTTPException(413, "单张主题图片上限为 10 MiB")
+    raster = icon_png.file.read(MAX_ICON_PNG + 1) if icon_png else None
+    return request.app.state.themes.add(data, raster)
+
+
+@management.get("/theme/assets/{asset_id}")
+def theme_image(request: Request, asset_id: Digest):
+    try:
+        data, mime = request.app.state.themes.read(asset_id)
+    except FileNotFoundError:
+        raise HTTPException(404, "主题图片不存在") from None
+    return Response(data, media_type=mime, headers={"X-Content-Type-Options": "nosniff"})
+
+
+@management.delete("/theme/assets")
+@management.delete("/theme/assets/{asset_id}")
+def delete_theme_asset(request: Request, asset_id: Digest):
+    try:
+        request.app.state.themes.delete(asset_id)
+    except FileNotFoundError:
+        raise HTTPException(404, "主题图片不存在") from None
+    return Response(status_code=204)
+
+
+@management.get("/settings/runtime")
+def workspace_runtime(request: Request, app: AppService):
+    return {"data_dir": str(app.store.root), "listen_lan": request.app.state.listen_lan}
+
+
+@management.get("/settings")
+def get_settings(request: Request, app: AppService, section: Literal["network"] | None = None):
+    if section == "network":
+        return {"desktop": app.settings.load().desktop.model_dump()}
+    try:
+        with TTFont(system_font(app.font_path), lazy=True) as font:
+            check_font_license(font)
+        font_status = {"compliant": True, "detail": "OFL，可嵌入并子集化"}
+    except (OSError, ValueError, TTLibError, KeyError) as exc:
+        font_status = {"compliant": False, "detail": str(exc)}
+    with app.db.transaction() as db:
+        originals = db.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
+        expenses = db.execute("SELECT COUNT(*) FROM expenses").fetchone()[0]
+    total = 0
+    for path in app.db.location.parent.rglob("*"):
+        try:
+            if path.is_file() and not path.is_symlink():
+                total += path.stat().st_size
+        except FileNotFoundError:
+            pass  # Concurrent GC / SQLite checkpoint.
+    public = app.settings.load().public()
+    public["text_llm"]["usage"] = app.text_assistant.usage()
+    return {**public, "autostart": autostart.is_enabled(request.app.state.autostart_registry),
+            "storage": {"original_count": originals, "expense_count": expenses, "total_bytes": total,
+                        "font": font_status}}
+
+
+@management.patch("/settings")
+def patch_settings(request: Request, app: AppService, body: dict):
+    registry = request.app.state.autostart_registry
+    changes = dict(body)
+    toggle = changes.pop("autostart", None)
+    if "autostart" in body and type(toggle) is not bool:
+        raise ValueError("自启动开关必须是布尔值")
+    with app.settings.lock:
+        updated = app.settings.load().client_patch(changes)
+        previous = autostart.is_enabled(registry)
+        changed = toggle is not None and previous != toggle
+        if changed:
+            autostart.set_enabled(toggle, registry)
+        try:
+            if changes:
+                app.settings.save(updated)
+        except Exception:
+            if changed:
+                autostart.set_enabled(previous, registry)
+            raise
+    public = updated.public()
+    public["text_llm"]["usage"] = app.text_assistant.usage()
+    return {**public, "autostart": autostart.is_enabled(registry)}
+
+
+@management.post("/settings/llm/test")
+def test_llm(app: AppService, body: Annotated[dict | None, Body()] = None):
+    with app.settings.lock:
+        config = app.settings.load().client_patch({"llm": body or {}}).llm
+    return llm_vision.test_connection(config, app.llm_transport)
+
+
+@management.post("/settings/text-llm/test")
+def test_text_llm(app: AppService, body: Annotated[dict | None, Body()] = None):
+    return app.test_text_llm(body or {})
+
+
+@management.post("/backup/export")
+def export_backup(app: AppService):
+    temp = TemporaryDirectory()
+    try:
+        name = backup_filename()
+        path = create_backup(app.db.location.parent, Path(temp.name) / name)
+        return FileResponse(path, media_type="application/zip", filename=name,
+                            background=BackgroundTask(temp.cleanup))
+    except BaseException:
+        temp.cleanup()
+        raise
+
+
+@management.post("/backup/verify")
+def verify_uploaded_backup(file: UploadFile):
+    if file.size is not None and file.size > MAX_ARCHIVE:
+        raise HTTPException(413, "备份 ZIP 超过压缩包大小上限")
+    return verify_backup(file.file)
+
+
+_paste_slot = BoundedSemaphore(1)
+
+
+@management.post("/clipboard/paste")
+def paste_clipboard(request: Request, app: AppService, group_mode: Literal["auto", "none"] = "auto"):
+    if (request.headers.get("content-length", "0") != "0" or "transfer-encoding" in request.headers
+            or set(request.query_params) - {"group_mode"}):
+        raise HTTPException(422, "粘贴接口只读取本机剪贴板")
+    if not _paste_slot.acquire(blocking=False):
+        raise HTTPException(429, "正在导入剪贴板，请稍后重试")
+    try:
+        return _import_clipboard(app, group_mode)
+    finally:
+        _paste_slot.release()
+
+
+def _import_clipboard(app, group_mode):
+    items = clipboard.read_clipboard()
+    receipts, errors = [], []
+    for index, item in enumerate(items, start=1):
+        if item.error:
+            errors.append(f"第 {index} 份：{item.error}")
+            continue
+        try:
+            receipt, _ = app.capture_file(item.data, item.name, uuid4().hex, device_id=None, group_mode=group_mode)
+        except (ValueError, OSError, sqlite3.Error):
+            errors.append(f"第 {index} 份入库失败，请检查文件和工作区后重新粘贴")
+            continue
+        receipts.append(receipt)
+    return {"receipts": receipts, "errors": errors, "message": clipboard.EMPTY if not items else ""}
+
+
+router.include_router(management)
+
+
+class RoleChange(Model):
+    role: Role
+
+
+class ExpensePatch(Model):
+    title_locked: bool | None = None
+    category_locked: bool | None = None
+    reason_locked: bool | None = None
+    amount_locked: bool | None = None
+    expected_reason: Reason | None = None
+    title: Title | None = None
+    category: Category | None = None
+    claim_amount_cents: Cents | None = None
+    reason: Reason | None = None
+    expense_date: date | None = None
+
+
+class Allocation(Model):
+    allocation_cents: Cents | None = None
+
+
+class Annotation(Model):
+    expected_reason: Reason
+    mode: Mode = "overlay"
+
+
+class DeviceCreate(Model):
+    name: DeviceName
+
+
+class PairingExchange(Model):
+    code: str
+
+
+@router.post("/files", status_code=201)
+def import_file(file: UploadFile, response: Response, app: AppService, request: Request,
+                group_mode: Literal["none", "auto"] = "none"):
+    data = file.file.read(MAX_UPLOAD + 1)
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "单份材料上限为 32 MiB")
+    if not data:
+        raise HTTPException(422, "空文件")
+    if group_mode == "auto":
+        receipt, _ = app.capture_file(data, file.filename or "未命名", uuid4().hex,
+                                     device_id=getattr(request.state, "device_id", None),
+                                     group_mode="auto", media_type=file.content_type)
+        return receipt
+    record, created = app.import_file(data, file.filename or "未命名", file.content_type)
+    response.status_code = 201 if created else 200
+    return record
+
+
+@router.get("/files")
+def list_files(app: AppService):
+    with app.db.transaction() as db:
+        return sources(db)
+
+
+@router.get("/files/{digest}")
+def get_file(digest: Digest, app: AppService):
+    with app.db.transaction() as db:
+        return source(db, digest)
+
+
+@router.delete("/files/{digest}", status_code=204)
+def delete_file(digest: Digest, app: AppService):
+    try:
+        app.delete_file(digest)
+    except OSError as exc:
+        raise HTTPException(500, "材料文件清理未完成，请关闭占用文件的程序并重启报销台") from exc
+    return Response(status_code=204)
+
+
+@router.patch("/files/{digest}/role")
+def change_role(digest: Digest, body: RoleChange, app: AppService):
+    return app.set_role(digest, body.role)
+
+
+@router.patch("/files/{digest}/invoice")
+def verify_invoice(digest: Digest, body: InvoiceRecord, app: AppService):
+    return app.verify_invoice(digest, body)
+
+
+@router.get("/invoices")
+def invoices(app: AppService):
+    with app.db.transaction() as db:
+        return list(invoice_index(sources(db)).values())
+
+
+@router.get("/files/{digest}/preview")
+def preview(digest: Digest, app: AppService):
+    with app.db.transaction(write=True) as db:
+        record = source(db, digest)
+        data = app.store.original(digest)
+    media_type = PREVIEW_TYPES.get(record.format.lower())
+    declared = PREVIEW_TYPES.get(PureWindowsPath(record.original_name).suffix.lower().lstrip("."))
+    if media_type is None or media_type != preview_type(data) or (declared and declared != media_type):
+        raise HTTPException(415, "不支持预览此文件类型")
+    return Response(data, media_type=media_type,
+                    headers={"X-Content-Type-Options": "nosniff"})
+
+
+@router.get("/files/{digest}/candidates")
+def candidate_items(digest: Digest, app: AppService):
+    return app.candidate_items(digest)
+
+
+@router.post("/expenses", status_code=201)
+def create_expense(body: ExpenseFields, app: AppService):
+    return app.create(body)
+
+
+@router.get("/expenses")
+def list_expenses(app: AppService):
+    return app.items()
+
+
+@router.get("/expenses/{item_id}")
+def get_expense(item_id: str, app: AppService, accounting: bool = False):
+    return app.items(item_id)[0] if accounting else app.legacy_detail(item_id)
+
+
+@router.patch("/expenses/{item_id}")
+def update_expense(item_id: str, body: ExpensePatch, app: AppService):
+    return app.update(item_id, body.model_dump(exclude_unset=True, exclude={"expected_reason"}), body.expected_reason)
+
+
+@router.delete("/expenses/{item_id}", status_code=204)
+def delete_expense(item_id: str, app: AppService):
+    app.delete(item_id)
+    return Response(status_code=204)
+
+
+@router.put("/expenses/{item_id}/attachments/{digest}")
+def attach(item_id: str, digest: Digest, app: AppService, body: Allocation = Allocation()):
+    return app.attach(ExpenseAttachment(expense_id=item_id, sha256=digest, allocation_cents=body.allocation_cents))
+
+
+@router.delete("/expenses/{item_id}/attachments/{digest}", status_code=204)
+def detach(item_id: str, digest: Digest, app: AppService):
+    app.detach(item_id, digest)
+    return Response(status_code=204)
+
+
+@router.get("/expenses/{item_id}/candidates")
+def candidate_files(item_id: str, app: AppService):
+    return app.candidates(item_id)
+
+
+@router.post("/expenses/{item_id}/attachments/{digest}/reason")
+def annotate(item_id: str, digest: Digest, app: AppService, body: Annotation):
+    return app.annotate(item_id, digest, body.mode, body.expected_reason)
+
+
+@router.get("/expenses/{item_id}/attachments/{digest}/preview")
+def preview_copy(item_id: str, digest: Digest, copy_hash: Digest, app: AppService):
+    return Response(app.preview_copy(item_id, digest, copy_hash), media_type="application/pdf",
+                    headers={"Cache-Control": "no-store"})
+
+
+class MergeRequest(Model):
+    expense_ids: list[str]
+
+
+class SealRequest(Model):
+    sealed: bool
+
+
+@router.get("/bundle/suggestions")
+def suggestions(app: AppService):
+    return app.suggestions()
+
+
+@router.post("/bundle/suggestions/{key}/{decision}")
+def decide(key: Digest, decision: Literal["confirm", "reject"], app: AppService):
+    return app.decide(key, decision == "confirm")
+
+
+@router.post("/expenses/merge")
+def merge(body: MergeRequest, app: AppService):
+    return app.merge_expenses(body.expense_ids)
+
+
+@router.post("/expenses/{item_id}/transactions/{tx}/split")
+def split_transaction(item_id: str, tx: str, app: AppService):
+    return app.split(item_id, tx=tx)
+
+
+@router.post("/expenses/{item_id}/attachments/{digest}/split")
+def split_source(item_id: str, digest: Digest, app: AppService):
+    return app.split(item_id, digest=digest)
+
+
+@router.put("/expenses/{item_id}/seal")
+def seal(item_id: str, body: SealRequest, app: AppService):
+    return app.seal(item_id, body.sealed)
+
+
+@router.post("/expenses/{item_id}/itineraries/reason")
+def annotate_all(item_id: str, body: Annotation, app: AppService):
+    return app.annotate_all(item_id, body.mode, body.expected_reason)
+
+
+@router.get("/export")
+def export(app: AppService, item_id: Annotated[list[str] | None, Query()] = None):
+    return Response(app.export(item_id), media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="reimbursement.zip"; '
+                             + "filename*=UTF-8''" + quote("报销材料.zip")})
+
+
+@router.get("/devices")
+def list_devices(app: AppService):
+    return {"devices": app.list_devices(), "lan_ips": app.lan_addresses()}
+
+
+@router.post("/devices", status_code=201)
+def register_device(body: DeviceCreate, app: AppService):
+    device, token = app.register_device(body.name)
+    return {"device": device, "token": token}
+
+
+@router.delete("/devices/revoked", dependencies=[Depends(require_local)])
+def clear_revoked_devices(app: AppService):
+    return {"deleted": app.delete_revoked_devices()}
+
+
+@router.delete("/devices/{device_id}/record", dependencies=[Depends(require_local)])
+def delete_device_record(device_id: str, app: AppService):
+    return {"deleted": app.delete_revoked_devices(device_id)}
+
+
+@router.delete("/devices/{device_id}", dependencies=[Depends(require_local)])
+def revoke_device(device_id: str, app: AppService):
+    return app.revoke_device(device_id)
+
+
+@router.post("/devices/{device_id}/pairing-code", dependencies=[Depends(require_local)])
+def pairing_code(device_id: str, app: AppService, numeric: bool = False):
+    return app.pairing_code(device_id, numeric=numeric)
+
+
+@router.post("/devices/exchange")
+def exchange(body: PairingExchange, app: AppService, request: Request):
+    try:
+        return app.exchange_code(body.code, request.client.host if request.client else "unknown")
+    except PairingRateLimited as exc:
+        raise HTTPException(429, str(exc)) from exc
+
+
+@router.get("/session", status_code=204)
+def check_session():
+    """WorkspaceAccess validates the credential before this lightweight probe."""
+    return Response(status_code=204)
+
+
+def _read_companion(ocr_image):
+    if ocr_image is None:
+        return None
+    raw = ocr_image.file.read(MAX_UPLOAD + 1)
+    if len(raw) > MAX_UPLOAD:
+        raise HTTPException(413, "识别副本上限为 32 MiB")
+    return raw
+
+
+@router.post("/files/{digest}/reprocess", status_code=202)
+def reprocess(digest: Digest, app: AppService, request: Request, ocr_image: UploadFile | None = None,
+              title_only: bool = False):
+    return app.reprocess(digest, _read_companion(ocr_image), getattr(request.state, "device_id", None),
+                         title_only=title_only)
+
+
+@router.post("/capture", status_code=201)
+def capture_file(
+    request: Request,
+    file: UploadFile,
+    response: Response,
+    app: AppService,
+    capture_id: Annotated[str, Form()],
+    group_mode: Annotated[GroupMode, Form()] = "none",
+    expense_id: Annotated[str | None, Form()] = None,
+    title: Annotated[str | None, Form()] = None,
+    category: Annotated[Category, Form()] = "general",
+    reason: Annotated[Reason, Form()] = "",
+    role_hint: Annotated[Role | None, Form()] = None,
+    expected_sha256: Annotated[str | None, Form()] = None,
+    expected_size: Annotated[int | None, Form(gt=0)] = None,
+    ocr_image: UploadFile | None = None,
+):
+    data = file.file.read(MAX_UPLOAD + 1)
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "单份材料上限为 32 MiB")
+    if not data:
+        raise HTTPException(422, "空文件")
+    clean_title = title.strip() if title and title.strip() else None
+    clean_expense = expense_id.strip() if expense_id and expense_id.strip() else None
+    receipt, created = app.capture_file(
+        data,
+        file.filename or "未命名",
+        capture_id,
+        device_id=request.state.device_id,
+        media_type=file.content_type,
+        expected_sha256=expected_sha256,
+        expected_size=expected_size,
+        group_mode=group_mode,
+        expense_id=clean_expense,
+        title=clean_title,
+        category=category,
+        reason=reason,
+        role_hint=role_hint,
+        ocr_image=_read_companion(ocr_image),
+    )
+    response.status_code = 201 if created else 200
+    return receipt
+
+
+@router.get("/captures")
+def list_captures(
+    app: AppService,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    origin: Literal['device', 'local'] | None = None,
+):
+    return app.list_captures(limit=limit, origin=origin)
+
+
+@router.get("/captures/{capture_id}")
+def get_capture(
+    capture_id: str,
+    app: AppService,
+):
+    return app.get_capture(capture_id)
+
+
+@router.post("/captures/process", status_code=202)
+def process_captures(request: Request):
+    request.app.state.worker.wake()
+    return {"scheduled": True}

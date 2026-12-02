@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personal-reimburse"
+version = "1.0.0"
+description = "Local reimbursement evidence and export service"
+license = {file = "LICENSE"}
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.128.8",          # MIT
+    "pydantic>=2.9,<3",          # MIT
+    "python-multipart==0.0.32",  # Apache-2.0
+    "uvicorn==0.40.0",           # BSD-3-Clause
+    "pypdf>=6.9,<7",             # BSD-3-Clause
+    "fonttools>=4.55,<5",        # MIT
+    "openpyxl==3.1.5",           # MIT
+]
+
+[project.optional-dependencies]
+test = ["pytest==9.0.3"]
+
+[project.urls]
+Homepage = "https://github.com/XKYuanii/reimburse-desk"
+Issues = "https://github.com/XKYuanii/reimburse-desk/issues"
+Releases = "https://github.com/XKYuanii/reimburse-desk/releases"
+
+[tool.setuptools.packages.find]
+include = ["backend*", "desktop*"]
+
+[tool.setuptools.package-data]
+"backend.infra.ocr" = ["*.ps1"]
+"desktop" = ["*.ico"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/integration"]
+pythonpath = ["."]

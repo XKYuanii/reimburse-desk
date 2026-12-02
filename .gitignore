@@ -1,0 +1,31 @@
+# Private user data & archives (NEVER commit)
+AGENTS.md
+*.rar
+/*.zip
+data/
+.data.lock
+.env
+.env.*
+
+# Python & test caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pytest-tmp/
+*.egg-info/
+
+# Frontend & Tauri build outputs
+node_modules/
+dist/
+frontend/.dev/
+build/
+release/
+src-tauri/target/
+src-tauri/resources/
+src-tauri/gen/
+
+# Legacy intermediate QA screenshots (keep docs/qa/desktop-v1/ for README)
+docs/qa/ui-audit/*.png
+docs/qa/m3-*.png
+docs/qa/v2*.png

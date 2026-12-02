@@ -1,0 +1,462 @@
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { ApiError, downloadZip, errorText, friendlyMessage, get, mutate, readRoute, request, type TextModelSettings } from './api'
+import { ThemeSettings } from './theme/ThemeSettings'
+import { DeviceManager } from './components/DeviceManager'
+import { getAutostart,getDesktopRuntimeInfo,isDesktop,onFileDrop,openDataDir,readSelectedFile,setAutostart } from './desktop/bridge'
+import { copyText, formProblem, Icon, type IconName } from './ui'
+
+interface NetworkSettings { listen_lan: boolean; port: number }
+interface ModelOptions {
+  enabled: boolean
+  base_url: string
+  model: string
+  timeout_seconds: number
+  send_payment_images: boolean
+  send_detail_images: boolean
+  send_invoice_images: boolean
+}
+interface ModelSettings extends ModelOptions { has_api_key: boolean; api_key_mask: string }
+interface Preferences { desktop: NetworkSettings; autostart: boolean; llm: ModelSettings; text_llm: TextModelSettings }
+interface StorageStats {
+  original_count: number
+  expense_count: number
+  total_bytes: number
+  font: { compliant: boolean; detail: string }
+}
+interface Settings extends Preferences { storage: StorageStats }
+type Verification = { ok: true; counts: { originals: number; derived: number; ocr_staging: number } }
+  | { ok: false; errors: string[] }
+type Feedback = { ok: boolean; message: string } | null
+type DescribeError = (error: unknown) => string
+
+function FeedbackLine({ result }: { result: Feedback }) {
+  return result && <p className={'setting-feedback ' + (result.ok ? 'success' : 'failure')} role="status">
+    <Icon name={result.ok ? 'circleCheck' : 'info'} size={15} />{result.message}</p>
+}
+
+function CardTitle({ icon, title, id }: { icon: IconName; title: string; id?: string }) {
+  return <div className="setting-heading"><span className="setting-symbol"><Icon name={icon} size={20} /></span>
+    <h2 id={id}>{title}</h2></div>
+}
+
+function Toggle({ label, hint, checked, change, disabled = false }: {
+  label: string; hint: string; checked: boolean; change: (value: boolean) => void; disabled?: boolean
+}) {
+  return <label className="toggle-row">
+    <span><strong>{label}</strong><small>{hint}</small></span>
+    <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={e => change(e.target.checked)} />
+  </label>
+}
+
+async function patch(body: object): Promise<Preferences> {
+  return (await mutate('/settings', 'PATCH', body)).json()
+}
+
+function DesktopCard({ initial, describe }: { initial: Settings; describe: DescribeError }) {
+  const [saved, setSaved] = useState(initial.desktop)
+  const [lan, setLan] = useState(saved.listen_lan)
+  const [port, setPort] = useState(String(saved.port))
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState<Feedback>(null)
+  const dirty = lan !== saved.listen_lan || Number(port) !== saved.port
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const problem = formProblem(event.currentTarget)
+    if (problem) { setFeedback({ ok: false, message: problem }); return }
+    setBusy(true); setFeedback(null)
+    try {
+      const desktop = { ...(lan !== saved.listen_lan && { listen_lan: lan }),
+        ...(Number(port) !== saved.port && { port: Number(port) }) }
+      const result = await patch({ desktop })
+      setSaved(result.desktop); setPort(String(result.desktop.port)); setLan(result.desktop.listen_lan)
+      setFeedback({ ok: true, message: '网络设置已保存，重启桌面客户端后生效' })
+    } catch (e) { setFeedback({ ok: false, message: describe(e) }) }
+    finally { setBusy(false) }
+  }
+  return <section className="card setting-card desktop-card" aria-labelledby="desktop-title">
+    <CardTitle icon="monitor" title="桌面运行与网络" id="desktop-title" />
+    <form noValidate onSubmit={save}><fieldset className="settings-fields" disabled={busy} onChange={() => setFeedback(null)}>
+      <legend className="field-title">监听模式</legend>
+      <div className="listen-options">{[false, true].map(value => <label key={String(value)} className="listen-option">
+        <input type="radio" name="listen" checked={lan === value} onChange={() => setLan(value)} />
+        <span><strong>{value ? '局域网' : '仅本机'}</strong><small>{value ? '0.0.0.0' : '127.0.0.1'}</small></span>
+        <Icon name={value ? 'network' : 'monitor'} size={17} />
+      </label>)}</div>
+      <div className="port-row"><label className="field-title" htmlFor="desktop-port">服务端口</label>
+        <input id="desktop-port" type="number" min="1" max="65535" required inputMode="numeric"
+          value={port} onChange={e => setPort(e.target.value)} /></div>
+      <p className="field-hint">{lan ? '允许同一网络内已配对的 iPhone 上传材料。' : '仅此电脑可访问；iPhone 传图需启用局域网。'}</p>
+      {dirty && <p className="restart-note"><Icon name="refresh" size={14} />重启桌面客户端后生效</p>}
+      <div className="desktop-footer"><div className="system-badges">
+        <span><Icon name="storage" size={13} />本机存储</span>
+        <span className={initial.storage.font.compliant ? 'font-ok' : 'font-warning'} title={initial.storage.font.detail}>
+          <Icon name={initial.storage.font.compliant ? 'circleCheck' : 'info'} size={13} />
+          {initial.storage.font.compliant ? 'OFL 字体可用' : 'OFL 字体待配置'}</span></div>
+        <button className="btn secondary" disabled={!dirty || busy}>保存网络设置</button></div>
+    </fieldset></form>
+    {!initial.storage.font.compliant && <p className="field-hint">{initial.storage.font.detail}</p>}
+    <FeedbackLine result={feedback} />
+  </section>
+}
+
+const privacyOptions = [
+  { key: 'send_payment_images', label: '支付截图', hint: '含付款金额和收款方信息' },
+  { key: 'send_detail_images', label: '商品详情截图', hint: '含商品名称、数量与订单明细' },
+  { key: 'send_invoice_images', label: '图片发票', hint: '含票号、购销方及税额' },
+] as const
+
+function modelOptions(settings: ModelSettings): ModelOptions {
+  const { has_api_key: _hasKey, api_key_mask: _mask, ...options } = settings
+  return options
+}
+
+function ModelCard({ initial, describe }: { initial: ModelSettings; describe: DescribeError }) {
+  const [saved, setSaved] = useState(initial)
+  const [draft, setDraft] = useState(() => modelOptions(initial))
+  const [seconds, setSeconds] = useState(String(initial.timeout_seconds))
+  const [key, setKey] = useState('')
+  const [clearKey, setClearKey] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const [action, setAction] = useState<'test' | 'save' | null>(null)
+  const [result, setResult] = useState<Feedback>(null)
+  const form = useRef<HTMLFormElement>(null)
+  const options = { ...draft, timeout_seconds: Number(seconds) }
+  const changes = Object.fromEntries(Object.entries(options).filter(([name, value]) => saved[name as keyof ModelOptions] !== value))
+  const payload = { ...changes, ...(key ? { api_key: key } : clearKey ? { api_key: '' } : {}) }
+  const dirty = Object.keys(payload).length > 0
+  const endpointChanged = saved.base_url !== draft.base_url
+  const dropsKey = saved.has_api_key && !key && (endpointChanged || clearKey)
+
+  function update<K extends keyof ModelOptions>(name: K, value: ModelOptions[K]) {
+    if (name === 'base_url') setKey('')
+    setDraft(previous => ({ ...previous, [name]: value }))
+    setResult(null)
+  }
+  async function submit(mode: 'save' | 'test') {
+    if (!form.current) return
+    const problem = formProblem(form.current)
+    if (problem) {
+      setExpanded(true)
+      setResult({ ok: false, message: problem })
+      return
+    }
+    if ((mode === 'test' || draft.enabled) && (!draft.base_url.trim() || !draft.model.trim())) {
+      setExpanded(true)
+      setResult({ ok: false, message: '请填写服务地址和模型名称' })
+      return
+    }
+    setAction(mode); setResult(null)
+    try {
+      if (mode === 'test') {
+        const reply = await (await mutate('/settings/llm/test', 'POST', { ...payload, expected_base_url: saved.base_url })).json()
+        setResult({ ok: reply.ok === true, message: reply.ok === true ? '已连接到模型服务' : '模型服务响应异常，请核对配置' })
+      } else {
+        const reply = await patch({ llm: { ...payload, expected_base_url: saved.base_url } })
+        setSaved(reply.llm); setDraft(modelOptions(reply.llm)); setSeconds(String(reply.llm.timeout_seconds))
+        setClearKey(false); setKey(''); setResult({ ok: true, message: '识别设置已保存' })
+      }
+    } catch (e) { setResult({ ok: false, message: describe(e) }) }
+    finally { setAction(null) }
+  }
+
+  return <section className="card setting-card model-card" aria-labelledby="model-title">
+    <CardTitle icon="spark" title="视觉多模态识图" id="model-title" />
+    <p className="model-description">本地识别失败时，将获准的截图原图发送给视觉模型。XML、OFD 和文字 PDF 仅在本机处理。</p>
+    {saved.base_url.startsWith('http://') && <p className="restart-note">旧端点已停止外发，请将服务地址升级为 HTTPS。</p>}
+    <form ref={form} noValidate onSubmit={e => { e.preventDefault(); void submit('save') }}>
+      <fieldset className="settings-fields" disabled={!!action}>
+        <Toggle label="启用视觉识图" hint="可分别设置允许发送的图片类型" checked={draft.enabled}
+          change={value => { update('enabled', value); if (value) setExpanded(true) }} />
+        <FeedbackLine result={result} />
+        <button className="disclosure" type="button" aria-expanded={expanded} aria-controls="vision-options"
+          onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
+        <div id="vision-options" hidden={!expanded}>
+          <div className="model-fields">
+            <label className="full-field">服务地址 <span>仅支持 HTTPS</span>
+              <input type="url" pattern="https://.+" title="请输入 https:// 开头的服务地址" value={draft.base_url} onChange={e => update('base_url', e.target.value)}
+                placeholder="https://api.example.com/v1" maxLength={2048} spellCheck={false} autoCapitalize="none" /></label>
+            <label>模型名称<input value={draft.model} onChange={e => update('model', e.target.value)}
+              placeholder="服务商提供的模型名" maxLength={256} spellCheck={false} autoCapitalize="none" /></label>
+            <label>超时时间（秒）<input type="number" min="1" max="120" inputMode="numeric" required value={seconds}
+              onChange={e => { setSeconds(e.target.value); setResult(null) }} /></label>
+            <div className="full-field secret-field"><label htmlFor="vision-key">密钥</label>
+              {saved.has_api_key && <span className="masked-key">{clearKey ? '待清除' : '已配置 ' + saved.api_key_mask}</span>}
+              <input id="vision-key" type="password" autoComplete="new-password" spellCheck={false} maxLength={4096}
+                placeholder={saved.has_api_key ? '输入新密钥以替换' : '输入密钥（如服务商需要）'} value={key}
+                onChange={e => { setKey(e.target.value); setClearKey(false); setResult(null) }} />
+              {saved.has_api_key && <button type="button" className="text-button" onClick={() => {
+                setKey(''); setClearKey(!clearKey); setResult(null)
+              }}>{clearKey ? '撤销清除' : '清除密钥'}</button>}
+              <small>{dropsKey ? '保存后将清除原密钥。' : '密钥仅保存在本机，备份包自动排除密钥。'}</small>
+            </div>
+          </div>
+          <fieldset className="privacy-list"><legend className="field-title">允许外发的图片</legend>
+            {privacyOptions.map(({ key: name, label, hint }) => <Toggle key={name} label={label} hint={hint}
+              checked={draft[name]} change={value => update(name, value)} />)}
+          </fieldset>
+        </div>
+        {(expanded || dirty) && <div className="model-actions">
+          {expanded && <button type="button" className="btn secondary" onClick={() => void submit('test')}>
+            <Icon name="link" size={15} />{action === 'test' ? '测试中…' : '测试连通性'}</button>}
+          <button className="btn primary" disabled={!dirty}>{action === 'save' ? '正在保存…' : '保存识别设置'}</button>
+        </div>}
+      </fieldset>
+    </form>
+  </section>
+}
+
+function TextModelCard({ initial, describe }: { initial: TextModelSettings; describe: DescribeError }) {
+  const [saved, setSaved] = useState(initial)
+  const [enabled, setEnabled] = useState(initial.enabled)
+  const [usage, setUsage] = useState(initial.usage)
+  const [expanded, setExpanded] = useState(false)
+  const [busy, setBusy] = useState<'save' | 'test' | null>(null)
+  const [feedback, setFeedback] = useState<Feedback>(null)
+  const [dirty, setDirty] = useState(false)
+  const [clearKey, setClearKey] = useState(false)
+  const form = useRef<HTMLFormElement>(null)
+  const secret = useRef<HTMLInputElement>(null)
+
+  async function submit(mode: 'save' | 'test') {
+    if (!form.current) return
+    const problem = formProblem(form.current)
+    if (problem) {
+      setExpanded(true)
+      setFeedback({ ok: false, message: problem })
+      return
+    }
+    const fields = new FormData(form.current)
+    const options = { enabled, base_url: String(fields.get('base_url')).trim(), model: String(fields.get('model')).trim(),
+      timeout_seconds: Number(fields.get('timeout_seconds')), max_input_chars: Number(fields.get('max_input_chars')),
+      monthly_max_calls: Number(fields.get('monthly_max_calls')) }
+    if (mode === 'test' && (!options.base_url || !options.model)) {
+      setExpanded(true); setFeedback({ ok: false, message: '请填写服务地址和模型名称' }); return
+    }
+    const changes = Object.fromEntries(Object.entries(options).filter(([k, v]) => saved[k as keyof typeof options] !== v))
+    const key = secret.current?.value
+    const draft = { ...changes, expected_base_url: saved.base_url, ...(key || clearKey ? { api_key: key || '' } : {}) }
+    setBusy(mode); setFeedback(null)
+    try {
+      if (mode === 'test') {
+        await mutate('/settings/text-llm/test', 'POST', draft)
+        setFeedback({ ok: true, message: '已连接到模型服务' })
+      } else {
+        const reply = (await patch({ text_llm: draft })).text_llm
+        setSaved(reply); setUsage(reply.usage); setDirty(false); setClearKey(false)
+        if (secret.current) secret.current.value = ''
+        setFeedback({ ok: true, message: '字段整理设置已保存' })
+      }
+    } catch (e) { setFeedback({ ok: false, message: describe(e) }) }
+    finally {
+      if (mode === 'test') {
+        try { setUsage((await get<Settings>('/settings')).text_llm.usage) } catch { /* Keep last known usage. */ }
+      }
+      setBusy(null)
+    }
+  }
+
+  return <section className="card setting-card model-card" aria-labelledby="text-model-title">
+    <CardTitle icon="book" title="纯文本字段整理" id="text-model-title" />
+    <p className="model-description">仅向 OpenAI 兼容接口发送脱敏后的识别文本，用于补全商品名与金额。</p>
+    <form ref={form} key={saved.base_url} noValidate onChange={() => { setDirty(true); setFeedback(null) }}
+      onSubmit={event => { event.preventDefault(); void submit('save') }}>
+      <fieldset className="settings-fields" disabled={!!busy}>
+        <Toggle label="启用字段整理" hint="默认关闭 · 仅缺关键字段时按需触发" checked={enabled}
+          change={value => { setEnabled(value); if (value) setExpanded(true) }} />
+        <p className="field-hint">模型 {saved.model || '未配置'} · 本月 {usage.calls} / {saved.monthly_max_calls} 次</p>
+        <FeedbackLine result={feedback} />
+        <button type="button" className="disclosure" aria-expanded={expanded} aria-controls="text-model-options"
+          onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
+        <div id="text-model-options" hidden={!expanded}><div className="model-fields">
+          <label className="full-field">服务地址 <span>仅支持 HTTPS</span>
+            <input name="base_url" type="url" pattern="https://.+" placeholder="https://api.example.com/v1" required={enabled} defaultValue={saved.base_url}
+              maxLength={2048} spellCheck={false} onChange={() => { if (secret.current) secret.current.value = '' }} /></label>
+          <label>模型名称<input name="model" required={enabled} placeholder="服务商提供的模型名" maxLength={256} defaultValue={saved.model} spellCheck={false} /></label>
+          <label>月度调用上限<input name="monthly_max_calls" type="number" min="0" max="100000" required defaultValue={saved.monthly_max_calls} /></label>
+          <label>最长输入（字符）<input name="max_input_chars" type="number" min="1" max="32000" required defaultValue={saved.max_input_chars} /></label>
+          <label>超时时间（秒）<input name="timeout_seconds" type="number" min="1" max="120" required defaultValue={saved.timeout_seconds} /></label>
+          <div className="full-field secret-field"><label htmlFor="text-key">密钥</label>
+            {saved.has_api_key && <span className="masked-key">{clearKey ? '待清除' : '已配置'}</span>}
+            <input ref={secret} id="text-key" type="password" autoComplete="new-password" maxLength={4096}
+              placeholder={saved.has_api_key ? '输入新密钥以替换' : '输入纯文本服务密钥'} onChange={() => setClearKey(false)} />
+            {saved.has_api_key && <button type="button" className="text-button" onClick={() => {
+              if (secret.current) secret.current.value = ''
+              setClearKey(!clearKey); setDirty(true); setFeedback(null)
+            }}>{clearKey ? '撤销清除' : '清除密钥'}</button>}
+            <small>变更端点后需重新输入密钥。测试连接计入月度上限。</small>
+          </div></div></div>
+        {(expanded || dirty) && <div className="model-actions">
+          {expanded && <button type="button" className="btn secondary" onClick={() => void submit('test')}>
+            <Icon name="link" size={15} />{busy === 'test' ? '测试中…' : '测试连接'}</button>}
+          <button className="btn primary" disabled={!dirty}>保存纯文本设置</button></div>}
+      </fieldset>
+    </form>
+  </section>
+}
+
+function storageSize(bytes: number) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  let value = bytes, unit = 0
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++ }
+  return [value.toLocaleString('zh-CN', { maximumFractionDigits: 1 }), units[unit]]
+}
+
+const restoreCommand = 'python -m backend.infra.backup restore "备份.zip" "目标数据目录"'
+
+function BackupCard({ storage, describe, notify }: { storage: StorageStats; describe: DescribeError; notify: (message: string) => void }) {
+  const [exporting, setExporting] = useState(false)
+  const [exportResult, setExportResult] = useState<Feedback>(null)
+  const [verifying, setVerifying] = useState(false)
+  const [filename, setFilename] = useState('')
+  const [report, setReport] = useState<Verification | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const verifyArea = useRef<HTMLDivElement>(null)
+  const fileInput = useRef<HTMLInputElement>(null)
+  const inFlight = useRef(false)
+  const [size, unit] = storageSize(storage.total_bytes)
+  async function download() {
+    setExporting(true); setExportResult(null)
+    try {
+      const response = await mutate('/backup/export', 'POST')
+      const name = /backup-\d{8}-\d{6}\.zip/i.exec(response.headers.get('Content-Disposition') ?? '')
+      if (await downloadZip(response, name?.[0] ?? 'backup.zip')) {
+        setExportResult({ ok: true, message: '备份已导出' })
+      }
+    } catch (e) { setExportResult({ ok: false, message: describe(e) }) }
+    finally { setExporting(false) }
+  }
+  async function verify(source: File | string | null) {
+    if (inFlight.current) return
+    const name = typeof source === 'string' ? source.split(/[\\/]/).pop() || '' : source?.name || ''
+    setFilename(name)
+    if (!source || !/\.zip$/i.test(name)) {
+      setReport({ ok: false, errors: ['请一次选择或拖入一个 .zip 备份包。'] })
+      return
+    }
+    inFlight.current = true; setVerifying(true); setReport(null)
+    try {
+      const file = typeof source === 'string' ? await readSelectedFile(source) : source
+      if (!file) throw new Error('无法读取备份包，请重新拖入文件')
+      const body = new FormData()
+      body.append('file', file)
+      const response = await request('/backup/verify', { method: 'POST', body })
+      setReport(await response.json())
+    } catch (e) { setReport({ ok: false, errors: [describe(e)] }) }
+    finally { inFlight.current = false; setVerifying(false) }
+  }
+  const verifyNativeDrop = useEffectEvent((backup: string | null) => { void verify(backup) })
+  useEffect(() => {
+    if (!isDesktop()) return
+    let active = true
+    const sub = onFileDrop(({ backup, x, y }) => {
+      const { page, settingsTab } = readRoute()
+      if (!active || page !== 'settings' || settingsTab !== 'backup' || document.querySelector('dialog[open]')) return
+      const target = document.elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio)
+      if (target && verifyArea.current?.contains(target)) verifyNativeDrop(backup)
+    })
+    void sub.catch(() => { if (active) setReport({ ok: false, errors: ['桌面拖放暂不可用，请点击选择备份包。'] }) })
+    return () => { active = false; void sub.then(stop => stop(), () => {}) }
+  }, [])
+  return <section className="card setting-card backup-card" aria-labelledby="backup-title">
+    <CardTitle icon="storage" title="数据安全与备份" id="backup-title" />
+    <dl className="storage-metrics">
+      <div><dt>原件数</dt><dd>{storage.original_count.toLocaleString('zh-CN')}<small>份</small></dd></div>
+      <div><dt>报销事项</dt><dd>{storage.expense_count.toLocaleString('zh-CN')}<small>笔</small></dd></div>
+      <div><dt>总占用</dt><dd>{size}<small>{unit}</small></dd></div>
+    </dl>
+    <button className="btn primary export-backup" disabled={exporting} onClick={() => void download()}>
+      <Icon name="download" size={16} />{exporting ? '正在生成备份…' : '导出备份'}</button>
+    <p className="field-hint backup-hint"><Icon name="lock" size={13} />备份包含数据库与材料，自动排除明文密钥。</p>
+    <FeedbackLine result={exportResult} />
+    <div className="verify-area" ref={verifyArea}
+      onDragOver={e => { e.preventDefault(); setDragging(true) }}
+      onDragLeave={() => setDragging(false)} onDrop={e => {
+        e.preventDefault(); e.stopPropagation(); setDragging(false)
+        if (!isDesktop()) void verify(e.dataTransfer.files.length === 1 ? e.dataTransfer.files[0] : null)
+      }}><h3>校验备份包完整性</h3>
+      <input type="file" accept=".zip,application/zip" ref={fileInput} hidden onChange={e => {
+        if (e.target.files?.length) void verify(e.target.files[0])
+        e.target.value = ''
+      }} />
+      <button type="button" className={'verify-drop' + (dragging ? ' dragging' : '')} disabled={verifying}
+        onClick={() => fileInput.current?.click()}><Icon name="upload" size={23} /><span><strong>{verifying ? '正在校验…' : '选择或拖入备份 ZIP'}</strong>
+          <small>检查数据库和备份文件是否完整</small></span></button>
+      <div aria-live="polite">{report && <div className={'verify-report ' + (report.ok ? 'success' : 'failure')}>
+        <strong><Icon name={report.ok ? 'circleCheck' : 'info'} size={15} />{report.ok ? '校验通过' : '校验失败'}</strong>
+        <small>{filename}</small>
+        {report.ok ? <p>数据库完整、文件校验通过。原件 {report.counts.originals} 份、事由副本 {report.counts.derived} 份、识别副本 {report.counts.ocr_staging} 份。</p>
+          : report.errors.map((error, i) => <p key={i}>{friendlyMessage(error, '备份文件无法通过校验，请重新选择备份包')}</p>)}</div>}</div>
+    </div>
+    <details className="restore-guide"><summary>从备份恢复工作区</summary><p>先校验备份并退出托盘中的报销台，再使用项目的离线恢复命令。恢复工具会保留原工作区目录。</p>
+      <div className="restore-command"><code>{restoreCommand}</code><button className="btn secondary" onClick={async () =>
+        notify(await copyText(restoreCommand) ? '已复制恢复命令' : '复制失败，请选中命令后复制')}>复制命令</button></div></details>
+  </section>
+}
+
+function AboutCard({initial}: {initial:Settings}) {
+  const [auto,setAuto] = useState(initial.autostart)
+  const [dir,setDir] = useState('')
+  const [busy,setBusy] = useState(false)
+  const [feedback,setFeedback] = useState<Feedback>(null)
+  useEffect(()=>{
+    const info = isDesktop() ? getDesktopRuntimeInfo() : get<{data_dir:string}>('/settings/runtime')
+    void info.then(v=>setDir(v.data_dir || '')).catch(e=>setFeedback({ok:false,message:errorText(e)}))
+    if (isDesktop()) void getAutostart().then(setAuto).catch(e=>setFeedback({ok:false,message:errorText(e)}))
+  },[])
+  async function change(enabled:boolean) {
+    setBusy(true)
+    try {
+      if (isDesktop()) {await setAutostart(enabled); setAuto(await getAutostart())}
+      else setAuto((await patch({autostart:enabled})).autostart)
+      setFeedback({ok:true,message:'已更新自启动设置'})
+    } catch(e){setFeedback({ok:false,message:errorText(e)})} finally {setBusy(false)}
+  }
+  return <section className="card setting-card about-card"><CardTitle icon="receipt" title="关于报销台"/>
+    <dl className="about-info">
+      <div><dt>版本</dt><dd>1.0.0</dd></div>
+      <div><dt>数据目录</dt><dd><span className="data-path">{dir || (feedback?.ok === false ? '无法读取' : '正在读取…')}</span>
+        {isDesktop() && <button className="btn secondary" onClick={()=>void openDataDir().catch(e=>setFeedback({ok:false,message:errorText(e)}))}><Icon name="folder" size={15}/>打开目录</button>}</dd></div>
+    </dl>
+    <Toggle label="开机自启动" hint="登录 Windows 时启动报销台" checked={auto} disabled={busy} change={value=>void change(value)}/>
+    <div className="about-tray"><h3>托盘常驻</h3><p>关闭窗口后仍可接收材料，双击托盘图标可重新打开</p></div>
+    <details className="technical-info"><summary>技术信息</summary><p>Windows 11 · Tauri 2 / WebView2 · React 19 · Python / FastAPI · SQLite</p></details>
+    <a className="license-link" href="/third-party-licenses.txt" target="_blank" rel="noreferrer">查看第三方许可 <Icon name="external" size={13}/></a>
+    <FeedbackLine result={feedback}/></section>
+}
+const tabs = {appearance:'外观与主题',network:'手机与网络',models:'识别与模型',backup:'数据与备份',about:'关于'} as const
+export function SettingsView({section, notify}: {section:string|null; notify:(message:string)=>void}) {
+  const tab = section && Object.hasOwn(tabs,section) ? section : 'appearance'
+  const [data, setData] = useState<Settings | null>(null)
+  const [restricted, setRestricted] = useState(false)
+  const [error, setError] = useState('')
+  const [revision, setRevision] = useState(0)
+  function describe(e: unknown) {
+    if (e instanceof ApiError && e.status === 403) { setRestricted(true); return '' }
+    return errorText(e)
+  }
+  useEffect(() => {
+    const abort = new AbortController()
+    get<Settings>('/settings', abort.signal).then(value => {
+      if (!abort.signal.aborted) setData(value)
+    }).catch(e => { if (!abort.signal.aborted) setError(describe(e)) })
+    return () => abort.abort()
+  }, [revision])
+  let content: ReactNode
+  if (restricted) {
+    content = <section className="card local-only"><span className="local-seal"><Icon name="lock" size={27} /></span>
+      <h2>请在本机管理</h2><p>系统设置与数据备份仅限在 Windows 本机桌面端操作</p>
+      <a className="btn secondary" href="#capture"><Icon name="phone" size={16} />前往手机采集</a></section>
+  } else if (!data) {
+    content = <div className="card local-only" role="status">{error || '正在读取本机设置…'}
+      {error && <button className="btn secondary" onClick={() => { setError(''); setRevision(n => n + 1) }}>重新加载</button>}</div>
+  } else {
+    content = <><nav className="setting-tabs" aria-label="设置分类">{Object.entries(tabs).map(([key,label])=><button key={key} aria-pressed={tab===key} onClick={()=>{location.hash='settings?tab='+key}}>{label}</button>)}</nav>
+      {tab==='appearance' && <ThemeSettings/>}
+      {tab==='network' && <><DesktopCard initial={data} describe={describe}/><DeviceManager notify={notify}/></>}
+      {tab==='models' && <div className="settings-grid"><ModelCard initial={data.llm} describe={describe}/><TextModelCard initial={data.text_llm} describe={describe}/></div>}
+      {tab==='backup' && <BackupCard storage={data.storage} describe={describe} notify={notify}/>}
+      {tab==='about' && <AboutCard initial={data}/>}</>
+  }
+  return <div className="settings-page"><h1>设置与关于</h1>{content}</div>
+}
+

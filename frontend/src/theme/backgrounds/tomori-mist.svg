@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 720" fill="none">
+<metadata>SPDX-License-Identifier: MIT
+MIT License
+
+Copyright (c) 2026 reimburse-desk contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</metadata>
+<defs>
+  <linearGradient id="tide" x2=".85" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#aecfda"/><stop offset="1" stop-color="#517d9f"/></linearGradient>
+  <pattern id="rain" width="124" height="158" patternUnits="userSpaceOnUse" patternTransform="rotate(16)">
+    <path d="M22 24v15m72 57v9" stroke="#7399b1" stroke-width="1.5" stroke-linecap="round"/>
+    <circle cx="62" cy="66" r="2" fill="#638795"/><circle cx="10" cy="142" r="1.4" fill="#7995b2"/>
+  </pattern>
+  <path id="star" d="M0-13 3-3 13 0 3 3 0 13-3 3-13 0-3-3Z"/>
+</defs>
+<path fill="url(#rain)" d="M0 0h520v720H0z"/>
+<g fill="none" stroke="url(#tide)">
+  <path d="M-35 532Q80 437 183 502T398 468T580 455M-30 548Q80 455 184 519T400 486T580 474"/>
+  <path d="m105 247 105-66 76 48 106-109" stroke-dasharray="3 6"/>
+  <path d="M165 360q0 13-10 13t-7-14l11-23Z"/>
+</g>
+<g fill="#6b9cb8"><use href="#star" transform="translate(210 181)"/><use href="#star" transform="translate(392 120) scale(.65)"/>
+  <circle cx="105" cy="247" r="3"/><circle cx="286" cy="229" r="3.5"/></g>
+<g transform="translate(288 405) rotate(-31)" stroke="#6e91aa" fill="none">
+  <rect x="-49" y="-14" width="98" height="28" rx="14" stroke-width="2"/><rect x="-13" y="-11" width="26" height="22" rx="4"/>
+  <path d="M-34-4h3m4 8h3m48-8h3m4 8h3" stroke-width="3" stroke-linecap="round"/>
+</g>
+</svg>

@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { ImportPanel, Library, uploadClipboardFiles, type useImport } from '../src/materials'
+import { friendlyMessage, readRoute, type Expense, type JobStatus, type SourceFile } from '../src/api'
+import { CaptureView } from '../src/CaptureView'
+import { expensePatch } from '../src/ExpenseForm'
+
+test('editing one field from an old window only patches that field and its lock', () => {
+  const fields = {title: '旧标题', category: 'general' as const, reason: '', expense_date: null, claim_amount_cents: 7000}
+  const locks = {title_locked: false, category_locked: false, reason_locked: false}
+  const item = {...fields, ...locks, amount_locked: false} as Expense
+  assert.deepEqual(expensePatch(item, {...fields, reason: '新事由'}, {...locks, reason_locked: true}, false),
+    {reason: '新事由', reason_locked: true, expected_reason: ''})
+  assert.deepEqual(expensePatch(item, fields, {...locks, title_locked: true}, false), {title_locked: true})
+  assert.deepEqual(expensePatch(item, fields, locks, false), {})
+})
+
+test('clipboard rejects the whole batch before calling upload', async () => {
+  const limit = 64 * 1024 * 1024
+  const uploads: File[][] = []
+  const upload = async (files: File[], auto: boolean) => {
+    assert.equal(auto, true)
+    uploads.push(files)
+    return 'ok'
+  }
+  const files = (sizes: number[]) => sizes.map(size => ({size} as File))
+  assert.match(await uploadClipboardFiles(files(Array(21).fill(1)), upload), /20 份/)
+  assert.match(await uploadClipboardFiles(files([limit / 2, limit / 2 + 1]), upload), /64 MiB/)
+  assert.equal(uploads.length, 0)
+  const boundary = files([limit - 19, ...Array(19).fill(1)])
+  assert.equal(await uploadClipboardFiles(boundary, upload), 'ok')
+  assert.deepEqual(uploads, [boundary])
+})
+
+function materialReceipt(jobStatus: JobStatus, status: SourceFile['status']) {
+  const file = {sha256: 'test-digest', original_name: 'receipt.png', format: 'png', role: 'other',
+    status, amount_cents: null} as SourceFile
+  const batch: ReturnType<typeof useImport> = {progress: '', receipts: [{id: 'paste', digest: file.sha256, jobStatus, name: file.original_name}],
+    retry: async () => {}, clear: () => {}, forget: () => {}, nativePaste: async () => '', upload: async () => ''}
+  return renderToStaticMarkup(<ImportPanel batch={batch} files={[file]} refresh={async () => {}} />)
+}
+
+test('only eligible legacy materials offer title-only recognition', () => {
+  const material = {sha256: 'old', original_name: 'scan.pdf', format: 'pdf', role: 'detail', status: 'parsed'} as SourceFile
+  const showsAction = (title: string | null, overrides: Partial<SourceFile> = {}, sealed = false) => {
+    const items = sealed ? [{sealed: true, attachments: [{sha256: material.sha256}]} as Expense] : []
+    const html = renderToStaticMarkup(<Library files={[{...material, item_title: title, ...overrides}]}
+      items={items} refresh={async () => {}} onDeleted={() => {}} />)
+    return html.includes('补识别商品名')
+  }
+  for (const title of [null, '  ', '资料夹（加厚', '投影幕…', '办公用品...']) assert.equal(showsAction(title), true)
+  for (const title of ['资料夹（加厚）', '六角扳手']) assert.equal(showsAction(title), false)
+  assert.equal(showsAction(null, {status: 'unrecognized'}), false)
+  assert.equal(showsAction(null, {manually_verified: true}), false)
+  assert.equal(showsAction(null, {}, true), false)
+})
+
+test('legacy HEIC and HEIF links open the PNG upload for the matching original', t => {
+  const url = new URL('http://localhost/')
+  Object.defineProperty(globalThis, 'location', {configurable: true, value: url})
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location') })
+  const files = ['heic', 'heif'].map(format => ({
+    sha256: format === 'heic' ? '1'.repeat(64) : '2'.repeat(64), format, status: 'parsed',
+    role: 'detail', original_name: '旧材料.' + format, item_title: null,
+  } as SourceFile))
+  for (const file of files) {
+    const library = renderToStaticMarkup(<Library files={[file]} items={[]} refresh={async () => {}} onDeleted={() => {}} />)
+    assert.doesNotMatch(library, />补识别商品名<\/button>/)
+    const link = library.match(/href="([^"]+)">去手机采集页补传识别 PNG<\/a>/)
+    assert.ok(link)
+    url.hash = link[1]
+    const {page, productNameDigest} = readRoute()
+    assert.equal(page, 'capture')
+    assert.equal(productNameDigest, file.sha256)
+    const capture = renderToStaticMarkup(<CaptureView productNameDigest={productNameDigest} files={files} items={[]}
+      refresh={async () => {}} notify={() => {}} token="" changeToken={() => {}} />)
+    assert.ok(capture.includes(file.original_name))
+    assert.ok(!capture.includes(files.find(other => other !== file)!.original_name))
+    assert.match(capture, /<input[^>]+type="file"[^>]+accept="image\/png"/)
+  }
+})
+
+test('diagnostics retain actionable Chinese while suppressing provider and validator details', () => {
+  const fallback = '请核对材料'
+  for (const raw of ['Failed to fetch', '解析失败：Internal Server Error', {msg: 'Field required'}])
+    assert.equal(friendlyMessage(raw, fallback), fallback)
+  assert.equal(friendlyMessage('Value error, 金额超过上限', fallback), '金额超过上限')
+  assert.equal(friendlyMessage('缺少设备配对凭据（X-Device-Token）', fallback), '缺少设备凭据')
+})
+
+test('the materials panel offers retry only after recognition finishes without a result', () => {
+  for (const status of ['unrecognized', 'failed', 'limited'] as const) {
+    const html = materialReceipt('done', status)
+    assert.match(html, /已收件，未识别出有效信息/)
+    assert.match(html, /<div class="actions"><button[^>]*class="text-button"[^>]*>重新识别<\/button>/)
+    assert.doesNotMatch(materialReceipt('running', status), /重新识别/)
+  }
+  assert.doesNotMatch(materialReceipt('done', 'parsed'), /未识别出有效信息|重新识别/)
+})

@@ -1,0 +1,400 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import socket
+from threading import Event
+from urllib.error import HTTPError
+from uuid import uuid4
+from zipfile import ZipFile
+
+import pytest
+
+from backend.core.models import ExpenseAttachment, ExpenseFields
+from backend.infra import backup
+from backend.infra.db import SCHEMA_VERSION, source
+from backend.infra.ocr import llm_vision
+from backend.infra.service import Service
+from test_backup_and_settings import Registry, SECRET
+from test_capture_api import REMOTE, scan_pdf
+
+
+BASE = "https://text.example.com"
+TEXT_ENDPOINT = {"base_url": BASE, "model": "synthetic-text"}
+RECEIPT = "账单详情\n本次扣款:12.34\n品名:合成纸张\n商户单号:QA001"
+CHOICE = dict(role="payment", paid_line_id="L2", item_title="合成纸张", order_placeholder="[ORD_1]")
+
+
+def envelope(choice):
+    return json.dumps({"choices": [{"message": {"content": json.dumps(choice)}}]}).encode()
+
+
+class OCR:
+    def recognize(self, path):
+        return path.read_bytes().decode()
+
+
+def setup_service(tmp_path, send, ocr=None):
+    service = Service(tmp_path / "synthetic", ocr or OCR(), None, llm_transport=send)
+    service.initialize()
+    service.settings.update({"text_llm": TEXT_ENDPOINT})
+    return service
+
+
+def intake(service, text, **options):
+    receipt, _ = service.capture_file(text.encode(), "synthetic.png", uuid4().hex, device_id=None,
+                                     group_mode=options.pop("group_mode", "auto"), **options)
+    assert service.process_next_job()
+    receipt = service.get_capture(receipt.capture_id)
+    with service.db.transaction() as db:
+        return source(db, receipt.sha256), receipt
+
+
+def test_opt_in_local_gate_cache_budget_and_current_document(tmp_path, pdf, xml):
+    sent = []
+
+    def send(request, timeout):
+        sent.append(json.loads(request.data))
+        return envelope(CHOICE)
+
+    service = setup_service(tmp_path, send)
+    local, _ = intake(service, RECEIPT)
+    assert not sent and local.paid_amount_cents is None
+    service.settings.update({"text_llm": {"enabled": True, "monthly_max_calls": 1}})
+    complete, _ = intake(service, "账单详情\n实付款:12.34\n商品名称:纸张")
+    assert complete.valid_paid_amount == 1234
+    for name, data in (("bill.xml", xml()), ("bill.pdf", pdf(["电子发票", "发票号:12345678901234567890", "价税合计 1.00"]))):
+        service.capture_file(data, name, uuid4().hex, device_id=None)
+        assert service.process_next_job()
+    assert not sent
+
+    for serial in ("QA002", "QA003"):
+        result, receipt = intake(service, RECEIPT.replace("QA001", serial))
+        assert not receipt.job_error and result.valid_paid_amount == 1234
+        assert (result.item_title, result.order_no) == ("合成纸张", serial)
+        assert service.items(receipt.expense_id)[0]["confirmed_amount_cents"] == 1234
+    assert len(sent) == 1 and "QA002" not in str(sent)
+    with service.db.transaction() as db:
+        cached = db.execute("SELECT selection_json FROM text_llm_cache").fetchone()[0]
+        assert "QA002" not in cached and "[ORD_1]" in cached
+    denied, receipt = intake(service, RECEIPT.replace("12.34", "9.01"))
+    assert receipt.job_status == "done" and "上限" in receipt.job_error
+    assert denied.role == "payment" and denied.paid_amount_cents is None and len(sent) == 1
+    usage = service.text_assistant.usage()
+    assert (usage["calls"], usage["successes"], usage["failures"], usage["cache_hits"]) == (1, 1, 0, 1)
+    assert usage["estimated_tokens"] > 0
+
+
+@pytest.mark.parametrize("failure", ["500", "timeout", "json", "fields"])
+def test_failure_keeps_local_evidence_and_receipt(tmp_path, failure):
+    def send(request, timeout):
+        if failure == "500":
+            raise HTTPError(request.full_url, 500, SECRET, {}, None)
+        if failure == "timeout":
+            raise TimeoutError(SECRET)
+        return SECRET.encode() if failure == "json" else envelope({"paid_amount_cents": 999999})
+
+    service = setup_service(tmp_path, send)
+    service.settings.update({"text_llm": {"enabled": True, "api_key": SECRET}})
+    result, receipt = intake(service, "账单详情\n支付金额:6.78\n支付日期:2026-01-23\n交易单号:QA0099")
+    assert result.valid_paid_amount == 678 and result.order_no == "QA0099" and str(result.event_date) == "2026-01-23"
+    assert service.items(receipt.expense_id)[0]["confirmed_amount_cents"] == 678
+    assert receipt.job_status == "done" and receipt.job_error and SECRET not in receipt.job_error
+    usage = service.text_assistant.usage()
+    assert (usage["failures"], usage["calls"], usage["successes"]) == (1, 1, 0)
+    with service.db.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM text_llm_cache").fetchone()[0] == 0
+
+
+def test_api_draft_secret_binding_and_test_budget(server):
+    seen = []
+    def send(request, timeout):
+        seen.append((request.full_url, request.get_header("Authorization")))
+        return envelope({"ok": True})
+
+    with server(start_worker=False, llm_transport=send, autostart_registry=Registry()) as api:
+        path = "/api/settings/text-llm/test"
+        assert api.request("POST", path, headers=REMOTE).status == 403
+        reply = api.request("PATCH", "/api/settings", body={"text_llm": {
+            **TEXT_ENDPOINT, "expected_base_url": "", "api_key": SECRET, "monthly_max_calls": 2}})
+        assert reply.status == 200 and SECRET[-4:].encode() not in reply.data
+        text = reply.json()["text_llm"]
+        assert text["has_api_key"] and not text["enabled"] and not reply.json()["llm"]["has_api_key"]
+        assert api.request("POST", path).status == 200
+        second = "https://synthetic.example.com"
+        assert api.request("POST", path, body={"base_url": second, "expected_base_url": BASE}).status == 200
+        assert seen == [(BASE + "/chat/completions", "Bearer " + SECRET), (second + "/chat/completions", None)]
+        for url in ("http://synthetic.example.com", "https://127.0.0.1", "https://[::1]", "https://test.internal"):
+            assert api.request("POST", path, body={"base_url": url}).status == 422
+        stale = {"api_key": SECRET, "expected_base_url": second}
+        for method, route, body in (("POST", path, stale), ("PATCH", "/api/settings", {"text_llm": stale})):
+            res = api.request(method, route, body=body)
+            assert res.status == 409 and SECRET.encode() not in res.data
+        assert api.request("POST", path, body={"monthly_max_calls": 10}).status == 422
+        state = api.request("GET", "/api/settings").json()["text_llm"]
+        assert state["base_url"] == BASE and state["usage"]["calls"] == len(seen) == 2
+        changed = api.request("PATCH", "/api/settings", body={"text_llm": {"base_url": second}})
+        assert not changed.json()["text_llm"]["has_api_key"]
+
+
+def test_mixed_dns_answers_never_connect(tmp_path, monkeypatch):
+    service = setup_service(tmp_path, llm_vision.transport)
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, 443)) for host in ("8.8.8.8", "127.0.0.1")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: addresses)
+    monkeypatch.setattr(socket, "create_connection", lambda *args: pytest.fail("unexpected connect"))
+    with pytest.raises(ValueError, match="非公网"):
+        service.test_text_llm({})
+
+
+@pytest.mark.parametrize("job", ["probe", "recognize"])
+def test_final_authorization_after_preparation(tmp_path, monkeypatch, job):
+    service = setup_service(tmp_path, lambda *args: pytest.fail("authorization was revoked"))
+    service.settings.update({"text_llm": {"enabled": True, "api_key": SECRET}})
+    prepared, resume = Event(), Event()
+    request = llm_vision.Request
+    def pause(*args, **kwargs):
+        encoded = request(*args, **kwargs)
+        prepared.set()
+        assert resume.wait(5)
+        return encoded
+    monkeypatch.setattr(llm_vision, "Request", pause)
+    with ThreadPoolExecutor() as pool:
+        task = pool.submit(service.test_text_llm, {}) if job == "probe" else pool.submit(intake, service, RECEIPT)
+        try:
+            assert prepared.wait(5)
+            service.settings.update({"text_llm": {"enabled": False, "base_url": "https://other.example.com"}})
+        finally:
+            resume.set()
+        if job == "probe":
+            with pytest.raises(ValueError, match="变更"):
+                task.result()
+        else:
+            result, receipt = task.result()
+            assert receipt.job_status == "done" and "授权" in receipt.job_error and result.role == "payment"
+    assert service.text_assistant.usage()["calls"] == 0
+
+
+def test_scanned_pdf_direct_import_and_hot_restore(tmp_path):
+    class ScanOCR:
+        def recognize(self, path):
+            return RECEIPT
+    service = setup_service(tmp_path, lambda *args: envelope(CHOICE), ScanOCR())
+    service.settings.update({"text_llm": {"enabled": True, "api_key": SECRET}})
+    result, _ = service.import_file(scan_pdf(), "scan.pdf")
+    scan_hash = result.sha256
+    assert result.paid_amount_cents is None and service.process_next_job()
+    with service.db.transaction() as db:
+        assert source(db, result.sha256).valid_paid_amount == 1234
+    root = service.db.location.parent
+    archive = backup.create_backup(root, tmp_path / "snapshot.zip")
+    target = tmp_path / "restored"
+    assert backup.restore_backup(archive, target)["schema_version"] == SCHEMA_VERSION
+    with ZipFile(archive) as z:
+        assert "settings.json" not in z.namelist() and SECRET.encode() not in z.read(backup.DATABASE)
+    restored = Service(target, ScanOCR(), None, llm_transport=lambda *a: pytest.fail("cache missed"))
+    restored.initialize()
+    assert not restored.settings.load().text_llm.enabled
+    restored.settings.update({"text_llm": {**TEXT_ENDPOINT, "enabled": True}})
+    result, _ = intake(restored, "different original, same OCR")
+    assert result.valid_paid_amount == 1234 and restored.text_assistant.usage()["cache_hits"] == 1
+    with service.db.transaction(write=True) as db:
+        db.execute("DROP TABLE text_llm_cache")
+        db.execute("DROP TABLE text_llm_usage")
+        db.execute("PRAGMA user_version=10")
+    old = backup.create_backup(root, tmp_path / "v10.zip")
+    assert backup.restore_backup(old, target)["schema_version"] == 10
+    restored.initialize()
+    with restored.db.transaction() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert source(db, scan_hash).valid_paid_amount == 1234
+    assert restored.text_assistant.usage()["calls"] == 0
+
+
+def test_duplicate_debit_and_manual_locks_after_assist(tmp_path):
+    service = setup_service(tmp_path, lambda *_: envelope(CHOICE | {"category": "transport"}))
+    service.settings.update({"text_llm": {"enabled": True}})
+    first, second, sealed = [service.create(ExpenseFields(title=title, claim_amount_cents=0)).id
+                             for title in ("甲事项", "乙事项", "已封板")]
+    service.update(first, {"claim_amount_cents": 800})
+    for owner, label in ((first, "合成甲"), (second, "合成乙")):
+        result, _ = intake(service, RECEIPT + "\n收货人:" + label, group_mode="expense", expense_id=owner)
+        assert result.valid_paid_amount == 1234 and result.order_no == "QA001"
+    for owner in (first, second):
+        item = service.items(owner)[0]
+        assert "跨事项重复实付" in item["payment_warning"] and item["confirmed_amount_cents"] is None
+    item = service.items(first)[0]
+    assert (item["claim_amount_cents"], item["title"], item["category"]) == (800, "甲事项", "general")
+    receipt, _ = service.capture_file((RECEIPT + "\n收货人:合成丙").encode(), "sealed.png", uuid4().hex,
+                                      device_id=None, group_mode="expense", expense_id=sealed)
+    service.seal(sealed, True)
+    assert service.process_next_job()
+    with service.db.transaction() as db:
+        assert source(db, receipt.sha256).valid_paid_amount is None
+    usage = service.text_assistant.usage()
+    assert (usage["calls"], usage["cache_hits"]) == (1, 1)
+
+
+def test_complete_refund_and_foreign_transaction_skip_transport(tmp_path):
+    calls = []
+    def send(request, timeout):
+        calls.append(request.full_url)
+        return envelope({"role": "payment", "paid_line_id": "L2", "item_title": "试验纸"})
+
+    service = setup_service(tmp_path, send)
+    service.settings.update({"text_llm": {"enabled": True}})
+    receipt = "账单详情\n支付金额:12.34\n商品名称:试验纸\n商户名称:合成商店\n支付日期:2026-01-23\n商户单号:QA0001\n"
+    for negative in ("已全额退回", "币种 TWD"):
+        result, delivery = intake(service, receipt + negative)
+        assert delivery.job_status == "done" and result.payment_exceptions and result.paid_amount_cents is None
+    usage = service.text_assistant.usage()
+    assert calls == [] and (usage["calls"], usage["cache_hits"]) == (0, 0)
+    partial, _ = intake(service, receipt.replace("商户单号:QA0001\n", "") + "已退回")
+    assert len(calls) == 1 and partial.paid_amount_cents is None
+
+
+@pytest.mark.parametrize("adapter,paused_at", [("text", "prepared"), ("text", "upload"), ("vision", "prepared")])
+def test_seal_serializes_with_final_upload(tmp_path, monkeypatch, adapter, paused_at):
+    reached, resume, seal_waiting = Event(), Event(), Event()
+    sends = []
+    def pause():
+        reached.set()
+        assert resume.wait(5)
+    def send(request, timeout):
+        if paused_at == "upload":
+            pause()
+        sends.append(service.items(owner)[0]["sealed"])
+        return envelope(CHOICE)
+
+    class ReceiptOCR:
+        def recognize(self, path):
+            return RECEIPT
+    service = setup_service(tmp_path, send, ReceiptOCR())
+    if adapter == "vision":
+        service.settings.update({"llm": {"enabled": True, "base_url": "https://vision.example.com", "model": "synthetic",
+                                         "send_payment_images": True}})
+    else:
+        service.settings.update({"text_llm": {"enabled": True}})
+    owner = service.create(ExpenseFields(title="封板并发", claim_amount_cents=0)).id
+    receipt, _ = service.capture_file(b"\x89PNG\r\n\x1a\nsynthetic", "race.png", uuid4().hex, device_id=None,
+                                      group_mode="expense", expense_id=owner)
+    if paused_at == "prepared":
+        make_request = llm_vision.Request
+        def prepare(*args, **kwargs):
+            request = make_request(*args, **kwargs)
+            pause()
+            return request
+        monkeypatch.setattr(llm_vision, "Request", prepare)
+
+    with ThreadPoolExecutor() as pool:
+        job = pool.submit(service.process_next_job)
+        try:
+            assert reached.wait(5)
+            review_lock = service._review_lock
+            def observe(digest):
+                assert digest == receipt.sha256
+                seal_waiting.set()
+                return review_lock(digest)
+            monkeypatch.setattr(service, "_review_lock", observe)
+            seal = pool.submit(service.seal, owner, True)
+            assert seal_waiting.wait(5)
+            if paused_at == "prepared":
+                assert seal.result(timeout=5)["sealed"]
+            else:
+                assert not seal.done() and not service.items(owner)[0]["sealed"]
+        finally:
+            resume.set()
+        assert job.result(timeout=5) and seal.result(timeout=5)["sealed"]
+    assert sends == ([False] if paused_at == "upload" else [])
+    assert service.text_assistant.usage()["calls"] == len(sends)
+
+
+def test_seal_rechecks_new_attachments_before_commit(tmp_path, monkeypatch):
+    service = setup_service(tmp_path, lambda *_: pytest.fail("unexpected upload"))
+    owner = service.create(ExpenseFields(title="并发关联", claim_amount_cents=0)).id
+    first, _ = intake(service, "合成甲", group_mode="expense", expense_id=owner)
+    second, _ = intake(service, "合成乙", group_mode="none")
+    locks = {f.sha256: service._review_lock(f.sha256) for f in (first, second)}
+    attempts = []
+    first_lookup, added_lookup = Event(), Event()
+    def observe(digest):
+        attempts.append(digest)
+        (first_lookup if digest == first.sha256 else added_lookup).set()
+        return locks[digest]
+    monkeypatch.setattr(service, "_review_lock", observe)
+    with ThreadPoolExecutor() as pool:
+        with locks[second.sha256]:
+            with locks[first.sha256]:
+                seal = pool.submit(service.seal, owner, True)
+                assert first_lookup.wait(5)
+                service.attach(ExpenseAttachment(expense_id=owner, sha256=second.sha256))
+            assert added_lookup.wait(5) and not seal.done()
+        assert seal.result(timeout=5)["sealed"]
+    assert attempts == [first.sha256, *sorted(locks)]
+
+
+def test_disabled_historical_http_endpoint_is_isolated_from_text_settings(server, tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    path = root / "settings.json"
+    old = {"enabled": False, "base_url": "http://vision.example.com", "model": "vision", "api_key": SECRET}
+    path.write_text(json.dumps({"llm": old}))
+    sent = []
+    def send(request, timeout):
+        sent.append((request.full_url, request.get_header("Authorization")))
+        return envelope({"ok": True})
+
+    with server(start_worker=False, llm_transport=send, autostart_registry=Registry()) as api:
+        patch = {"text_llm": {"enabled": True, **TEXT_ENDPOINT, "api_key": "synthetic-text-key", "expected_base_url": ""}}
+        reply = api.request("PATCH", "/api/settings", body=patch)
+        assert reply.status == 200 and SECRET.encode() not in reply.data and b"synthetic-text-key" not in reply.data
+        saved = json.loads(path.read_text())
+        assert saved["llm"].items() >= old.items()
+        assert api.request("POST", "/api/settings/text-llm/test").status == 200
+        assert api.request("POST", "/api/settings/text-llm/test", body={"base_url": "https://draft.example.com"}).status == 200
+        assert api.request("POST", "/api/settings/llm/test").status == 422
+        assert api.request("PATCH", "/api/settings", body={"llm": {"enabled": True}}).status == 422
+        assert api.request("PATCH", "/api/settings", body={"llm": {"base_url": old["base_url"]}}).status == 422
+        assert api.request("POST", "/api/settings/text-llm/test", body={"base_url": old["base_url"]}).status == 422
+        patch["text_llm"]["expected_base_url"] = BASE
+        saved["llm"]["enabled"] = True
+        path.write_text(json.dumps(saved))
+        assert api.request("PATCH", "/api/settings", body=patch).status == 422
+        assert api.request("POST", "/api/settings/text-llm/test").status == 422
+    assert sent == [(BASE + "/chat/completions", "Bearer synthetic-text-key"), ("https://draft.example.com/chat/completions", None)]
+
+
+def test_provider_cache_namespace_and_restore_of_unattributable_v11_cache(tmp_path):
+    sent = []
+    def send(request, timeout):
+        sent.append(request.full_url)
+        return envelope(CHOICE | {"item_title": None if "other" in request.full_url else CHOICE["item_title"]})
+
+    service = setup_service(tmp_path, send)
+    configs = [
+        ("https://FIRST.example.com:443/v1/", "合成纸张"), ("https://other.example.com/v1", None),
+        ("https://first.example.com/v1", "合成纸张"), ("https://first.example.com/V1", "合成纸张"),
+        ("https://first.example.com:8443/v1", "合成纸张"),
+    ]
+    for i, (url, title) in enumerate(configs):
+        service.settings.update({"text_llm": {"enabled": True, "base_url": url}})
+        result, _ = intake(service, RECEIPT.replace("QA001", f"QA00{i}"))
+        assert result.item_title == title
+    usage = service.text_assistant.usage()
+    assert usage["calls"] == len(sent) == 4 and usage["cache_hits"] == 1
+    with service.db.transaction(write=True) as db:
+        db.execute("ALTER TABLE text_llm_cache RENAME TO qualified")
+        db.execute("""CREATE TABLE text_llm_cache(text_sha256 TEXT, prompt_version TEXT, model TEXT, selection_json TEXT,
+                   PRIMARY KEY(text_sha256,prompt_version,model))""")
+        db.execute("INSERT INTO text_llm_cache SELECT text_sha256,prompt_version,model,selection_json FROM qualified LIMIT 1")
+        db.execute("DROP TABLE qualified")
+        db.execute("PRAGMA user_version=11")
+    archive = backup.create_backup(service.db.location.parent, tmp_path / "legacy.zip")
+    target = tmp_path / "recovered"
+    assert backup.restore_backup(archive, target)["schema_version"] == 11
+    restored = Service(target, OCR(), None, llm_transport=send)
+    restored.initialize()
+    assert restored.text_assistant.usage() == usage
+    with restored.db.transaction() as db:
+        assert db.execute("SELECT count(*) FROM text_llm_cache").fetchone()[0] == 0
+        assert source(db, result.sha256).order_no == result.order_no
+    restored.settings.update({"text_llm": {**TEXT_ENDPOINT, "enabled": True}})
+    fresh, _ = intake(restored, RECEIPT.replace("QA001", "QA008"))
+    assert fresh.item_title == "合成纸张" and len(sent) == 5

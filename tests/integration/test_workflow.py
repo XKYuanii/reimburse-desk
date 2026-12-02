@@ -1,0 +1,125 @@
+from io import BytesIO
+from collections import Counter
+from zipfile import ZipFile
+
+from openpyxl import load_workbook
+from pypdf import PdfReader
+
+from backend.core.matcher import content_hash
+
+
+def test_full_reimbursement_package(api, pdf, xml, ofd, number):
+    spring = api.expense("金属弹簧", 7000)
+    camera = api.expense("摄像头", 6660)
+    subscription = api.expense("Subscription", 6990)
+    transport = api.expense("金属加工厂车费", 4839, category="transport")
+    originals = {}
+
+    def link(item, name, content, allocation=None):
+        digest = api.add(name, content)
+        originals[digest] = content
+        return api.attach(item, digest, allocation)
+
+    link(spring, "弹簧发票.xml", xml(invoice_no="10123456789012345678"))
+    link(spring, "商品详情.jpg", "弹簧商品详情".encode())
+    pay = link(spring, "支付记录.jpg", "弹簧支付成功\n支付金额 70.00".encode()).split("/")[-1]
+    link(camera, "摄像头发票.xml", xml("66.60", "20123456789012345678"))
+    for amount in (2780, 3880):
+        link(camera, "支付记录.jpg", f"摄像头支付成功\n支付金额 {amount / 100:.2f}".encode(), amount)
+        link(camera, "商品详情.jpg", f"摄像头商品详情 {amount}".encode(), amount)
+    link(subscription, "数电票.xml", xml())
+    link(subscription, "数电票.ofd", ofd({"Doc_0/Attachs/original_invoice.xml": xml()}))
+    link(subscription, "数电票.pdf", pdf(["电子发票", "发票号码：" + number, "（小写）￥70.00"]))
+    link(subscription, "订单.jpg", "订单详情 实付69.90".encode())
+    link(subscription, "订阅支付.png", "支付成功\n支付金额 69.90".encode())
+    shared = api.add("共享说明.txt", b"note")
+    originals[shared] = b"note"
+    api.attach(subscription, shared)
+    api.attach(spring, shared)
+    paths = []
+    for idx, (vendor, total) in enumerate([("曹操", "28.01"), ("滴滴", "20.38")]):
+        link(transport, vendor + "发票.xml", xml(total, str(3 + idx) + number[1:]))
+        paths.append(link(transport, vendor + "行程单.pdf", pdf([vendor + "出行行程单", "合计 " + total])))
+        link(transport, vendor + "支付记录.jpg", (vendor + "支付成功\n支付金额 " + total).encode())
+    assert api.request("GET", transport).json()["status"]["missing"] == ["itinerary_copy", "reason"]
+    assert api.request("POST", paths[0] + "/reason").status == 422
+    assert api.request("PATCH", transport, body={"reason": "金属加工厂现场验收"}).status == 200
+    previews = []
+    for path, mode in zip(paths, ["overlay", "appendix"]):
+        digest = path.rsplit("/", 1)[1]
+        copy = api.request("POST", path + "/reason", body={"mode": mode, "expected_reason": "金属加工厂现场验收"}).json()
+        assert copy["mode"] == mode
+        previews.append(path + "/preview?copy_hash=" + copy["sha256"])
+        original = api.request("GET", f"/api/files/{digest}/preview")
+        assert original.data == originals[digest] and original.headers["content-type"] == "application/pdf"
+        preview = api.request("GET", previews[-1])
+        pages = PdfReader(BytesIO(preview.data)).pages
+        assert len(pages) == (1 if mode == "overlay" else 2)
+        assert "出行事由：金属加工厂现场验收" in pages[-1].extract_text()
+
+    items = api.request("GET", "/api/expenses").json()
+    assert {i["status"]["light"] for i in items} == {"green"}
+    response = api.request("GET", "/api/export")
+    assert response.headers["content-type"] == "application/zip"
+    with ZipFile(BytesIO(response.data)) as archive:
+        assert "manifest.json" not in archive.namelist()
+        folders = [info.filename for info in archive.infolist() if info.is_dir()]
+        assert folders[0] == "金属弹簧 70元/" and folders[2] == "报销事项03 69.9元/"
+        assert folders[1].startswith("摄像头") and folders[1].endswith(" 66.6元/")
+        assert folders[3].count("金属加工厂") == 1 and "现场验收" in folders[3] and folders[3].endswith(" 48.39元/")
+        wb = load_workbook(BytesIO(archive.read("报销清单.xlsx")), data_only=True)
+        assert wb.sheetnames == ["报销事项"]
+        assert [r[1] for r in list(wb.active.values)[1:]] == [70, 66.6, 69.9, 48.39, 254.89]
+        for item, folder in zip(items, folders, strict=True):
+            attachments = item["attachments"]
+            paths = [p for p in archive.namelist() if p.startswith(folder) and p != folder]
+            assert Counter(content_hash(archive.read(p)) for p in paths if "（事由副本）" not in p) == Counter(
+                a["sha256"] for a in attachments)
+            assert Counter(content_hash(archive.read(p)) for p in paths if "（事由副本）" in p) == Counter(
+                a["derived"]["sha256"] for a in attachments if a["derived"])
+        bills = api.request("GET", "/api/invoices").json()
+        assert len(bills) == 5 and sum(b["amount_cents"] for b in bills) == 25499
+        assert len(next(b for b in bills if b["invoice_no"] == number)["source_hashes"]) == 3
+
+    api.request("PATCH", transport, body={"reason": "重新核对路线"})
+    assert all(api.request("GET", url).status == 404 for url in previews)
+    assert api.request("DELETE", spring).status == 204
+    assert api.request("GET", spring).status == 404
+    assert api.request("GET", "/api/files/" + pay).status == 200
+    assert shared in {a["sha256"] for a in api.request("GET", subscription).json()["attachments"]}
+
+def test_parsed_and_pending_through_board_export_and_manual_verification(api, xml, number):
+    item = api.expense("测试费用", 8300)
+    for name, data in [("支付.jpg", "支付成功\n支付金额 83.00".encode()), ("详情.jpg", "订单详情".encode()), ("票.xml", xml())]:
+        api.attach(item, api.add(name, data))
+    scan = api.add("扫描票.xml", xml(total="1,234.567", invoice_no="0"*20))
+    api.attach(item, scan)
+
+    def snapshot(expected_pending):
+        with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as z:
+            assert "manifest.json" not in z.namelist()
+            wb = load_workbook(BytesIO(z.read("报销清单.xlsx")))
+            pending = [content_hash(z.read(p)) for p in z.namelist() if p.endswith("（待核对）.xml")]
+            assert pending == expected_pending
+            assert wb.sheetnames == ["报销事项"]
+            return list(wb.active.values)[1:]
+
+    board, = api.request("GET", "/api/expenses").json()
+    assert board["status"]["light"] == "red" and board["status"]["missing"] == ["invoice_amount"]
+    assert snapshot([scan]) == [("测试费用（待核对）", None), ("申报合计", 0)]
+
+    path = f"/api/files/{scan}/invoice"
+    fields = {"invoice_no": "00000000000000000002", "amount_cents": 1300, "issue_date": "2026-05-20"}
+    for invalid in [{"invoice_no": "123"}, {"amount_cents": -1}, {"issue_date": "2026-02-30"}]:
+        assert api.request("PATCH", path, body=fields | invalid).status == 422
+    verified = api.request("PATCH", path, body=fields).json()
+    assert verified["manually_verified"] and verified["invoice"] == fields and verified["event_date"] == fields["issue_date"]
+    assert api.request("GET", item).json()["status"]["light"] == "green"
+    assert snapshot([]) == [("测试费用", 83), ("申报合计", 83)]
+    bills = api.request("GET", "/api/invoices").json()
+    assert all(not b["conflict"] for b in bills) and sum(b["amount_cents"] for b in bills) == 8300
+    corrected = api.request("PATCH", path, body=fields | {"invoice_no": number, "amount_cents": 7000}).json()
+    assert corrected["invoice"]["invoice_no"] == number
+    assert snapshot([]) == [("测试费用（待核对）", None), ("申报合计", 0)]
+    bill, = api.request("GET", "/api/invoices").json()
+    assert (bill["invoice_no"], bill["observed_amounts"], bill["conflict"]) == (number, [7000], False)

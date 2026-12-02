@@ -1,0 +1,71 @@
+{
+  "version": 3,
+  "upload": {
+    "method": "POST",
+    "path": "/api/capture",
+    "content_type": "multipart/form-data",
+    "authentication": { "one_of": ["X-Device-Token: <token>", "Authorization: Bearer <token>"] },
+    "fields": {
+      "capture_id": { "type": "text", "required": true, "pattern": "^[A-Za-z0-9._-]{1,128}$", "reuse_on_retry": true },
+      "file": { "type": "file", "required": true, "bytes": "original", "filename": "original_name", "min_bytes": 1, "max_bytes": 33554432 },
+      "ocr_image": { "type": "file", "required": false, "media_type": "image/png", "bytes": "SDR identification copy", "max_bytes": 33554432 },
+      "expected_sha256": { "type": "text", "pattern": "^[a-fA-F0-9]{64}$", "source": "file" },
+      "expected_size": { "type": "integer", "minimum": 1, "unit": "bytes", "source": "file" },
+      "group_mode": { "type": "text", "enum": ["new", "recent", "expense", "none", "auto"], "default": "none" },
+      "expense_id": { "type": "text", "required_when": { "group_mode": "expense" } },
+      "title": { "type": "text", "stored_max_length": 400, "on_create": "trim; truncate to the first 400 Unicode code points; use a timestamp title when empty" },
+      "category": { "type": "text", "enum": ["general", "transport"], "default": "general" },
+      "reason": { "type": "text", "max_length": 4000 },
+      "role_hint": { "type": "text", "enum": ["payment", "detail", "invoice", "itinerary", "other"] }
+    }
+  },
+  "receipt": {
+    "created": 201,
+    "same_capture_id_and_sha256": 200,
+    "same_capture_id_different_sha256": 409,
+    "fields": {
+      "capture_id": "string", "sha256": "lowercase SHA-256 hex", "size_bytes": "integer",
+      "original_name": "string", "format": "string", "received_at": "UTC ISO 8601",
+      "group_mode": ["new", "recent", "expense", "none", "auto"], "expense_id": ["string", null],
+      "job_status": ["queued", "running", "done", "failed"], "job_error": ["string", null],
+      "deduplicated": "boolean", "file_reused": "boolean"
+    },
+    "dequeue_when": { "status_in": [200, 201], "match_local": ["capture_id", "sha256", "size_bytes"] },
+    "errors_keep_pending": { "400": "check_multipart_boundary_and_parts", "401": "pair_again", "403": "check_origin", "404": "check_expense", "409": "inspect_id_and_original", "413": "check_file_sizes", "422": "check_manifest_and_file", "5xx": "retry", "no_response": "retry" },
+    "current_status": { "method": "GET", "path": "/api/captures/{capture_id}", "remote_authentication": "same_as_upload" }
+  },
+  "reprocess": {
+    "method": "POST", "path": "/api/files/{sha256}/reprocess", "status": 202,
+    "optional_file": "ocr_image", "media_type": "image/png", "max_bytes": 33554432,
+    "remote_authentication": "same_as_upload"
+  },
+  "browser_pairing": {
+    "issue": "POST /api/devices/{device_id}/pairing-code", "issue_access": "direct_loopback",
+    "exchange": "POST /api/devices/exchange", "json_field": "code", "fragment": "#capture?code={code}",
+    "ttl_seconds": 300, "uses": 1
+  },
+  "auto_shortcut": {
+    "name": "扔进报销箱",
+    "share_input": ["files", "images", "PDFs"],
+    "multiple": true,
+    "without_input": "retry_pending",
+    "group_mode": "auto",
+    "independent_captures": true,
+    "steps": ["persist_all_originals_and_manifests", "upload_pending_with_stable_ids", "verify_each_receipt_then_archive"]
+  },
+  "offline": {
+    "pending": "我的 iPhone/报销待传/{capture_id}",
+    "archive": "我的 iPhone/报销已传/{capture_id}",
+    "manifest": "manifest.json",
+    "original": "original/{original_name}",
+    "optional_sidecar": "ocr.png",
+    "manifest_required": ["capture_id", "original_name", "expected_sha256", "expected_size", "group_mode", "created_at"],
+    "manifest_optional": ["parent_capture_id", "expense_id", "title", "category", "reason", "role_hint"],
+    "dependent_group": { "lookup": "/api/captures/{parent_capture_id}", "require_field": "expense_id", "send_group_mode": "expense" },
+    "manifest_example": {
+      "capture_id": "20261201-095500-189001", "original_name": "订单.heic",
+      "expected_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "expected_size": 319821, "group_mode": "new", "created_at": "2026-12-01T09:55:00+08:00"
+    }
+  }
+}

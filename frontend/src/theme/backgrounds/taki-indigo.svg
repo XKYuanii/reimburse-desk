@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 720" fill="none">
+<metadata>SPDX-License-Identifier: MIT
+MIT License
+
+Copyright (c) 2026 reimburse-desk contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</metadata>
+<defs>
+  <linearGradient id="pulse"><stop stop-color="#718399" stop-opacity=".25"/><stop offset=".52" stop-color="#9393ba"/><stop offset="1" stop-color="#777799" stop-opacity=".28"/></linearGradient>
+  <pattern id="beats" width="84" height="88" patternUnits="userSpaceOnUse">
+    <path d="M14 44h9m-4-4v8" stroke="#86889e" opacity=".56"/><circle cx="58" cy="12" r="1.7" fill="#8d91ae"/>
+  </pattern>
+</defs>
+<path fill="url(#beats)" d="M0 0h520v720H0z"/>
+<g fill="none" stroke="#8486a4">
+  <path d="m83 434 190-224 147 56-126 218Z" stroke-dasharray="44 5 2 5"/>
+  <path d="m273 210 21 274M83 434l337-168" opacity=".35"/>
+</g>
+<g stroke="url(#pulse)" fill="none" stroke-linecap="round">
+  <path d="M-15 390h151l18-14 11 30 19-68 15 47 20-10h43l15-32 10 11 16-62 13 91 11-22h45l15 10h146" stroke-width="2.5"/>
+  <path d="M-15 401h150m85-14h39m70-13h43m28 9h115"/>
+</g>
+<g fill="#9093b4"><path d="m273 203 7 7-7 7-7-7Zm20 275 6 6-6 6-6-6Z"/><circle cx="420" cy="266" r="3"/></g>
+<g stroke="#8387a4" stroke-width="2"><path d="M195 538v8m10-12v16m10-21v21m10-15v11m10-5v5"/></g>
+</svg>

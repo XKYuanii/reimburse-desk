@@ -1,0 +1,279 @@
+import re
+from collections.abc import Callable, Iterable
+from io import BytesIO
+
+from pypdf import PdfReader
+
+from .screenshot_parser import parse_screenshot
+from ..bundler import labeled_order
+from ..models import MONEY_WIDTHS, InvoiceRecord, ParseResult, parse_cents, read_date
+from ..product_names import extended_name
+
+# Capture the whole token so malformed separators and exponents reach validation.
+_PRICE = r"[￥¥]?[ \t]*([0-9][^\s元圆¥￥]*(?:[^\S\r\n]+(?=[0-9.,+\-/]|[eE][+\-]?[0-9])[^\s元圆¥￥]+)*)"
+_UPPER = r"[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿元圆角分整正人民币]+"
+_TOTAL = rf"(?:[（(]\s*小写\s*[）)](?:[ \t]*{_UPPER}(?=[ \t]*[￥¥]))?|价税合计|Total\s+with\s+tax)"
+_ORDER_FIELDS = re.compile(r"订单详情|商品详情|订单明细|商品明细|订单编号|订单号|实付金额")
+_BILL_HEADING = re.compile(r"^[ \t]*(?:电子发票|数电票|增值税(?:电子)?(?:普通|专用)发票)(?=[（(\s]|$)", re.M)
+
+
+def _is_order_page(body: str, *, follows_order: bool) -> bool:
+    order_fields = _ORDER_FIELDS.search(body)
+    if order_fields is None and not follows_order:
+        return False
+    # A title printed inside the order's billing summary describes the invoice.
+    # An independent invoice page can instead establish its own heading or tax table.
+    bill_heading = _BILL_HEADING.search(body.partition("开票摘要")[0])
+    if bill_heading and (order_fields is None or bill_heading.start() < order_fields.start()):
+        return False
+    tax_table = all(label in body for label in ("购买方", "销售方", "税额")) and (
+        "国家税务总局" in body or "税率" in body
+    )
+    starts_as_order = body.lstrip().startswith(("订单详情", "商品详情", "订单明细", "商品明细"))
+    return starts_as_order or not tax_table
+
+
+def invoice_fields(items, seller, remarks, source):
+    values = {}
+    facts = []
+    for key, raw in [*(("item_title", item) for item in items), ("merchant", seller), ("remarks", remarks)]:
+        if not raw or not raw.strip():
+            continue
+        value = re.sub(r"^\s*\*[^*\n]{1,80}\*\s*", "", raw).strip() if key == "item_title" else raw.strip()
+        if value:
+            values.setdefault(key, value[:400])
+            facts.append(dict(field=key, value=value[:400], snippet=raw.strip()[:160], source=source))
+    return dict(**values, extracted_facts=facts)
+
+
+_TAX_ITEM = re.compile(r"\*[^*\n]{1,80}\*")
+_NAME_LABEL = re.compile(r"(?:货物名称|项目名称)[：:][ \t]*")
+_NEXT_FIELD = re.compile(r"规格型号|规格[：:]|型号[：:]|单[位价]|数\s*量|金\s*额|税[率额]|合\s*计|"
+                         r"价税合计|备\s*注|开票人|[购销][买售]方|发票号码|开票日期|税收分类|"
+                         r"\d+(?:\.\d+)?\s*[%％]|免税|不征税|[¥￥]")
+_CONTACT_OR_LABEL = re.compile(
+    r"收[件货](?:人|信息)|签收人|联系人|姓名|地址|住址|配送至|寄送至|手机号|电话号码?|(?:手机|电话)(?=[\d\s:：*]|$)|"
+    r"联系方式|银行卡|卡号|身份证|证件号|邮箱|电子邮件|@|(?:\d[ -]?){11}|\d{3}[*＊]{4}\d{4}|"
+    r"[街路巷]\d+号|^[\u3400-\u9fff]{1,24}\s*[:：]")
+_TABLE_VALUE = re.compile(r"(?:个|件|套|台|盒|支|只|张|米|千克|批)(?=\s|$)|[-+]?\d[\d,.]*(?=\s|$)")
+_UNIT_CELL = r"(?:个|件|套|台|盒|支|只|张|米|千克|批)"
+_COLUMN_GAP = re.compile(rf"\s{{2,}}|\s+(?=(?:[A-Za-z0-9./-]+\s+)?{_UNIT_CELL}(?:\s|$)|"
+                         r"[-+]?\d+(?:\.\d+)?(?:\s|$))")
+
+
+def _pdf_items(text):
+    lines = text.expandtabs().splitlines()
+    column_end = None
+    for i, line in enumerate(lines):
+        if re.search(r"项目名称|货物.*名称", line) and (spec := re.search(r"\s{2,}(规格型号)", line)):
+            column_end = spec.start(1)
+        anchor = _TAX_ITEM.match(line, len(line)-len(line.lstrip())) or _NAME_LABEL.match(line.lstrip())
+        if not anchor:
+            continue
+        start = anchor.start() if _TAX_ITEM.fullmatch(anchor[0]) else len(line)-len(line.lstrip()) + anchor.end()
+        parts = []
+        length = 0
+        for j in range(i, len(lines)):
+            row = lines[j]
+            if not row.strip():
+                break
+            left = len(row) - len(row.lstrip())
+            if j != i and (abs(left - start) > 2 or _TAX_ITEM.search(row) or _NAME_LABEL.search(row)):
+                break
+            if j != i:
+                label_text = re.sub(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])", "", row.lstrip())
+                if _CONTACT_OR_LABEL.search(label_text):
+                    break
+            left = start if j == i else left
+            cell = row[left:]
+            if column_end and start < column_end < len(row) and row[column_end-1].isspace():
+                cell = row[left:column_end]
+            # Wide gaps separate positioned columns. A plain extraction may
+            # instead place the unit, amount or next field after one space.
+            cell = _COLUMN_GAP.split(cell, 1)[0]
+            cell = _NEXT_FIELD.split(cell, 1)[0].strip()
+            if not cell or _TABLE_VALUE.match(cell) or (j != i and re.fullmatch(r"[\d.,+\- ]+", cell)):
+                break
+            if j != i and re.fullmatch(r"(?=[\w./-]*\d)[A-Za-z][A-Za-z0-9./-]*", cell):
+                break  # An isolated model in a linearized table has no title-column evidence.
+            if j == i and (next_item := _TAX_ITEM.search(cell, len(anchor[0]))):
+                cell = cell[:next_item.start()].strip()
+            if parts and parts[-1][-1].isascii() and parts[-1][-1].isalnum() and cell[0].isascii() and cell[0].isalnum():
+                parts.append(" ")
+            parts.append(cell)
+            length += len(cell)
+            if length >= 400:
+                break
+        if parts:
+            yield re.sub(r"(?<=[\u3400-\u9fff]) (?=[\u3400-\u9fff])", "", "".join(parts))
+
+
+def _pdf_fields(text):
+    labels = re.sub(r"(?<=[\u3400-\u9fff]) (?=[\u3400-\u9fff])", "", text)
+
+    def first(pattern):
+        match = re.search(pattern, labels, re.M)
+        return match[1].strip() if match else None
+
+    seller = first(r"(?:销售方(?:信息)?[ \t]*(?:名称)?|销方名称)[ \t]*[：:][ \t]*([^\s]+)")
+    if not seller:
+        # Standard invoice layout has buyer and seller name cells on the same row.
+        seller = first(r"名称[：:].+?名称[：:][ \t]*([^\s]+)")
+    remarks = first(r"备注[ \t]*[：:][ \t]*([^\n\r]+)")
+    return invoice_fields(_pdf_items(text), seller, remarks, "pdf")
+
+
+def parse_text(text: str, *, follows_order: bool = False) -> ParseResult:
+    # PDF text layers often place a space between adjacent Chinese glyphs.
+    columns = text.translate(MONEY_WIDTHS)
+    text = re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", text.translate(MONEY_WIDTHS))
+    issued = read_date(text)
+    numbers = set(re.findall(r"(?:发票号码|发票号|Invoice\s*(?:No\.?|Number))\s*[：:]?\s*([0-9]{20})(?!\d)", text, re.I))
+    body = re.sub(r"备注[ \t]*[：:][^\n\r]*", "", text)
+    invoice_labels = bool(numbers) or any(label in text for label in ("发票号码", "电子发票", "数电票"))
+    order_page = _is_order_page(body, follows_order=follows_order and invoice_labels)
+    if not order_page and len(numbers) == 1:
+        totals = re.findall(_TOTAL + r"[ \t]*[：:]?[ \t]*" + _PRICE, text, re.I)
+        if totals:
+            try:
+                amounts = {parse_cents(total) for total in totals}
+                if len(amounts) == 1:
+                    invoice = InvoiceRecord(invoice_no=numbers.pop(), amount_cents=amounts.pop(), issue_date=issued)
+                    return ParseResult(role="invoice", status="parsed", invoice=invoice,
+                                       event_date=issued, amount_cents=invoice.amount_cents, **_pdf_fields(columns))
+            except ValueError:
+                pass
+    if not order_page and invoice_labels:
+        return ParseResult(role="invoice", event_date=issued)
+    if order_page and invoice_labels:
+        role = "detail"
+    elif "行程单" in text:
+        role = "itinerary"
+    elif any(word in text for word in ("付款成功", "支付成功", "支付记录", "付款记录", "交易成功")):
+        role = "payment"
+    elif order_page:
+        role = "detail"
+    else:
+        return ParseResult()
+    provider = next((p for p in ("滴滴", "曹操", "高德") if p in text), None)
+    totals = re.findall(r"(?:(?<!价税)合计|共计|实付(?:金额)?|支付金额|总金额)\s*[：:]?\s*" + _PRICE, text)
+    try:
+        amounts = {parse_cents(total) for total in totals}
+    except ValueError:
+        amounts = set()
+    return ParseResult(role=role, status="parsed", provider=provider, event_date=issued, order_no=labeled_order(text),
+                       amount_cents=amounts.pop() if len(amounts) == 1 else None)
+
+
+def combine_pdf_pages(results: list[ParseResult]) -> ParseResult:
+    payments = [r for r in results if r.role == "payment"]
+    if len(payments) > 1:
+        identities = {(r.order_no, r.paid_amount_cents) for r in payments}
+        facts = [fact for r in payments for fact in r.extracted_facts]
+        if len(identities) != 1 or not payments[0].order_no:
+            facts.append(dict(field="payment_exception", value="多页支付需拆分核对", snippet="多条支付记录", source="pdf"))
+            return ParseResult(role="payment", status="parsed", extracted_facts=facts)
+        return payments[0].model_copy(update={"extracted_facts": facts})
+    bills = [result for result in results if result.role == "invoice"]
+    if bills:
+        if not any(bill.invoice for bill in bills):
+            order = next((r for r in results if r.role in ("detail", "payment")), None)
+            if order:
+                return order
+        return bills[0] if all(b.invoice == bills[0].invoice for b in bills) else ParseResult(role="invoice")
+    return payments[0] if payments else next((r for r in results if r.role != "other"), ParseResult())
+
+
+def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], str] | None = None,
+                    ocr_indices: set[int] | None = None, ocr_error: str = "") -> ParseResult | None:
+    """Classify pages in document order. Return None if every page lacks text."""
+    results = []
+    has_text = False
+    missing = []
+    page_count = 0
+    for index, text in enumerate(page_texts):
+        page_count = index + 1
+        if not text.strip():
+            missing.append(page_count)
+            continue
+        has_text = True
+        follows_order = bool(results and results[0].role == "detail")
+        result = parse_text(text, follows_order=follows_order)
+        from_ocr = ocr_indices is not None and index in ocr_indices
+        if layout_text is not None and not from_ocr and (result.role == "invoice" or ("发票" in text and re.search(_TOTAL, text, re.I))):
+            # Layout can reunite labels with values and put an order title above its billing footer.
+            layout = parse_text(layout_text(index), follows_order=follows_order)
+            if layout.invoice and result.invoice and layout.invoice != result.invoice:
+                results.append(ParseResult(role="invoice"))
+                continue
+            if layout.invoice and result.invoice:
+                supplemental = {key: getattr(result, key) for key in ("item_title", "merchant", "remarks")
+                           if not getattr(layout, key) and getattr(result, key)}
+                if layout.item_title and result.item_title:
+                    longer = extended_name(layout.item_title, [result.item_title])
+                    if longer != layout.item_title:
+                        supplemental["item_title"] = longer
+                layout = layout.model_copy(update={**supplemental, "extracted_facts": layout.extracted_facts + [
+                    fact for fact in result.extracted_facts if fact["field"] in supplemental]})
+            if layout.invoice or layout.role == "detail":
+                result = layout
+        semantic = parse_screenshot(text)
+        if (result.role not in ("invoice", "itinerary") and semantic.status == "parsed"
+                and (semantic.role in ("payment", result.role) or result.role == "other")):
+            amount = semantic.amount_cents
+            if amount is None and semantic.role != "payment":
+                amount = result.amount_cents
+            result = semantic.model_copy(update={"amount_cents": amount, "event_date": semantic.event_date or result.event_date})
+        if from_ocr and result.status != "parsed":
+            missing.append(page_count)
+        if result.role != "other":
+            if result.role == "payment":
+                result = result.model_copy(update={"extracted_facts": [dict(f, page=index+1) for f in result.extracted_facts]})
+            results.append(result)
+    if not has_text and not ocr_indices:
+        return None
+    result = combine_pdf_pages(results)
+    if missing:
+        pages = "、".join(map(str, missing))
+        warning = f"原 PDF 共 {page_count} 页，第 {pages} 页识别未完整覆盖，请人工核对"
+        fact = dict(field="payment_exception", value=warning, snippet=warning, source="pdf")
+        return result.model_copy(update={"status": "limited", "amount_cents": None, "paid_amount_cents": None,
+                                         "extracted_facts": [*result.extracted_facts, fact],
+                                         "ocr_error": warning + ("：" + ocr_error if ocr_error else "")})
+    return result
+
+
+def parse_pdf(data: bytes, *, image_only: Callable[[PdfReader], ParseResult] | None = None,
+              ocr_pages: Callable[[PdfReader, set[int]], dict[int, str]] | None = None,
+              ocr_unrecognized: bool = False) -> ParseResult:
+    try:
+        reader = PdfReader(BytesIO(data))
+        if reader.is_encrypted:
+            return ParseResult(status="encrypted")
+        pages = reader.pages
+        if len(pages) > 100:
+            return ParseResult(status="limited")
+        texts = [page.extract_text() or "" for page in pages]
+        def layout(index):
+            return pages[index].extract_text(extraction_mode="layout") or ""
+
+        missing = {i for i, text in enumerate(texts) if not text.strip()}
+        if not missing or not ocr_pages:
+            result = parse_pdf_pages(texts, layout_text=layout)
+            if result is not None and not (ocr_unrecognized and result.role == "other" and result.status == "unrecognized"):
+                return result
+            if not ocr_pages:
+                return image_only(reader) if image_only else result or ParseResult()
+            missing = set(range(len(texts)))
+
+        error = ""
+        try:
+            recovered = ocr_pages(reader, missing)
+        except Exception as exc:
+            recovered = {}
+            error = f"PDF 图像识别失败：{exc}"
+        for i in missing:
+            texts[i] = recovered.get(i, "")
+        return parse_pdf_pages(texts, layout_text=layout, ocr_indices=missing, ocr_error=error) or ParseResult()
+    except Exception:
+        return ParseResult(status="invalid")

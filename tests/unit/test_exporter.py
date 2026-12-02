@@ -1,0 +1,136 @@
+import re
+from collections import Counter
+from io import BytesIO
+from pathlib import PureWindowsPath
+from zipfile import ZipFile
+
+import pytest
+from openpyxl import load_workbook
+
+from backend.core.exporter import Copy, ExportFile, ExportItem, export_zip
+from backend.core.matcher import content_hash
+from backend.core.models import ExpenseAttachment, ExpenseItem, InvoiceRecord, SourceFile
+
+
+def test_windows_names_and_shared_invoice_originals(number, pdf):
+    data = {}
+    items = []
+    long_name = "𠀀扳手" * 74
+    names = ["CON.jpg", "con.JPG", "LPT1.txt", "../a:b?.jpg", "😀" * 180 + ".pdf", "x.jpg. "]
+    originals = [(name, pdf([f"sample {j}"])) for j, name in enumerate(names)]
+    for index, title in enumerate(["=报销", long_name, long_name]):
+        item = ExpenseItem(id=str(index), title=title, claim_amount_cents=6990,
+                           confirmed_amount_cents=6990 if index else None)
+        files = []
+        for name, content in originals:
+            digest = content_hash(content)
+            data[digest] = content
+            src = SourceFile(sha256=digest, original_name=name, format="pdf", role="invoice", status="parsed",
+                             invoice=InvoiceRecord(invoice_no=number, amount_cents=7000))
+            link = ExpenseAttachment(expense_id=item.id, sha256=digest, allocation_cents=2780)
+            files.append(ExportFile(src, link))
+        items.append(ExportItem(item, files))
+    with ZipFile(BytesIO(export_zip(items, data.__getitem__, {}.__getitem__))) as archive:
+        names = archive.namelist()
+        assert len({p.casefold() for p in names}) == len(names)
+        folders = [info.filename for info in archive.infolist() if info.is_dir()]
+        assert folders[0] == "=报销 待核对/" and folders[2].endswith("（2） 69.9元/")
+        for name in names:
+            assert len(name.encode("utf-16-le")) // 2 <= 177
+            for i, part in enumerate(PureWindowsPath(name).parts):
+                assert len(part.encode("utf-16-le")) // 2 <= (80 if i == 0 else 96)
+                assert not PureWindowsPath(part).is_reserved()
+                assert not any(c in part for c in '<>:"|?*') and part not in ("..", ".")
+                assert not part.endswith((" ", "."))
+        for folder in folders:
+            files = [p for p in names if p.startswith(folder) and p != folder]
+            assert all(p.startswith(folder + "发票－") and p.endswith(".pdf") for p in files)
+            assert any("（2）" in PureWindowsPath(p).stem for p in files)
+            assert Counter(content_hash(archive.read(p)) for p in files) == Counter(data.keys())
+        wb = load_workbook(BytesIO(archive.read("报销清单.xlsx")))
+        assert wb.sheetnames == ["报销事项"] and wb.active.sheet_state == "visible"
+        assert list(wb.active.values) == [("项目", "申报金额"), ("=报销（待核对）", None),
+                                          (long_name, 69.9), (long_name, 69.9), ("申报合计", 139.8)]
+        assert wb.active["A2"].data_type == "s"
+        assert wb.active["B3"].data_type == "n" and wb.active["B3"].number_format == "0.00"
+
+
+def test_transaction_names_roles_and_paired_copies():
+    raw = {}
+    files = []
+    transactions = []
+    reason = "现场验收" * 42
+    item = ExpenseItem(id="internal", title="实验耗材", reason=reason, claim_amount_cents=1000,
+                       confirmed_amount_cents=0, title_locked=True)
+    for tx, (product, roles) in enumerate([("德力西（DELIXI）精密扳手", ["detail", "payment", "itinerary", "itinerary"]),
+                                           ("金属弹簧", ["invoice", "other"])], 1):
+        hashes = []
+        for i, role in enumerate(roles):
+            data = f"original {tx}/{i}".encode()
+            digest = content_hash(data)
+            raw[digest] = data
+            hashes.append(digest)
+            ext = "pdf" if role == "itinerary" else "xml" if role == "invoice" else "png"
+            src = SourceFile(role=role, original_name="IMG_123." + ext, format=ext, sha256=digest,
+                             item_title=product if not i else None, role_review_required=role == "payment",
+                             invoice=InvoiceRecord(invoice_no="0"*20, amount_cents=1000) if role == "invoice" else None)
+            copy = Copy(content_hash(b"copy"), "appendix") if role == "itinerary" else None
+            files.append(ExportFile(src, ExpenseAttachment(expense_id=item.id, sha256=digest), copy))
+        transactions.append(dict(id=str(tx), source_hashes=hashes))
+    with ZipFile(BytesIO(export_zip([ExportItem(item, files, transactions)], raw.__getitem__, lambda _: b"copy"))) as z:
+        folder = "实验耗材（合报2笔） 0元/"
+        paths = [p.removeprefix(folder) for p in z.namelist() if p.startswith(folder) and p != folder]
+        assert "第01笔－订单详情－德力西精密扳手.png" in paths
+        assert "第01笔－支付记录－德力西精密扳手（待核对）.png" in paths
+        assert "第02笔－发票－金属弹簧.xml" in paths and "第02笔－其他材料01－金属弹簧.png" in paths
+        for i, prefix in enumerate(["第01笔－行程单－", "第01笔－行程单02－"], 2):
+            original, = [p for p in paths if p.startswith(prefix) and p.endswith("（原件）.pdf")]
+            copy = original.replace("（原件）", "（事由副本）")
+            assert len(copy.encode("utf-16-le")) // 2 <= 96
+            assert content_hash(z.read(folder + original)) == files[i].source.sha256 and z.read(folder + copy) == b"copy"
+        ws = load_workbook(BytesIO(z.read("报销清单.xlsx"))).active
+        assert list(ws.values)[1:] == [("实验耗材（合报2笔）\n德力西精密扳手\n金属弹簧", 0), ("申报合计", 0)]
+        assert ws["A2"].alignment.wrap_text
+        assert all(not re.search("[A-Za-z]", value) for row in ws.values for value in row if isinstance(value, str))
+
+
+def test_empty_export():
+    with ZipFile(BytesIO(export_zip([], {}.__getitem__, {}.__getitem__))) as archive:
+        assert archive.namelist() == ["报销清单.xlsx"]
+        wb = load_workbook(BytesIO(archive.read("报销清单.xlsx")))
+        assert wb.sheetnames == ["报销事项"]
+        assert list(wb.active.values) == [("项目", "申报金额"), ("申报合计", 0)]
+
+
+@pytest.mark.parametrize("damaged,kind", [(b"original", "原件"), (b"copy", "行程单副本")])
+def test_damaged_bytes_abort_before_zip_entry_is_written(damaged, kind, monkeypatch):
+    original_hash, copy_hash = content_hash(b"original"), content_hash(b"copy")
+    item = ExpenseItem(id="trip", title="行程", claim_amount_cents=0)
+    src = SourceFile(sha256=original_hash, role="itinerary", original_name="行程.pdf", format="pdf")
+    entry = ExportFile(src, ExpenseAttachment(expense_id=item.id, sha256=original_hash), Copy(copy_hash, "appendix"))
+    blobs = {original_hash: b"original", copy_hash: b"copy"}
+    blobs[content_hash(damaged)] = damaged.upper()
+    write = ZipFile.writestr
+
+    def check_write(archive, name, data):
+        assert data != damaged.upper(), "损坏的字节已写入 ZIP"
+        return write(archive, name, data)
+
+    monkeypatch.setattr(ZipFile, "writestr", check_write)
+    with pytest.raises(ValueError, match=kind + " SHA-256"):
+        export_zip([ExportItem(item, [entry])], blobs.__getitem__, blobs.__getitem__)
+
+
+def test_display_cleans_invalid_xml_and_falls_back_without_exposing_filename():
+    bad = "测\ufffe试\uffff\x01"
+    item = ExpenseItem(id="x", title=bad, claim_amount_cents=0)
+    raw = b"raw"
+    src = SourceFile(sha256=content_hash(raw), original_name="digital_中文原件.jpg", format="unknown")
+    file = ExportFile(src, ExpenseAttachment(expense_id="x", sha256=src.sha256))
+    english = item.model_copy(update={"title": "digital 中文原件", "auto_created": True})
+    entries = [ExportItem(item, [file]), ExportItem(english, [file])]
+    with ZipFile(BytesIO(export_zip(entries, lambda _: raw, lambda _: b""))) as archive:
+        sheet = load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active
+        assert list(sheet.values)[1:3] == [("测试（待核对）", None), ("报销事项02（待核对）", None)]
+        assert not any("digital" in path or "中文原件" in path for path in archive.namelist())
+        assert len([p for p in archive.namelist() if p.endswith(".bin")]) == 2
