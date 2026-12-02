@@ -2,6 +2,7 @@
 // Add --empty-states to capture only the desktop empty states, inbox error and appearance.
 // Use --inbox-states for only the off, ready and read-error inbox screenshots.
 // Use --about for the public About screenshot with its workspace path abbreviated.
+// Use --workspace-layout for desktop geometry and only the board-1024, materials-empty, inbox-off and settings-about screenshots.
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
@@ -16,7 +17,8 @@ const root = await realpath(resolve(out,'../../..'))
 const emptyStatesOnly = process.argv.includes('--empty-states')
 const inboxStatesOnly = process.argv.includes('--inbox-states')
 const aboutOnly = process.argv.includes('--about')
-const focusedRun = emptyStatesOnly || inboxStatesOnly || aboutOnly
+const layoutOnly = process.argv.includes('--workspace-layout')
+const focusedRun = emptyStatesOnly || inboxStatesOnly || aboutOnly || layoutOnly
 const scratch = await mkdtemp(join(root,'.desktop-v1-'))
 const profile = join(scratch,'browser')
 const workspace = join(scratch,'报销工作区')
@@ -203,7 +205,11 @@ async function capture() {
   assert.ok(backendPort,'Backend startup failed')
   const origin='http://127.0.0.1:'+backendPort
   const localApi=async(path,init)=>{const r=await fetch(origin+'/api'+path,init);assert.ok(r.ok,path+' '+r.status);return r.json()}
-  const viewport = (width,height,mobile=false) => cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile})
+  const afterLayout = () => evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
+  async function viewport(width,height,mobile=false) {
+    await cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile})
+    await afterLayout()
+  }
   async function go(route,ready) {
     await cdp('Page.navigate',{url:origin+'/#'+route})
     await wait(ready)
@@ -247,10 +253,20 @@ async function capture() {
     console.log(selector+'  '+names.join(' / '))
   }
   async function sidebarEdge(panel) {
-    const edges=await evaluate(`[document.querySelector('${panel}'),document.querySelector('.engine-card')].map(e=>e.getBoundingClientRect().bottom)`)
-    assert.equal(edges[0],edges[1],panel+' bottom '+edges)
-    assert.equal(await evaluate('innerHeight')-edges[0],12,panel+' bottom inset')
-    console.log(panel+' / sidebar bottom delta=0px; inset=12px')
+    const {bottom,engineBottom,size,inset,left,right,mode}=await evaluate(`(() => {
+      const workspace=document.querySelector('.workspace')
+      const style=getComputedStyle(workspace.querySelector('main'))
+      const bottom=document.querySelector('${panel}').getBoundingClientRect().bottom
+      return {bottom,engineBottom:document.querySelector('.engine-card').getBoundingClientRect().bottom,
+        size:innerWidth+'x'+innerHeight,inset:innerHeight-bottom,left:parseFloat(style.paddingLeft),
+        right:parseFloat(style.paddingRight),mode:workspace.dataset.layout}
+    })()`)
+    assert.equal(mode,'fit',panel)
+    assert.equal(bottom,engineBottom,panel+' bottom')
+    assert.equal(left,right,panel+' horizontal padding')
+    assert.ok(Math.abs(inset-left)<=0.5,panel+' bottom inset '+inset+' vs padding '+left)
+    console.log(`${size} ${panel} fit / sidebar bottom delta=0px; bottom=${bottom}px, inset=${inset}px, main padding=${left}px`)
+    return bottom
   }
   async function clearMaterialFilter() {
     await change('[aria-label="搜索材料"]','无匹配材料')
@@ -349,6 +365,40 @@ async function capture() {
     await shot('settings-about.png',1240,800)
   }
   const boardCards='.workbench>.board-list,.workbench>.review-pane'
+  async function boardSpace(label,expectedMode) {
+    const {mode,overhead,available}=await evaluate(`(() => {
+      const workspace=document.querySelector('.workspace')
+      const panel=document.querySelector('.workbench')
+      const top=panel.getBoundingClientRect().top+workspace.scrollTop
+      const overhead=top+parseFloat(getComputedStyle(panel.parentElement).paddingBottom)
+      return {mode:workspace.dataset.layout,overhead,available:innerHeight-overhead}
+    })()`)
+    console.log(`${label}  available=${available.toFixed(3)}px, mode=${mode}`)
+    assert.equal(mode,expectedMode,label)
+    return overhead
+  }
+  async function longBoardLayout() {
+    await seedLongList()
+    await go('board','document.querySelectorAll(".board-rows tbody tr").length===29')
+    await equalEdges('board long list',boardCards)
+    assert.ok(await evaluate('document.querySelector(".board-rows").scrollHeight>document.querySelector(".board-rows").clientHeight'))
+    await viewport(1024,768)
+    await equalEdges('board at 1024px',boardCards)
+    await viewport(960,640)
+    await wait('document.querySelector(".workspace").dataset.layout==="flow" && !document.querySelector(".workbench .review-pane")')
+    const [scrollHeight,clientHeight]=await evaluate('((w)=>[w.scrollHeight,w.clientHeight])(document.querySelector(".workspace"))')
+    assert.ok(scrollHeight>clientHeight)
+    console.log(`960x640 workspace scrollHeight=${scrollHeight}px, clientHeight=${clientHeight}px`)
+    if (!layoutOnly) await shot('board-960.png',960,640)
+    const overhead=await boardSpace('960x640 board','flow')
+    await evaluate(`window.layoutChanges=[];new MutationObserver(rows=>layoutChanges.push(...rows.map(r=>r.oldValue))).observe(document.querySelector('.workspace'),{attributes:true,attributeOldValue:true,attributeFilter:['data-layout']})`)
+    for(const [available,mode] of [[380,'flow'],[401,'fit'],[380,'fit'],[359,'flow']]){
+      await viewport(960,Math.round(overhead+available))
+      await boardSpace('960px board target '+available,mode)
+    }
+    assert.deepEqual(await evaluate('layoutChanges'),['flow','fit'])
+    console.log('layout hysteresis: 380 flow / 401 fit / 380 fit / 359 flow; 2 transitions')
+  }
   await viewport(1240,800)
   await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'light'}]})
   if (aboutOnly) return about()
@@ -359,13 +409,20 @@ async function capture() {
     assert.equal(await evaluate('document.querySelectorAll(".board-list :is(table,.table-foot,.list-tools,.export),.workspace-path").length'),0)
     await sidebarEdge('.board-list')
     await equalEdges('board empty',boardCards)
-    await shot('board-empty.png',1240,800)
+    if (!layoutOnly) await shot('board-empty.png',1240,800)
     await go('materials','document.querySelector(".library-empty strong")?.textContent==="暂无材料"')
     assert.equal(await evaluate('document.querySelector(".library-empty p")?.textContent'),'拖入或选择 PDF、OFD、XML 或图片后，可在这里查看原件。')
     assert.ok(await evaluate('document.querySelector(".library-empty").getBoundingClientRect().height>=180'))
     await toolbar(34)
-    await sidebarEdge('.library')
+    const fitBottom=await sidebarEdge('.library')
     await shot('materials-empty.png',1240,800)
+    if (layoutOnly) {
+      await about()
+      assert.equal(await evaluate('getComputedStyle(document.querySelector("main")).paddingBottom'),'32px')
+      const engineBottom=await evaluate('document.querySelector(".engine-card").getBoundingClientRect().bottom')
+      assert.equal(engineBottom,fitBottom,'settings vs materials engine bottom')
+      console.log(`1240x800 settings engine bottom=${engineBottom}px, main bottom padding=32px`)
+    }
   }
   if (!focusedRun) {
     await viewport(390,844,true)
@@ -378,7 +435,7 @@ async function capture() {
   await wait(`fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.length===${records.length})`)
   // The final original is attached after its expense is created.
   await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length===11)")
-  if (focusedRun) {
+  if (emptyStatesOnly || inboxStatesOnly) {
     if (!inboxStatesOnly) {
       await appearance()
       await go('materials','document.querySelectorAll(".library-row").length===11')
@@ -393,18 +450,41 @@ async function capture() {
   await go('board','document.querySelector(".inline-original img")?.naturalWidth && document.querySelector(".inline-original iframe")')
   await sidebarEdge('.board-list')
   await equalEdges('board populated',boardCards)
-  await shot('warm-craft-light.png',1240,800)
-  await click('[aria-label="切换明暗"]')
-  await wait('document.documentElement.dataset.mode==="dark"')
-  await shot('warm-craft-dark.png',1240,800)
-  await click('[aria-label="切换明暗"]')
-  await wait('document.documentElement.dataset.mode==="light"')
+  if (!layoutOnly) {
+    await shot('warm-craft-light.png',1240,800)
+    await click('[aria-label="切换明暗"]')
+    await wait('document.documentElement.dataset.mode==="dark"')
+    await shot('warm-craft-dark.png',1240,800)
+    await click('[aria-label="切换明暗"]')
+    await wait('document.documentElement.dataset.mode==="light"')
+  }
+  await boardSpace('1240x800 before expanding suggestion','fit')
   await click('.bundle-card summary')
   await wait('document.querySelector(".bundle-card[open] .bundle-compare")')
+  await afterLayout()
+  await boardSpace('1240x800 expanded suggestion','flow')
   await equalEdges('board expanded suggestion',boardCards)
-  await shot('board-suggestion.png',1240,800)
+  if (!layoutOnly) await shot('board-suggestion.png',1240,800)
   await click('.bundle-card summary')
-  await wait('document.querySelector(".workspace").dataset.layout==="fit"')
+  await wait('document.querySelector(".bundle-card:not([open])") && document.querySelector(".workspace").dataset.layout==="fit"')
+  await afterLayout()
+  await boardSpace('1240x800 collapsed suggestion','fit')
+  if (layoutOnly) {
+    await equalEdges('board collapsed suggestion',boardCards)
+    await viewport(1024,768)
+    await sidebarEdge('.board-list')
+    await equalEdges('1024x768 board populated',boardCards)
+    await shot('board-1024.png',1024,768)
+    await go('materials','document.querySelectorAll(".library-row").length===11')
+    await sidebarEdge('.library')
+    await viewport(1240,800)
+    await longBoardLayout()
+    await viewport(1240,800)
+    await inboxOff()
+    await viewport(1024,768)
+    await sidebarEdge('.inbox-panel')
+    return
+  }
   await change('[aria-label="搜索事项"]',records.at(-1)[0])
   await wait('document.querySelectorAll(".expense-table tbody tr").length===1')
   await equalEdges('board one visible item',boardCards)
@@ -461,25 +541,7 @@ async function capture() {
   await shot('theme-member.png',1240,800)
   await click('.recent-presets [data-choice=warm-craft]')
 
-  await seedLongList()
-  await go('board','document.querySelectorAll(".board-rows tbody tr").length===29')
-  await equalEdges('board long list',boardCards)
-  assert.ok(await evaluate('document.querySelector(".board-rows").scrollHeight>document.querySelector(".board-rows").clientHeight'))
-  await viewport(1024,768)
-  await equalEdges('board at 1024px',boardCards)
-  await viewport(960,640)
-  await wait('document.querySelector(".workspace").dataset.layout==="flow" && !document.querySelector(".workbench .review-pane")')
-  assert.ok(await evaluate('document.querySelector(".workspace").scrollHeight>document.querySelector(".workspace").clientHeight'))
-  await shot('board-960.png',960,640)
-  const overhead=await evaluate('document.querySelector(".workbench").getBoundingClientRect().top+12')
-  await evaluate(`window.layoutChanges=[];new MutationObserver(rows=>layoutChanges.push(...rows.map(r=>r.oldValue))).observe(document.querySelector('.workspace'),{attributes:true,attributeOldValue:true,attributeFilter:['data-layout']})`)
-  for(const [available,mode] of [[380,'flow'],[401,'fit'],[380,'fit'],[359,'flow']]){
-    await viewport(960,Math.ceil(overhead)+available)
-    await evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
-    assert.equal(await evaluate('document.querySelector(".workspace").dataset.layout'),mode,'available '+available)
-  }
-  assert.deepEqual(await evaluate('layoutChanges'),['flow','fit'])
-  console.log('layout hysteresis: 380 flow / 401 fit / 380 fit / 359 flow; 2 transitions')
+  await longBoardLayout()
   await viewport(1240,800)
   const offTop=await inboxOff()
   function pasteSamples(selector) {
