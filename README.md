@@ -13,7 +13,7 @@
 
 | 分发包 | 大小¹ | 使用方式 |
 | --- | ---: | --- |
-| `报销台_1.0.0_x64-setup.exe` | 约 29.0 MB | 运行当前用户安装向导，可从 Windows 设置卸载 |
+| `reimburse-desk-1.0.0-win-x64-setup.exe` | 约 29.0 MB | 运行当前用户安装向导，可从 Windows 设置卸载 |
 | `reimburse-desk-1.0.0-win-x64-portable.zip` | 约 29.4 MB | 完整解压至可写的 NTFS 目录，运行其中的 `报销台.exe` |
 
 ¹ 按 1,048,576 字节折算。桌面应用默认使用程序旁的 `data` 目录，无写权限时使用 `%LOCALAPPDATA%\报销台\data`。可通过 `REIMBURSE_DATA` 指定独立工作区。
@@ -21,7 +21,7 @@
 在下载目录打开 PowerShell，按实际下载的文件名设置第一行。校验成功后再安装或解压。
 
 ```powershell
-$file = '报销台_1.0.0_x64-setup.exe'
+$file = 'reimburse-desk-1.0.0-win-x64-setup.exe'
 $lines = Get-Content -LiteralPath SHA256SUMS.txt -Encoding utf8
 $entry = @($lines | Where-Object { $_ -match ('^[0-9a-fA-F]{64}  ' + [regex]::Escape($file) + '$') })
 if ($entry.Count -ne 1) { throw '校验清单缺少文件或存在重复记录' }
