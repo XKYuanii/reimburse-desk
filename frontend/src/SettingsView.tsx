@@ -52,10 +52,13 @@ async function patch(body: object): Promise<Preferences> {
   return (await mutate('/settings', 'PATCH', body)).json()
 }
 
-function DesktopCard({ initial, describe }: { initial: Settings; describe: DescribeError }) {
-  const [saved, setSaved] = useState(initial.desktop)
-  const [lan, setLan] = useState(saved.listen_lan)
-  const [port, setPort] = useState(String(saved.port))
+function DesktopCard({ saved, storage, onSaved, describe }: {
+  saved: NetworkSettings; storage: StorageStats; onSaved: (value: NetworkSettings) => void; describe: DescribeError
+}) {
+  const [lanDraft, setLan] = useState<boolean>()
+  const [portDraft, setPort] = useState<string>()
+  const lan = lanDraft ?? saved.listen_lan
+  const port = portDraft ?? String(saved.port)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<Feedback>(null)
   const dirty = lan !== saved.listen_lan || Number(port) !== saved.port
@@ -68,7 +71,7 @@ function DesktopCard({ initial, describe }: { initial: Settings; describe: Descr
       const desktop = { ...(lan !== saved.listen_lan && { listen_lan: lan }),
         ...(Number(port) !== saved.port && { port: Number(port) }) }
       const result = await patch({ desktop })
-      setSaved(result.desktop); setPort(String(result.desktop.port)); setLan(result.desktop.listen_lan)
+      onSaved(result.desktop); setPort(undefined); setLan(undefined)
       setFeedback({ ok: true, message: '网络设置已保存，重启桌面客户端后生效' })
     } catch (e) { setFeedback({ ok: false, message: describe(e) }) }
     finally { setBusy(false) }
@@ -89,12 +92,12 @@ function DesktopCard({ initial, describe }: { initial: Settings; describe: Descr
       {dirty && <p className="restart-note"><Icon name="refresh" size={14} />重启桌面客户端后生效</p>}
       <div className="desktop-footer"><div className="system-badges">
         <span><Icon name="storage" size={13} />本机存储</span>
-        <span className={initial.storage.font.compliant ? 'font-ok' : 'font-warning'} title={initial.storage.font.detail}>
-          <Icon name={initial.storage.font.compliant ? 'circleCheck' : 'info'} size={13} />
-          {initial.storage.font.compliant ? 'OFL 字体可用' : 'OFL 字体待配置'}</span></div>
+        <span className={storage.font.compliant ? 'font-ok' : 'font-warning'} title={storage.font.detail}>
+          <Icon name={storage.font.compliant ? 'circleCheck' : 'info'} size={13} />
+          {storage.font.compliant ? 'OFL 字体可用' : 'OFL 字体待配置'}</span></div>
         <button className="btn secondary" disabled={!dirty || busy}>保存网络设置</button></div>
     </fieldset></form>
-    {!initial.storage.font.compliant && <p className="field-hint">{initial.storage.font.detail}</p>}
+    {!storage.font.compliant && <p className="field-hint">{storage.font.detail}</p>}
     <FeedbackLine result={feedback} />
   </section>
 }
@@ -110,16 +113,22 @@ function modelOptions(settings: ModelSettings): ModelOptions {
   return options
 }
 
-function ModelCard({ initial, describe }: { initial: ModelSettings; describe: DescribeError }) {
-  const [saved, setSaved] = useState(initial)
-  const [draft, setDraft] = useState(() => modelOptions(initial))
-  const [seconds, setSeconds] = useState(String(initial.timeout_seconds))
+function ModelCard({ saved, onSaved, describe }: {
+  saved: ModelSettings; onSaved: (value: ModelSettings) => void; describe: DescribeError
+}) {
+  const [baseline, setBaseline] = useState(saved)
+  const [draft, setDraft] = useState(() => modelOptions(saved))
+  const [seconds, setSeconds] = useState(String(saved.timeout_seconds))
   const [key, setKey] = useState('')
   const [clearKey, setClearKey] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [action, setAction] = useState<'test' | 'save' | null>(null)
   const [result, setResult] = useState<Feedback>(null)
   const form = useRef<HTMLFormElement>(null)
+  if (baseline !== saved) {
+    setBaseline(saved); setDraft(modelOptions(saved)); setSeconds(String(saved.timeout_seconds))
+    setKey(''); setClearKey(false)
+  }
   const options = { ...draft, timeout_seconds: Number(seconds) }
   const changes = Object.fromEntries(Object.entries(options).filter(([name, value]) => saved[name as keyof ModelOptions] !== value))
   const payload = { ...changes, ...(key ? { api_key: key } : clearKey ? { api_key: '' } : {}) }
@@ -152,8 +161,8 @@ function ModelCard({ initial, describe }: { initial: ModelSettings; describe: De
         setResult({ ok: reply.ok === true, message: reply.ok === true ? '已连接到模型服务' : '模型服务响应异常，请核对配置' })
       } else {
         const reply = await patch({ llm: { ...payload, expected_base_url: saved.base_url } })
-        setSaved(reply.llm); setDraft(modelOptions(reply.llm)); setSeconds(String(reply.llm.timeout_seconds))
-        setClearKey(false); setKey(''); setResult({ ok: true, message: '识别设置已保存' })
+        onSaved(reply.llm)
+        setResult({ ok: true, message: '识别设置已保存' })
       }
     } catch (e) { setResult({ ok: false, message: describe(e) }) }
     finally { setAction(null) }
@@ -205,10 +214,12 @@ function ModelCard({ initial, describe }: { initial: ModelSettings; describe: De
   </section>
 }
 
-function TextModelCard({ initial, describe }: { initial: TextModelSettings; describe: DescribeError }) {
-  const [saved, setSaved] = useState(initial)
-  const [enabled, setEnabled] = useState(initial.enabled)
-  const [usage, setUsage] = useState(initial.usage)
+function TextModelCard({ saved, onSaved, onUsage, describe }: {
+  saved: TextModelSettings; onSaved: (value: TextModelSettings) => void
+  onUsage: (value: TextModelSettings['usage']) => void; describe: DescribeError
+}) {
+  const [enabledDraft, setEnabled] = useState<boolean>()
+  const enabled = enabledDraft ?? saved.enabled
   const [expanded, setExpanded] = useState(false)
   const [busy, setBusy] = useState<'save' | 'test' | null>(null)
   const [feedback, setFeedback] = useState<Feedback>(null)
@@ -216,6 +227,10 @@ function TextModelCard({ initial, describe }: { initial: TextModelSettings; desc
   const [clearKey, setClearKey] = useState(false)
   const form = useRef<HTMLFormElement>(null)
   const secret = useRef<HTMLInputElement>(null)
+  const [formEndpoint, setFormEndpoint] = useState(saved.base_url)
+  if (formEndpoint !== saved.base_url) {
+    setFormEndpoint(saved.base_url); setEnabled(undefined); setDirty(false); setClearKey(false)
+  }
 
   async function submit(mode: 'save' | 'test') {
     if (!form.current) return
@@ -242,14 +257,15 @@ function TextModelCard({ initial, describe }: { initial: TextModelSettings; desc
         setFeedback({ ok: true, message: '已连接到模型服务' })
       } else {
         const reply = (await patch({ text_llm: draft })).text_llm
-        setSaved(reply); setUsage(reply.usage); setDirty(false); setClearKey(false)
+        onSaved(reply)
         if (secret.current) secret.current.value = ''
+        setEnabled(undefined); setDirty(false); setClearKey(false)
         setFeedback({ ok: true, message: '字段整理设置已保存' })
       }
     } catch (e) { setFeedback({ ok: false, message: describe(e) }) }
     finally {
       if (mode === 'test') {
-        try { setUsage((await get<Settings>('/settings')).text_llm.usage) } catch { /* Keep last known usage. */ }
+        try { onUsage((await get<Settings>('/settings')).text_llm.usage) } catch { /* Keep last known usage. */ }
       }
       setBusy(null)
     }
@@ -263,7 +279,7 @@ function TextModelCard({ initial, describe }: { initial: TextModelSettings; desc
       <fieldset className="settings-fields" disabled={!!busy}>
         <Toggle label="启用字段整理" hint="默认关闭 · 仅缺关键字段时按需触发" checked={enabled}
           change={value => { setEnabled(value); if (value) setExpanded(true) }} />
-        <p className="field-hint">模型 {saved.model || '未配置'} · 本月 {usage.calls} / {saved.monthly_max_calls} 次</p>
+        <p className="field-hint">模型 {saved.model || '未配置'} · 本月 {saved.usage.calls} / {saved.monthly_max_calls} 次</p>
         <FeedbackLine result={feedback} />
         <button type="button" className="disclosure" aria-expanded={expanded} aria-controls="text-model-options"
           onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
@@ -393,21 +409,27 @@ function BackupCard({ storage, describe, notify }: { storage: StorageStats; desc
   </section>
 }
 
-function AboutCard({initial}: {initial:Settings}) {
-  const [auto,setAuto] = useState(initial.autostart)
+function AboutCard({autostart, onSaved}: {autostart:boolean; onSaved:(value:boolean)=>void}) {
   const [dir,setDir] = useState('')
   const [busy,setBusy] = useState(false)
   const [feedback,setFeedback] = useState<Feedback>(null)
+  const edited = useRef(false)
+  const acceptNativeAutostart = useEffectEvent(onSaved)
   useEffect(()=>{
+    let active = true
     const info = isDesktop() ? getDesktopRuntimeInfo() : get<{data_dir:string}>('/settings/runtime')
     void info.then(v=>setDir(v.data_dir || '')).catch(e=>setFeedback({ok:false,message:errorText(e)}))
-    if (isDesktop()) void getAutostart().then(setAuto).catch(e=>setFeedback({ok:false,message:errorText(e)}))
+    if (isDesktop()) void getAutostart().then(value => {
+      if (active && !edited.current) acceptNativeAutostart(value)
+    }).catch(e=>{if (active && !edited.current) setFeedback({ok:false,message:errorText(e)})})
+    return () => { active = false }
   },[])
   async function change(enabled:boolean) {
+    edited.current = true
     setBusy(true)
     try {
-      if (isDesktop()) {await setAutostart(enabled); setAuto(await getAutostart())}
-      else setAuto((await patch({autostart:enabled})).autostart)
+      if (isDesktop()) {await setAutostart(enabled); onSaved(await getAutostart())}
+      else onSaved((await patch({autostart:enabled})).autostart)
       setFeedback({ok:true,message:'已更新自启动设置'})
     } catch(e){setFeedback({ok:false,message:errorText(e)})} finally {setBusy(false)}
   }
@@ -417,7 +439,7 @@ function AboutCard({initial}: {initial:Settings}) {
       <div><dt>数据目录</dt><dd><span className="data-path">{dir || (feedback?.ok === false ? '无法读取' : '正在读取…')}</span>
         {isDesktop() && <button className="btn secondary" onClick={()=>void openDataDir().catch(e=>setFeedback({ok:false,message:errorText(e)}))}><Icon name="folder" size={15}/>打开目录</button>}</dd></div>
     </dl>
-    <Toggle label="开机自启动" hint="登录 Windows 时启动报销台" checked={auto} disabled={busy} change={value=>void change(value)}/>
+    <Toggle label="开机自启动" hint="登录 Windows 时启动报销台" checked={autostart} disabled={busy} change={value=>void change(value)}/>
     <div className="about-tray"><h3>托盘常驻</h3><p>关闭窗口后仍可接收材料，双击托盘图标可重新打开</p></div>
     <details className="technical-info"><summary>技术信息</summary><p>Windows 11 · Tauri 2 / WebView2 · React 19 · Python / FastAPI · SQLite</p></details>
     <a className="license-link" href="/third-party-licenses.txt" target="_blank" rel="noreferrer">查看第三方许可 <Icon name="external" size={13}/></a>
@@ -430,6 +452,12 @@ export function SettingsView({section, notify}: {section:string|null; notify:(me
   const [restricted, setRestricted] = useState(false)
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
+  function updatePreferences(changes: Partial<Preferences>) {
+    setData(current => current && { ...current, ...changes })
+  }
+  function updateTextUsage(usage: TextModelSettings['usage']) {
+    setData(current => current && { ...current, text_llm: { ...current.text_llm, usage } })
+  }
   function describe(e: unknown) {
     if (e instanceof ApiError && e.status === 403) { setRestricted(true); return '' }
     return errorText(e)
@@ -452,10 +480,13 @@ export function SettingsView({section, notify}: {section:string|null; notify:(me
   } else {
     content = <><nav className="setting-tabs" aria-label="设置分类">{Object.entries(tabs).map(([key,label])=><button key={key} aria-pressed={tab===key} onClick={()=>{location.hash='settings?tab='+key}}>{label}</button>)}</nav>
       {tab==='appearance' && <ThemeSettings/>}
-      {tab==='network' && <><DesktopCard initial={data} describe={describe}/><DeviceManager notify={notify}/></>}
-      {tab==='models' && <div className="settings-grid"><ModelCard initial={data.llm} describe={describe}/><TextModelCard initial={data.text_llm} describe={describe}/></div>}
+      {tab==='network' && <><DesktopCard saved={data.desktop} storage={data.storage} describe={describe}
+        onSaved={desktop => updatePreferences({ desktop })}/><DeviceManager notify={notify}/></>}
+      {tab==='models' && <div className="settings-grid"><ModelCard saved={data.llm} describe={describe}
+        onSaved={llm => updatePreferences({ llm })}/><TextModelCard saved={data.text_llm} describe={describe}
+        onSaved={text_llm => updatePreferences({ text_llm })} onUsage={updateTextUsage}/></div>}
       {tab==='backup' && <BackupCard storage={data.storage} describe={describe} notify={notify}/>}
-      {tab==='about' && <AboutCard initial={data}/>}</>
+      {tab==='about' && <AboutCard autostart={data.autostart} onSaved={autostart => updatePreferences({ autostart })}/>}</>
   }
   return <div className="settings-page"><h1>设置与关于</h1>{content}</div>
 }
