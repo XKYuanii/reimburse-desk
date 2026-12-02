@@ -241,6 +241,9 @@ details.bundle-card>summary small { margin-inline-start:6px; color:var(--ink-sec
 .mini-window em { height:3px;border-radius:1px;background:var(--surface-sidebar); }
 .appearance-toolbar { margin-top:18px;padding:11px 0;border-block:1px solid var(--line);flex-wrap:wrap;gap:12px;font-size:13px; }
 .appearance-toolbar .check-row { margin-left:auto; }
+.dark-period { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 0; font-size:13px; }
+.dark-period input[type=time] { width:auto; min-width:0; }
+.dark-period small { color:var(--status-danger-fg); }
 .appearance-toolbar .segments button { display:flex;align-items:center;gap:5px; }
 .custom-accent { margin-top:12px;display:flex;gap:9px;align-items:center; }
 .custom-accent input { max-width:110px; }

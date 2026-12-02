@@ -248,7 +248,9 @@ export async function request(path: string, init?: RequestInit) {
     const messages = details.map((detail: unknown) => friendlyMessage(detail, fallback))
     throw new ApiError(response.status, [...new Set(messages)].join('；') || fallback)
   }
-  if (init?.method === 'POST' && (path.startsWith('/files') || path === '/clipboard/paste' || path === '/capture')) {
+  // Title requests wake the scheduler once the submitting view has recorded the acknowledgement.
+  if (init?.method === 'POST' && !path.endsWith('/reprocess?title_only=true') &&
+      (path.startsWith('/files') || path === '/clipboard/paste' || path === '/capture')) {
     window.dispatchEvent(new Event('workspace-sync'))
   }
   return response

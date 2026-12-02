@@ -18,7 +18,8 @@ const emptyStatesOnly = process.argv.includes('--empty-states')
 const inboxStatesOnly = process.argv.includes('--inbox-states')
 const aboutOnly = process.argv.includes('--about')
 const layoutOnly = process.argv.includes('--workspace-layout')
-const focusedRun = emptyStatesOnly || inboxStatesOnly || aboutOnly || layoutOnly
+const appearanceMaterialsOnly = process.argv.includes('--appearance-materials')
+const focusedRun = emptyStatesOnly || inboxStatesOnly || aboutOnly || layoutOnly || appearanceMaterialsOnly
 const scratch = await mkdtemp(join(root,'.desktop-v1-'))
 const profile = join(scratch,'browser')
 const workspace = join(scratch,'报销工作区')
@@ -170,6 +171,15 @@ def stop():
             seed()
         elif command.strip() == "lan-on":
             app.state.listen_lan = True
+        elif command.strip() in ("missing-title", "finish-without-title", "finish-title"):
+            with service.db.transaction(write=True) as db:
+                row = db.execute("SELECT sha256, parse_json FROM sources WHERE json_extract(parse_json, '$.original_name')=?",
+                                 ("项目文献印刷－订单详情.jpg",)).fetchone()
+                record = json.loads(row["parse_json"])
+                record["item_title"] = "项目文献印刷" if command.strip() == "finish-title" else None
+                db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (json.dumps(record), row["sha256"]))
+                db.execute("UPDATE recognition_jobs SET status='done' WHERE sha256=? AND title_only AND status IN ('queued','running')",
+                           (row["sha256"],))
         elif command.strip() in ("title-only", "recognize"):
             with service.db.transaction(write=True) as db:
                 db.execute("UPDATE recognition_jobs SET title_only=? WHERE capture_id='qa-first-device'",
@@ -181,6 +191,28 @@ threading.Thread(target=stop,daemon=True).start()
 print(sock.getsockname()[1],flush=True)
 server.run(sockets=[sock])
 `
+function installNative(info) {
+  const callbacks=new Map(), events=new Map();let id=0
+  window.isTauri=true
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:(event,id)=>events.get(event)?.delete(id)}
+  window.__TAURI_INTERNALS__={
+    metadata:{currentWindow:{label:'main'}},
+    transformCallback:fn=>{callbacks.set(++id,fn);return id},
+    invoke:async(cmd,args)=>{
+      if(cmd==='plugin:event|listen'){
+        if(!events.has(args.event))events.set(args.event,new Set())
+        events.get(args.event).add(args.handler);return args.handler
+      }
+      if(cmd==='get_export_dir')return window.qaExportDir ?? null
+      if(cmd==='pick_export_dir')return window.qaExportDir='示例导出目录'
+      if(cmd==='clear_export_dir'){window.qaExportDir=null;return}
+      if(cmd==='open_original_file'){window.qaOpened=args.digest;return}
+      if(cmd==='plugin:window|is_visible')return true
+      if(cmd==='get_desktop_runtime_info')return info
+    }
+  }
+  window.emitVisible=value=>{const name='desktop-window-visible';for(const id of events.get(name)||[])callbacks.get(id)({event:name,id,payload:value})}
+}
 async function capture() {
   await mkdir(profile)
   chrome=spawn(chromePath,['--headless=new','--disable-extensions','--disable-background-networking','--no-first-run','--no-default-browser-check',
@@ -212,6 +244,11 @@ async function capture() {
   const origin='http://127.0.0.1:'+backendPort
   const localApi=async(path,init)=>{const r=await fetch(origin+'/api'+path,init);assert.ok(r.ok,path+' '+r.status);return r.json()}
   const afterLayout = () => evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
+  async function nativeStub() {
+    const health = await localApi('/health')
+    const identity = await localApi('/health',{headers:{'X-Reimburse-Workspace':health.workspace_id}})
+    return '(' + installNative.toString() + ')(' + JSON.stringify({backend_url:origin, workspace_id:identity.workspace_id, instance_token:identity.instance_token}) + ')'
+  }
   async function viewport(width,height,mobile=false) {
     await cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile})
     await afterLayout()
@@ -283,7 +320,136 @@ async function capture() {
   async function appearance() {
     await go('settings?tab=appearance','document.querySelector(".theme-fields:not([disabled]) .preset[aria-pressed=true]")')
     assert.ok(await evaluate('document.querySelector("[data-choice=custom] .mini-window svg") !== null'))
+    if (!screenshots.includes('theme-settings.png')) await shot('theme-settings.png',1240,800)
+  }
+  async function checkScheduledAppearance() {
+    const originalTheme = await localApi('/theme')
+    const settings = 'document.querySelector(".theme-fields:not([disabled])")'
+    const root = 'document.documentElement'
+    const start = 'input[aria-label="开始时间"]', end = 'input[aria-label="结束时间"]'
+    const stored = condition => wait("fetch('/api/theme').then(r=>r.json()).then(t=>"+condition+")")
+    await go('settings?tab=appearance',settings)
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".appearance-toolbar button")].map(b=>b.textContent)'),['浅色','黑夜','跟随系统','定时'])
+    assert.equal(await evaluate('document.querySelector(".appearance-toolbar button:nth-child(3)").title'),'跟随 Windows 的浅色或深色外观')
+    await click('.appearance-toolbar button:last-child')
+    await stored("t.mode==='schedule'")
+    await change(start,'')
+    await change(end,'22:00')
+    await change(start,'22:00')
+    await wait('document.querySelector(".dark-period [role=alert]")?.textContent==="开始时间和结束时间须不同"')
+    assert.equal((await localApi('/theme')).dark_end,'07:00')
+    await change(start,'19:00')
+    await stored("t.dark_start==='19:00' && t.dark_end==='22:00'")
+    await change(end,'07:00')
+    await change(start,'22:00')
+    await click('[data-choice=custom]')
+    await stored("t.preset==='custom' && t.dark_start==='22:00' && t.dark_end==='07:00'")
+    const cache=await evaluate("JSON.parse(localStorage.getItem('reimburse.appearance'))")
+    assert.equal(cache.dark_start,'22:00');assert.equal(cache.dark_end,'07:00')
+
+    // Observe the bootstrap palette before the provider has its settings response.
+    // Drive the local clock and native visibility independently of the machine running QA.
+    function installClock() {
+      const RealDate=Date, realFetch=window.fetch
+      window.qaTime=[22,0,0,0]
+      window.Date=class extends RealDate {
+        constructor(...args) {super(...(args.length ? args : [2026,11,3,...window.qaTime]))}
+      }
+      window.qaThemeWrites=0
+      window.fetch=(url,init)=>{
+        if (new URL(url,location.href).pathname==='/api/theme') {
+          if (init?.method==='PUT') window.qaThemeWrites++
+          else window.qaFirstPaint ??= [document.documentElement.dataset.mode, document.documentElement.style.getPropertyValue('--custom-color')]
+        }
+        return realFetch(url,init)
+      }
+    }
+    const {identifier}=await cdp('Page.addScriptToEvaluateOnNewDocument',{source:await nativeStub()+';('+installClock.toString()+')()'})
+    await cdp('Page.reload')
+    await wait('window.qaFirstPaint && '+settings)
+    assert.deepEqual(await evaluate('window.qaFirstPaint'),['dark',cache.dark.color])
+    assert.deepEqual(await evaluate('['+root+'.dataset.mode,'+root+'.style.getPropertyValue("--custom-color")]'),['dark',cache.dark.color])
+    await evaluate("window.emitVisible(false);window.qaTime=[7,0,0,0];window.dispatchEvent(new Event('focus'))")
+    await afterLayout()
+    assert.equal(await evaluate(root+'.dataset.mode'),'dark')
+    await evaluate('window.emitVisible(true)')
+    await wait(root+'.dataset.mode==="light"')
+    // A real one-shot timeout crosses 22:00 after a simulated local clock adjustment.
+    await evaluate("window.qaTime=[21,59,59,850];window.dispatchEvent(new Event('focus'));window.qaTime=[22,0,0,0]")
+    await wait(root+'.dataset.mode==="dark"')
+    assert.equal(await evaluate('window.qaThemeWrites'),0)
+    await evaluate("window.qaTime=[12,0,0,0];window.dispatchEvent(new Event('focus'))")
+    await wait(root+'.dataset.mode==="light"')
+    await click('[data-choice=warm-craft]')
     await shot('theme-settings.png',1240,800)
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown',{key:'D',ctrlKey:true,shiftKey:true,bubbles:true}))")
+    await stored("t.mode==='dark' && t.dark_start==='22:00' && t.dark_end==='07:00'")
+    assert.equal(await evaluate('document.querySelector(".dark-period")'),null)
+    await cdp('Page.removeScriptToEvaluateOnNewDocument',{identifier})
+    await localApi('/theme',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(originalTheme)})
+    await cdp('Page.reload')
+    await wait('!window.qaTime && '+settings)
+    console.log('schedule: invalid draft preserved; cold/React dark palette identical; tray restore 07:00 light; minute boundary 22:00 dark; automatic theme writes=0')
+  }
+  async function checkLibraryTitles() {
+    const file=(await localApi('/files')).find(f=>f.original_name==='项目文献印刷－订单详情.jpg')
+    const source='/api/files/'+file.sha256+'?include_title_job=true'
+    const snapshot=condition=>wait('fetch('+JSON.stringify(source)+').then(r=>r.json()).then(s=>'+condition+')')
+    server.stdin.write('missing-title\n')
+    await snapshot('s.file.item_title===null')
+    await go('materials','document.querySelector(".product-name-action") && document.querySelectorAll(".library-row").length===11')
+    for (const [width,height] of [[1240,800],[1024,768],[390,844]]) {
+      await viewport(width,height,width===390)
+      const rows=await evaluate(`[...document.querySelectorAll('.library-row')].map(row=>{
+        const box=sel=>row.querySelector(sel).getBoundingClientRect()
+        return {right:box('.file-meta b').right, actions:box('.actions').left, info:box('.file-info').left,
+          check:box('.check-row').left, amount:box('.file-meta').right, overflow:row.scrollWidth-row.clientWidth,
+          tracks:getComputedStyle(row).gridTemplateColumns.split(' ').length}
+      })`)
+      const edges=rows.map(row=>row.right)
+      assert.equal(Math.max(...edges)-Math.min(...edges),0,'amount alignment @'+width)
+      assert.ok(rows.every(row=>row.overflow===0 && row.tracks===(width===1240?4:3)))
+      for (const row of rows) {
+        if(width===1240) assert.ok(row.actions>row.amount)
+        else assert.equal(row.actions,width===390?row.check:row.info)
+      }
+      if(width===390) assert.equal(await evaluate(`[...document.querySelectorAll('.library-row :is(button,select,a),.library-row>.check-row')].filter(e=>{
+        const r=e.getBoundingClientRect();return r.width>0 && (r.width<44 || r.height<44)
+      }).length`),0)
+      await shot('materials-'+width+'.png',width,height)
+      console.log(width+'px library: '+rows.length+' rows; amount right='+edges[0]+'px; delta=0px')
+    }
+    await viewport(1240,800)
+    const action='.product-name-action'
+    await evaluate(`(() => {
+      const original=window.fetch;window.qaTitlePosts=0;window.qaFail=true
+      window.fetch=async(url,init)=>{
+        if (init?.method!=='POST' || !String(url).endsWith('/reprocess?title_only=true')) return original(url,init)
+        window.qaTitlePosts++
+        if (window.qaFail) throw new Error('simulated connection failure')
+        const response=await original(url,init)
+        if(window.qaHold) await new Promise(resolve=>window.qaRelease=resolve)
+        return response
+      }
+    })()`)
+    await click(action)
+    await wait('document.querySelector(".toast") && !document.querySelector(".product-name-action").disabled')
+    await click('.toast button')
+    await evaluate('window.qaFail=false')
+    await click(action)
+    await snapshot('s.active')
+    await wait('document.querySelector(".product-name-action:disabled")?.textContent==="识别中…"')
+    server.stdin.write('finish-without-title\n')
+    await wait('document.querySelector(".product-name-action:not(:disabled)")?.textContent==="补识别商品名"')
+    await evaluate('window.qaTitlePosts=0;window.qaHold=true;{const b=document.querySelector(".product-name-action");b.click();b.click()}')
+    await wait('window.qaRelease && document.querySelector(".product-name-action:disabled")')
+    server.stdin.write('finish-title\n')
+    await snapshot('!s.active && s.file.item_title==="项目文献印刷"')
+    await evaluate('window.qaRelease()')
+    await wait('!document.querySelector(".product-name-action") && [...document.querySelectorAll(".library-row")].some(row=>row.querySelector(".file-info strong").textContent==="项目文献印刷" && row.textContent.includes("订单详情"))')
+    assert.equal(await evaluate('window.qaTitlePosts'),1)
+    assert.equal(await evaluate('!!document.querySelector(".toast")'),false)
+    console.log('title job: submission failure recovered, empty result retryable; fast completion updated row; double click POSTs=1')
   }
   async function seedLongList() {
     for(let i=0;i<24;i++){
@@ -411,7 +577,7 @@ async function capture() {
   await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'light'}]})
   if (aboutOnly) return about()
   await go('board','document.querySelector(".board-list .empty-state") && document.querySelector(".review-empty")')
-  if (!inboxStatesOnly) {
+  if (!inboxStatesOnly && !appearanceMaterialsOnly) {
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state strong")?.textContent'),'暂无报销事项')
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state p")?.textContent'),'拖入报销材料可自动创建草稿，也可点击「新建事项」。')
     assert.equal(await evaluate('document.querySelectorAll(".board-list :is(table,.table-foot,.list-tools,.export),.workspace-path").length'),0)
@@ -444,6 +610,11 @@ async function capture() {
   // The final original is attached after its expense is created.
   await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length===11)")
   await wait("fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.at(-1)?.attachments.length===3)")
+  if (appearanceMaterialsOnly || !focusedRun) {
+    await checkScheduledAppearance()
+    await checkLibraryTitles()
+    if (appearanceMaterialsOnly) return
+  }
   if (emptyStatesOnly || inboxStatesOnly) {
     if (!inboxStatesOnly) {
       await appearance()
@@ -595,31 +766,8 @@ async function capture() {
   await setLan(true);await focusInbox();await wait('!document.querySelector(".inbox-status").textContent.includes("重启后停止接收")')
 
   // Drive the real frontend Tauri subscription in Chromium. Only the native IPC boundary is simulated.
-  const health=await localApi('/health')
-  const identity=await localApi('/health',{headers:{'X-Reimburse-Workspace':health.workspace_id}})
   await go('materials','document.querySelector(".library-toolbar")')
-  await evaluate(`(() => {
-    const callbacks=new Map(), events=new Map();let id=0
-    window.isTauri=true
-    window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:(event,id)=>events.get(event)?.delete(id)}
-    window.__TAURI_INTERNALS__={
-      metadata:{currentWindow:{label:'main'}},
-      transformCallback:fn=>{callbacks.set(++id,fn);return id},
-      invoke:async(cmd,args)=>{
-        if(cmd==='plugin:event|listen'){
-          if(!events.has(args.event))events.set(args.event,new Set())
-          events.get(args.event).add(args.handler);return args.handler
-        }
-        if(cmd==='get_export_dir')return window.qaExportDir ?? null
-        if(cmd==='pick_export_dir')return window.qaExportDir='示例导出目录'
-        if(cmd==='clear_export_dir'){window.qaExportDir=null;return}
-        if(cmd==='open_original_file'){window.qaOpened=args.digest;return}
-        if(cmd==='plugin:window|is_visible')return true
-        if(cmd==='get_desktop_runtime_info')return ${JSON.stringify({backend_url:origin,workspace_id:identity.workspace_id,instance_token:identity.instance_token})}
-      }
-    }
-    window.emitVisible=value=>{const name='desktop-window-visible';for(const id of events.get(name)||[])callbacks.get(id)({event:name,id,payload:value})}
-  })()`)
+  await evaluate(await nativeStub())
   const polls=[], probes=[], lists=[]
   await cdp('Network.enable')
   socket.addEventListener('message',({data})=>{

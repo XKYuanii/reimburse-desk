@@ -137,6 +137,7 @@ export function RoleSelect({ file, refresh }: { file: SourceFile; refresh: Refre
 }
 export function InvoiceReview({ file, refresh }: { file: SourceFile; refresh: Refresh }) {
   const [open, setOpen] = useState(false)
+  if (file.role !== 'invoice' && file.role !== 'other') return null
   return <><button className="text-button" onClick={() => setOpen(true)}>核定发票</button>
     {open && <InvoiceForm file={file} refresh={refresh} close={() => setOpen(false)} />}</>
 }
@@ -198,23 +199,17 @@ export function requiresProductNamePng(file: SourceFile) {
   return ['heic', 'heif'].includes(file.format.toLowerCase())
 }
 
-export function ProductNameAction({ file, refresh }: { file: SourceFile; refresh: Refresh }) {
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
-  async function submit() {
-    setBusy(true)
-    setMessage('')
-    try {
-      await mutate('/files/' + file.sha256 + '/reprocess?title_only=true', 'POST')
-      setMessage('已提交，可稍后刷新查看商品名')
-    } catch (e) { setMessage(errorText(e)) }
-    finally { setBusy(false) }
-  }
-  if (requiresProductNamePng(file)) {
+export interface ProductNameJobs {
+  active: ReadonlySet<string>
+  submit: (digest: string) => void
+}
+export function ProductNameAction({ file, jobs }: { file: SourceFile; jobs: ProductNameJobs }) {
+  const busy = jobs.active.has(file.sha256)
+  if (!busy && requiresProductNamePng(file)) {
     return <a className="text-button" href={'#capture?product_name=' + file.sha256}>去手机采集页补传识别 PNG</a>
   }
-  return <div className="name-action"><button className="text-button" disabled={busy} onClick={submit}>补识别商品名</button>
-    {message && <small role="status">{message} <button className="text-button" onClick={() => void refresh()}>刷新</button></small>}</div>
+  return <button className="text-button product-name-action" disabled={busy} onClick={() => jobs.submit(file.sha256)}>
+    {busy ? '识别中…' : '补识别商品名'}</button>
 }
 
 export function FileInfo({ file, recognizing = false }: { file: SourceFile; recognizing?: boolean }) {
@@ -265,7 +260,8 @@ export function ImportPanel({ batch, files, refresh, pick }: {
     </div>}
   </section>
 }
-export function Library({ files, items, refresh, onDeleted, focusFile, recognizing }: {
+export function Library({ files, items, refresh, onDeleted, focusFile, recognizing, titleJobs }: {
+  titleJobs: ProductNameJobs
   recognizing?: ReadonlySet<string>; focusFile?: string|null; files: SourceFile[]; items: Expense[]; refresh: Refresh; onDeleted: (digests: Set<string>) => void
 }) {
   const [search, setSearch] = useState('')
@@ -337,7 +333,7 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
       <ListCheck name={'选择 ' + file.original_name} checked={selected.has(file.sha256)} onChange={() => toggle(file.sha256)} />
       <FileInfo file={file} recognizing={recognizing?.has(file.sha256)}/><div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
       <div className="actions">{['pdf','png','jpg','jpeg','webp','gif'].includes(file.format) && <OriginalPreview digest={file.sha256} label="查看原件"/>}<RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
-        {!sealed.has(file.sha256) && needsProductName(file) && <ProductNameAction file={file} refresh={refresh} />}
+        {!sealed.has(file.sha256) && needsProductName(file) && <ProductNameAction file={file} jobs={titleJobs} />}
         <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></div>
     </div>)}
     {!list.length && (files.length > 0 ? <div className="library-empty empty-state"><Icon name="folder" size={28}/>

@@ -81,8 +81,25 @@ function App() {
   const inbox = route === 'inbox'
   const batch = useImport(refresh, receiptReader, managed)
   const [recognizing,setRecognizing] = useState<ReadonlySet<string>>(new Set())
+  const pendingTitles = useRef(new Map<string, 'sending' | 'queued'>())
+  const [titleDigests,setTitleDigests] = useState<ReadonlySet<string>>(new Set())
+  async function submitTitle(digest: string) {
+    if (pendingTitles.current.has(digest) || titleDigests.has(digest)) return
+    pendingTitles.current.set(digest, 'sending')
+    setTitleDigests(previous => new Set(previous).add(digest))
+    try {
+      await mutate('/files/' + digest + '/reprocess?title_only=true', 'POST')
+      pendingTitles.current.set(digest, 'queued')
+      window.dispatchEvent(new Event('workspace-sync'))
+    } catch (e) {
+      pendingTitles.current.delete(digest)
+      setTitleDigests(previous => { const next = new Set(previous); next.delete(digest); return next })
+      notify(errorText(e))
+    }
+  }
+  const titleJobs = {active: titleDigests, submit: submitTitle}
   useEffect(() => {
-    if (!managed || !loaded || expired) return
+    if (!loaded || expired || route === 'capture') return
     let lastRevision: number | undefined
     let disposed = false
     let nativeVisible = false
@@ -101,13 +118,33 @@ function App() {
       pending = controller
       let delay = 5000
       try {
+        const queued = Array.from(pendingTitles.current).filter(([,phase]) => phase === 'queued').map(([digest]) => digest)
+        if (!managed) {
+          // Paired browsers may read individual materials, but not management sync state.
+          for (const digest of queued) {
+            let result
+            try { result = await get<{file: SourceFile; active: boolean}>('/files/'+digest+'?include_title_job=true', signal) }
+            catch (e) { if (!(e instanceof ApiError && e.status === 404)) throw e }
+            if (signal.aborted) return
+            const file = result?.file
+            setFiles(previous => file ? previous.map(row => row.sha256 === digest ? file : row) : previous.filter(row => row.sha256 !== digest))
+            if (!result?.active) pendingTitles.current.delete(digest)
+          }
+          setTitleDigests(new Set(pendingTitles.current.keys()))
+          delay = pendingTitles.current.size ? 1500 : 0
+          return
+        }
         const [state] = await Promise.all([
           get<SyncState>('/sync-state',signal), inboxReader.current?.(signal), receiptReader.current?.(signal),
         ])
         if (signal.aborted) return
-        if (lastRevision !== state.revision) {
-          setRecognizing(new Set(state.active_jobs.filter(job=>!job.title_only).map(job=>job.sha256)))
+        if (lastRevision !== state.revision || queued.length) {
+          const version = revision.current + 1
           await refresh(signal)
+          if (signal.aborted || revision.current !== version) return
+          for (const digest of queued) pendingTitles.current.delete(digest)
+          setRecognizing(new Set(state.active_jobs.filter(job=>!job.title_only).map(job=>job.sha256)))
+          setTitleDigests(new Set([...pendingTitles.current.keys(), ...state.active_jobs.filter(job=>job.title_only).map(job=>job.sha256)]))
           lastRevision = state.revision
         }
         delay = state.active_jobs.length ? 1500 : state.listen_lan || inbox ? 5000 : 0
@@ -132,7 +169,7 @@ function App() {
       document.removeEventListener('visibilitychange',wake)
       void subscription.then(unlisten=>unlisten(),()=>{})
     }
-  }, [managed,loaded,expired,inbox,refresh])
+  }, [managed,loaded,expired,route,inbox,refresh])
   const [deletion,setDeletion] = useState<Pick<Expense,'id' | 'title'> | null>(null)
   const [deleteBusy,setDeleteBusy] = useState(false)
   const [deleteError,setDeleteError] = useState('')
@@ -304,7 +341,7 @@ function App() {
     window.addEventListener('keydown',shortcut);window.addEventListener('contextmenu',context)
     return ()=>{window.removeEventListener('keydown',shortcut);window.removeEventListener('contextmenu',context)}
   })
-  const review = <ReviewPane onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setForm(item)} manage={()=>{
+  const review = <ReviewPane titleJobs={titleJobs} onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setForm(item)} manage={()=>{
     if (!item) return
     if (detail) document.getElementById('linked-materials')?.scrollIntoView({block:'start'})
     else location.hash='expense/'+item.id
@@ -329,7 +366,7 @@ function App() {
           <div className="card empty-state"><h2>找不到此报销事项</h2><a className="text-button" href="#board">返回报销单</a></div> :
           <>{board && <Summary items={items}/>}
             <ImportPanel files={files} refresh={refresh} batch={batch} pick={()=>void chooseFiles()}/>
-            {library ? <Library recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/> :
+            {library ? <Library titleJobs={titleJobs} recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/> :
               <Board review={wide && review} suggestions={suggestions} refresh={refresh} items={items} files={files} notify={notify}
                 ids={selectedIds} setSelected={setSelected} inspect={wide?setFocus:undefined} current={item?.id} onCurrent={setFocus} onExport={doExport}/>}</>}
       </main>

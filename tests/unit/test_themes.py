@@ -4,6 +4,7 @@ import json
 import os
 import re
 import struct
+import subprocess
 from io import BytesIO
 from pathlib import Path
 from typing import get_args
@@ -111,6 +112,8 @@ def test_old_settings_and_profiles_migrate_independently_on_save(tmp_path):
                                   background_slot="none", companion_label="旧版")]
     store.path.write_text(json.dumps(old), encoding="utf-8")
     theme = store.load()
+    for appearance in [theme, *theme.saved_profiles]:
+        assert (appearance.dark_start, appearance.dark_end) == ("22:00", "07:00")
     expected = BackgroundConfig(source="asset", slot="canvas", asset_id=digest, opacity=0.35, blur=12)
     assert theme.preset_backgrounds["tomori-mist"] == expected and theme.mode == "dark"
     assert theme.preset_backgrounds["rana-matcha"].source == "builtin"
@@ -118,6 +121,28 @@ def test_old_settings_and_profiles_migrate_independently_on_save(tmp_path):
     assert hidden.source == "none" and hidden.asset_id == digest
     store.save(theme)
     assert "companion_" not in store.path.read_text("utf-8") and ThemeStore(tmp_path).load() == theme
+
+
+def test_schedule_and_profile_roundtrip(tmp_path):
+    store = ThemeStore(tmp_path)
+    profile = Profile(name="晚间", mode="schedule", dark_start="18:00", dark_end="23:00")
+    theme = Theme(mode="schedule", saved_profiles=[profile])
+    store.save(theme)
+    assert ThemeStore(tmp_path).load() == theme
+    for value in ["7:00", "２２:００", "24:00", "23:60", "", " 09:00", "09:00:00", "09:00\n"]:
+        with pytest.raises(ValidationError):
+            Theme(mode="schedule", dark_start=value)
+        with pytest.raises(ValidationError):
+            Profile(name="晚间", dark_end=value)
+    with pytest.raises(ValidationError, match="开始时间和结束时间须不同"):
+        Theme(saved_profiles=[{"name": "晚间", "dark_start": "07:00"}])
+    with pytest.raises(ValidationError, match="开始时间和结束时间须不同"):
+        Theme(mode="schedule", dark_end="22:00")
+
+
+def test_scheduled_first_paint():
+    frontend = Path(__file__).resolve().parents[2] / "frontend"
+    subprocess.run(["node", "--test", "tests/appearance.test.mjs"], cwd=frontend, check=True)
 
 
 def test_switching_members_retains_backgrounds_and_four_recent_presets(tmp_path):

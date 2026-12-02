@@ -1,10 +1,25 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ImportPanel, Library, uploadClipboardFiles, type useImport } from '../src/materials'
+import { ImportPanel, InvoiceReview, Library, ProductNameAction, uploadClipboardFiles, type useImport } from '../src/materials'
 import { friendlyMessage, readRoute, type Expense, type JobStatus, type SourceFile } from '../src/api'
 import { CaptureView } from '../src/CaptureView'
 import { expensePatch } from '../src/ExpenseForm'
+
+const idleTitles = { active: new Set<string>(), submit: () => {} }
+
+test('invoice review and pending title jobs follow the material role and digest', () => {
+  for (const role of ['invoice','other','payment','detail','itinerary'] as const) {
+    const file = {sha256:'sample',role,format:'png'} as SourceFile
+    const review = renderToStaticMarkup(<InvoiceReview file={file} refresh={async()=>{}}/>)
+    assert.equal(review.includes('核定发票'), role === 'invoice' || role === 'other')
+    for (const digest of ['sample','another']) {
+      const html = renderToStaticMarkup(<ProductNameAction file={file} jobs={{...idleTitles,active:new Set([digest])}}/>)
+      assert.equal(html.includes('disabled'),digest === file.sha256)
+      assert.ok(html.includes(digest === file.sha256 ? '识别中…' : '补识别商品名'))
+    }
+  }
+})
 
 test('editing one field from an old window only patches that field and its lock', () => {
   const fields = {title: '旧标题', category: 'general' as const, reason: '', expense_date: null, claim_amount_cents: 7000}
@@ -45,7 +60,7 @@ test('only eligible legacy materials offer title-only recognition', () => {
   const material = {sha256: 'old', original_name: 'scan.pdf', format: 'pdf', role: 'detail', status: 'parsed'} as SourceFile
   const showsAction = (title: string | null, overrides: Partial<SourceFile> = {}, sealed = false) => {
     const items = sealed ? [{sealed: true, attachments: [{sha256: material.sha256}]} as Expense] : []
-    const html = renderToStaticMarkup(<Library files={[{...material, item_title: title, ...overrides}]}
+    const html = renderToStaticMarkup(<Library titleJobs={idleTitles} files={[{...material, item_title: title, ...overrides}]}
       items={items} refresh={async () => {}} onDeleted={() => {}} />)
     return html.includes('补识别商品名')
   }
@@ -65,7 +80,7 @@ test('legacy HEIC and HEIF links open the PNG upload for the matching original',
     role: 'detail', original_name: '旧材料.' + format, item_title: null,
   } as SourceFile))
   for (const file of files) {
-    const library = renderToStaticMarkup(<Library files={[file]} items={[]} refresh={async () => {}} onDeleted={() => {}} />)
+    const library = renderToStaticMarkup(<Library titleJobs={idleTitles} files={[file]} items={[]} refresh={async () => {}} onDeleted={() => {}} />)
     assert.doesNotMatch(library, />补识别商品名<\/button>/)
     const link = library.match(/href="([^"]+)">去手机采集页补传识别 PNG<\/a>/)
     assert.ok(link)

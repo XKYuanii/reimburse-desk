@@ -20,6 +20,8 @@ ASSET_ID = re.compile(r"[a-f0-9]{64}")
 
 Preset = Literal["warm-craft", "custom", "slate-mist", "graphite-gray", "tomori-mist", "anon-sakura", "rana-matcha", "soyo-amber", "taki-indigo"]
 DEFAULT_RECENTS = ("warm-craft", "anon-sakura", "tomori-mist", "custom")
+Mode = Literal["light", "dark", "system", "schedule"]
+ClockTime = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
 
 
 class BackgroundConfig(Model):
@@ -45,10 +47,18 @@ def default_backgrounds():
 class Appearance(Model):
     model_config = ConfigDict(strict=True)
     preset: Preset = "warm-craft"
-    mode: Literal["light", "dark", "system"] = "system"
+    mode: Mode = "system"
+    dark_start: ClockTime = "22:00"
+    dark_end: ClockTime = "07:00"
     custom_accent: Annotated[str, Field(pattern=r"^#[0-9A-Fa-f]{6}$")] = "#175C4A"
     clean_office_mode: bool = False
     preset_backgrounds: dict[Preset, BackgroundConfig] = Field(default_factory=default_backgrounds)
+
+    @model_validator(mode="after")
+    def check_dark_period(self):
+        if self.dark_start == self.dark_end:
+            raise ValueError("开始时间和结束时间须不同")
+        return self
 
     @model_validator(mode="before")
     @classmethod

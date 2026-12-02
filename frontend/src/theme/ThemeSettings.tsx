@@ -7,7 +7,29 @@ import { uploadThemeAsset, type ThemeAsset } from './images'
 
 const baseThemes: Preset[] = ['warm-craft', 'custom', 'slate-mist', 'graphite-gray']
 const memberThemes: Preset[] = ['tomori-mist', 'anon-sakura', 'rana-matcha', 'soyo-amber', 'taki-indigo']
-const modes = [['light', '浅色', 'sun'], ['dark', '黑夜', 'moon'], ['system', '跟随系统', 'monitor']] as const
+const modes = [['light', '浅色', 'sun'], ['dark', '黑夜', 'moon'], ['system', '跟随系统', 'monitor'], ['schedule', '定时', 'clock']] as const
+
+function DarkPeriod() {
+  const { theme, update } = useAppearance()
+  const [start, setStart] = useState(theme.dark_start)
+  const [end, setEnd] = useState(theme.dark_end)
+  useEffect(() => {
+    setStart(theme.dark_start)
+    setEnd(theme.dark_end)
+  }, [theme.dark_start, theme.dark_end])
+  function change(start: string, end: string) {
+    setStart(start)
+    setEnd(end)
+    const time = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/
+    if (time.test(start) && time.test(end) && start !== end) update({dark_start: start, dark_end: end})
+  }
+  const equal = !!start && start === end
+  return <div className="dark-period" role="group" aria-label="黑夜时段">
+    <b>黑夜时段</b><input type="time" aria-label="开始时间" aria-invalid={equal} value={start} onChange={e=>change(e.target.value,end)} />
+    <span>至</span><input type="time" aria-label="结束时间" aria-invalid={equal} value={end} onChange={e=>change(start,e.target.value)} />
+    {equal && <small role="alert">开始时间和结束时间须不同</small>}
+  </div>
+}
 
 function PresetCard({ preset, selected, choose }: { preset: Preset; selected: boolean; choose: (p: Preset) => void }) {
   return <button type="button" className="preset" data-choice={preset} aria-pressed={selected} onClick={() => choose(preset)}>
@@ -76,8 +98,8 @@ export function ThemeSettings() {
     const title = name.trim()
     if (!title) return
     if (theme.saved_profiles.some(p => p.name === title)) { setMessage('组合名称已存在'); return }
-    const { preset, mode, custom_accent, clean_office_mode } = theme
-    const profile = { name: title, preset, mode, custom_accent, clean_office_mode, preset_backgrounds: { [preset]: background } }
+    const { preset, mode, dark_start, dark_end, custom_accent, clean_office_mode } = theme
+    const profile = { name: title, preset, mode, dark_start, dark_end, custom_accent, clean_office_mode, preset_backgrounds: { [preset]: background } }
     update({ saved_profiles: [...theme.saved_profiles, profile] })
     setName(''); setMessage('')
   }
@@ -98,9 +120,11 @@ export function ThemeSettings() {
         }} onBlur={() => setAccent(theme.custom_accent)} /></label>}
       <div className="appearance-toolbar"><b>显示模式</b><div className="segments">{modes.map(([v, label, icon]) =>
         <button key={v} className={theme.mode === v ? 'active' : ''} aria-pressed={theme.mode === v}
+          title={v === 'system' ? '跟随 Windows 的浅色或深色外观' : undefined}
           onClick={() => update({ mode: v })}><Icon name={icon} size={14} />{label}</button>)}</div>
         <label className="check-row"><input type="checkbox" checked={theme.clean_office_mode}
           onChange={e => update({ clean_office_mode: e.target.checked })} />纯色模式</label></div>
+      {theme.mode === 'schedule' && <DarkPeriod/>}
       <section className="theme-background"><div className="section-head"><h3>{presets[theme.preset]} · 背景</h3>
         <button className="btn secondary" disabled={busy} onClick={() => void pick(theme.preset)}><Icon name="upload" size={15} />上传背景</button></div>
         <div className="background-controls"><label>背景图片<select value={background.source === 'asset' ? background.asset_id! : background.source}

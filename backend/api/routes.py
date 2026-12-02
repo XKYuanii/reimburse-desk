@@ -286,9 +286,14 @@ def list_files(app: AppService):
 
 
 @router.get("/files/{digest}")
-def get_file(digest: Digest, app: AppService):
+def get_file(digest: Digest, app: AppService, include_title_job: bool = False):
     with app.db.transaction() as db:
-        return source(db, digest)
+        record = source(db, digest)
+        if include_title_job:
+            active = db.execute("""SELECT 1 FROM recognition_jobs WHERE sha256=? AND title_only
+                                   AND status IN ('queued','running') LIMIT 1""", (digest,)).fetchone()
+            return {"file": record, "active": active is not None}
+        return record
 
 
 @router.delete("/files/{digest}", status_code=204)

@@ -187,7 +187,25 @@ main { max-width: 1520px; margin: auto; padding: 30px clamp(22px, 3.2vw, 54px) 4
 .file-meta { font-size: 13px; }
 .role-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .role-controls .error { flex-basis: 100%; }
-.name-action small { display: block; color: var(--muted); }
+.product-name-action { white-space: nowrap; }
+.library { container: material-library / inline-size; }
+.library-row {
+  display: grid;
+  grid-template-columns: var(--control-height) minmax(0, 1fr) 112px 40%;
+  gap: 10px 14px;
+}
+.library-row .file-meta { text-align: right; }
+.library-row > .actions { min-width: 0; justify-content: flex-start; }
+@container material-library (max-width: 800px) {
+  .library-row { grid-template-columns: var(--control-height) minmax(0, 1fr) 112px; }
+  .library-row > .actions { grid-column: 2 / -1; }
+}
+@container material-library (max-width: 480px) {
+  .library-row { grid-template-columns: 44px minmax(0, 1fr) minmax(84px, 26%); }
+  .library-row > .actions { grid-column: 1 / -1; }
+  .library-row .actions :is(button,select,a), .library-row > .check-row { min-width: 44px; min-height: 44px; }
+  .library-row .actions a { display: inline-flex; align-items: center; }
+}
 .check-row { display: inline-flex; align-items: center; justify-content: flex-start; gap: 9px; min-height: var(--control-height); min-width: var(--control-height); cursor: pointer; }
 .check-cell .check-row, .library-row > .check-row { justify-content: center; }
 .check-row:has(:disabled) { cursor: not-allowed; color: var(--muted); }
@@ -320,9 +338,6 @@ body:has(dialog[open]) { overflow: hidden; }
   .material-row .file-info { flex-basis: 100%; }
   .material-row .file-tile { display: none; }
   .material-row .actions { gap: 9px; }
-  .library-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) minmax(72px,24%); }
-  .library-row .actions { grid-column: 2 / -1; }
-  .library-row .file-meta { text-align: right; }
   .manual { flex-wrap: wrap; }
   .comparison { flex-wrap: wrap; }
   .comparison > div { flex: 1 1 100%; }
@@ -588,7 +603,6 @@ body:has(dialog[open]) { overflow: hidden; }
   .bundle-evidence { padding: 10px; }
   .bundle-foot,.transaction-row { padding: 12px; }
   .form-grid, .model-fields, .capture-grid { grid-template-columns: minmax(0,1fr); }
-  .library-row .actions { grid-column: 1 / -1; }
   .section-head .search { flex: 1 1 100%; }
   .section-head .search input { flex: 1; }
   .capture-controls .segments { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }

@@ -116,7 +116,7 @@ export function ExpenseDetail({ item, items, recognizing, onDelete, files, refre
           <Thumbnail file={file} />
           <div className="file-meta"><b>{money(file.amount_cents)}</b><small>{roleNames[file.role]} · {file.event_date || '日期未知'}</small></div>
           <div className="actions attachment-actions"><fieldset disabled={busy || item.sealed}>
-            <RoleSelect file={file} refresh={refresh}/>{(file.role === 'invoice' || file.role === 'other') && <InvoiceReview file={file} refresh={refresh}/>}</fieldset>{file.format === 'pdf' && <OriginalPreview digest={file.sha256} label="查看原件" />}
+            <RoleSelect file={file} refresh={refresh}/><InvoiceReview file={file} refresh={refresh}/></fieldset>{file.format === 'pdf' && <OriginalPreview digest={file.sha256} label="查看原件" />}
             {item.category === 'transport' && file.format === 'pdf' && file.role === 'itinerary' &&
               <button className="text-button" disabled={item.sealed && !link.derived} onClick={() => setEditingFile(file.sha256)}>{link.derived ? '预览事由副本' : '编辑行程事由'}</button>}
             <button className="text-button muted" disabled={busy || item.sealed} onClick={() => void changeLink(file.sha256, false)}>解除关联</button>{item.attachments.length > 1 && <button className="text-button" disabled={busy || item.sealed} onClick={() => void run(async () => { await mutate(attachmentPath(item.id, file.sha256) + '/split', 'POST'); notify('已拆出原件') })}>拆出原件</button>}</div>

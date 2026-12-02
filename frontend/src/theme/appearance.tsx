@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { errorText, get, mutate, request } from '../api'
-import { isDesktop, localWorkspace, resetAppIcon, setAppIcon } from '../desktop/bridge'
+import { isDesktop, localWorkspace, onWindowVisible, resetAppIcon, setAppIcon } from '../desktop/bridge'
 import { uploadThemeAsset } from './images'
 
 export const presets = {
@@ -19,7 +19,9 @@ export interface BackgroundConfig {
 }
 export interface Appearance {
   preset: Preset
-  mode: 'light' | 'dark' | 'system'
+  mode: 'light' | 'dark' | 'system' | 'schedule'
+  dark_start: string
+  dark_end: string
   custom_accent: string
   clean_office_mode: boolean
   preset_backgrounds: Record<Preset, BackgroundConfig>
@@ -29,8 +31,13 @@ export interface Profile extends Omit<Appearance, 'preset_backgrounds'> {
   preset_backgrounds: Partial<Record<Preset, BackgroundConfig>>
 }
 export interface Theme extends Appearance { saved_profiles: Profile[]; recent_presets: Preset[]; app_icon_asset_id: string | null }
+declare global {
+  interface Window {
+    reimburseDarkMode(settings: Pick<Appearance, 'mode' | 'dark_start' | 'dark_end'>, systemDark: boolean, now?: Date): boolean
+  }
+}
 const defaults: Theme = {
-  preset: 'warm-craft', mode: 'system', custom_accent: '#175C4A', clean_office_mode: false,
+  preset: 'warm-craft', mode: 'system', dark_start: '22:00', dark_end: '07:00', custom_accent: '#175C4A', clean_office_mode: false,
   preset_backgrounds: Object.fromEntries(Object.keys(presets).map(p => [p, {
     source: ['warm-craft','custom','slate-mist','graphite-gray'].includes(p) ? 'none' : 'builtin', slot: 'sidebar', asset_id: null, opacity: .15, blur: 0,
   }])) as Record<Preset, BackgroundConfig>,
@@ -65,7 +72,8 @@ function paint(theme: Theme, dark: boolean) {
   root.dataset.mode = dark ? 'dark' : 'light'
   root.dataset.preset = preset
   for (const [key, value] of Object.entries(dark ? night : light)) root.style.setProperty('--custom-' + key, value)
-  try { localStorage.setItem('reimburse.appearance', JSON.stringify({ preset, mode: theme.mode, light, dark: night })) } catch { }
+  const {mode, dark_start, dark_end} = theme
+  try { localStorage.setItem('reimburse.appearance', JSON.stringify({ preset, mode, dark_start, dark_end, light, dark: night })) } catch { }
 }
 function useAppearanceState() {
   const [theme, setTheme] = useState(defaults)
@@ -76,6 +84,31 @@ function useAppearanceState() {
   const nativeIconJob = useRef(Promise.resolve())
   const [attempt, setAttempt] = useState(0)
   const [systemDark, setSystemDark] = useState(media.matches)
+  const [, setMinute] = useState(-1)
+  useEffect(() => {
+    if (theme.mode !== 'schedule') return
+    let mounted = true
+    let nativeVisible = false
+    let timer: number | undefined
+    function sync() {
+      clearTimeout(timer)
+      if (!mounted || !nativeVisible || document.hidden) return
+      const now = new Date()
+      setMinute(now.getHours() * 60 + now.getMinutes())
+      timer = window.setTimeout(sync, 60000 - now.getSeconds() * 1000 - now.getMilliseconds())
+    }
+    const subscription = onWindowVisible(visible => { nativeVisible = visible; sync() })
+    void subscription.catch(e => { if (mounted) setError(errorText(e)) })
+    document.addEventListener('visibilitychange', sync)
+    window.addEventListener('focus', sync)
+    return () => {
+      mounted = false
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', sync)
+      window.removeEventListener('focus', sync)
+      void subscription.then(stop => stop(), () => {})
+    }
+  }, [theme.mode])
   const current = useRef(theme)
   const persisted = useRef(theme)
   const saving = useRef(false)
@@ -112,7 +145,7 @@ function useAppearanceState() {
     }).catch(e => { if (active) setIconError(errorText(e)) })
     return () => { active = false }
   }, [savedIcon, attempt])
-  const dark = ready ? theme.mode === 'dark' || (theme.mode === 'system' && systemDark) : document.documentElement.dataset.mode === 'dark'
+  const dark = ready ? window.reimburseDarkMode(theme, systemDark) : document.documentElement.dataset.mode === 'dark'
   useLayoutEffect(() => { if (ready) paint(theme, dark) }, [theme, dark, ready])
   const update = useCallback((changes: Partial<Theme> | ((previous: Theme) => Partial<Theme>)) => {
     if (!ready) return
@@ -144,7 +177,7 @@ function useAppearanceState() {
   }, [ready])
   return {
     theme, ready, dark, error: error || iconError, retry: () => setAttempt(n => n + 1), update,
-    toggleDark: () => update({ mode: dark ? 'light' : 'dark' }),
+    toggleDark: () => update(previous => ({ mode: window.reimburseDarkMode(previous, media.matches) ? 'light' : 'dark' })),
     toggleClean: () => update({ clean_office_mode: !current.current.clean_office_mode }),
   }
 }
