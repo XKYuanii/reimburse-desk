@@ -14,6 +14,7 @@ _LIST = r"商品总价|商品总额|商品金额|商品合计|订单原价|原�
 _DISCOUNT = r"优惠合计|共优惠|优惠金额|已优惠|合计优惠|红包抵扣|优惠|红包"
 _NUM = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\.[0-9]{1,2})?"
 _MONEY = rf"[:\s]*[-−]?\s*[¥￥]?\s*[-−]?\s*({_NUM})(?![0-9.,a-zA-Z]|\s+[0-9])"
+_ORDER_TOTAL = re.compile(rf"实付款[: ]*(?:共减[: ]*¥{_NUM} *元? *)?合计[: ]*¥([0-9]{{1,9}}[. ][0-9]{{2}}) *元? *[>›〉]?")
 _ORDER = r"商户单号|商家订单号|商户订单号|订单编号|订单号码?|交易订单号|交易单号|交易号|支付单号|流水号"
 _DATE = r"支付时间|付款时间|交易时间|下单时间|创建时间|订单时间|支付日期|下单日期"
 _MERCHANT = r"收款(?:方|商户|单位)|商户(?:全称|名称)|销售方名称|商家名称|店铺(?:名称|名)"
@@ -264,6 +265,7 @@ def reconcile_debit_reads(original, rereads):
 def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) -> ParseResult:
     if len(text) > 128_000 or any(len(line) > 4096 for line in text.splitlines()):
         return ParseResult(status="limited")
+    raw_lines = [line for line in text.splitlines() if line.strip()]
     lines = list(_lines(text))
     body = "\n".join(lines)
     payment = re.search(_PAYMENT, body)
@@ -320,6 +322,15 @@ def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) ->
         candidates = {}
         supported = set()
         for i, line in enumerate(lines):
+            if field == "paid_amount_cents" and role == "detail" and (total := _ORDER_TOTAL.fullmatch(line)):
+                if _noncurrency_unit(lines, i):
+                    anomalies.append("金额单位非货币")
+                    continue
+                amount = parse_cents(total[1].replace(" ", "."))
+                candidates[amount] = raw_lines[i]
+                if cited_lines is None or cited_lines.get(field) == i:
+                    supported.add(amount)
+                continue
             if field == "paid_amount_cents" and _PROMO.search(
                     re.sub(r"(?:优惠后|折后)实付|实付款?\(优惠后\)", "实付", line)):
                 continue

@@ -7,6 +7,41 @@ from backend.core.parsers import ofd_parser
 from backend.core.parsers.pdf_parser import parse_pdf, parse_text
 from backend.core.parsers.xml_parser import parse_xml
 from backend.core.models import parse_cents
+from backend.core.bundler import strong_keys
+from backend.core.models import SourceFile
+from backend.core.parsers.pdf_parser import parse_pdf_pages
+from backend.core.parsers.screenshot_parser import parse_screenshot
+
+
+def test_invoice_order_requires_agreement_across_extractions(number):
+    header = f"电子发票（普通发票）\n发票号码：{number}\n价税合计 59.59\n"
+    footer = "备\n注\n订单号:ORDER12345"
+    for plain, positioned in [(header + footer, header), (header, header + footer)]:
+        result = parse_pdf_pages([plain], layout_text=lambda _: positioned)
+        assert result.invoice.invoice_no == number and result.order_no == "ORDER12345"
+    for second in [header + "备注：订单号:ORDER54321", header + footer + "\n订单号:ORDER54321"]:
+        result = parse_pdf_pages([header + footer], layout_text=lambda _: second)
+        assert result.order_no is None
+        source = SourceFile(**result.model_dump(), sha256="0"*64, format="pdf", original_name="invoice.pdf")
+        stale_facts = [*source.extracted_facts, {"field": "order_no", "value": "ORDER12345"}]
+        assert strong_keys(source.model_copy(update={"extracted_facts": stale_facts})) == {("invoice", number)}
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("实 付 款 共 减 ¥ 5 合 计 ¥ 59 59 >", 5959),
+    ("实付款 共减 ¥5 合计 ¥59.59", 5959),
+    ("实付款 合计 ¥59.59", 5959),
+    ("实付款（含运费） ¥28 60", None),
+    ("实付款 共减 ¥5 合计 ¥59 59 积分", None),
+    ("实付款 共减 ¥5 合计 ¥59 59\n退款成功", None),
+    ("实付款 共减 ¥5 合计 ¥59 59\n币种 USD", None),
+    ("实付款 共减 ¥5 合计 ¥59 59\n实付金额 ¥61.00", None),
+])
+def test_order_summary_requires_an_unambiguous_final_amount(line, expected):
+    result = parse_screenshot("订单详情\n" + line)
+    assert result.role == "detail" and result.paid_amount_cents == expected
+    if expected:
+        assert any(f["field"] == "paid_amount_cents" and f["snippet"] == line for f in result.extracted_facts)
 
 
 def test_xml_namespace_and_tax_inclusive_total(xml, number):

@@ -29,6 +29,11 @@ export type JobStatus = 'queued' | 'running' | 'done' | 'failed'
 export const jobStatusNames: Record<JobStatus, string> = {
   queued: '排队识别中', running: '识别中', done: '已完成识别', failed: '识别失败',
 }
+export interface SyncState {
+  revision: number
+  listen_lan: boolean
+  active_jobs: {sha256: string; status: 'queued' | 'running'; title_only: boolean}[]
+}
 export interface DeviceRecord {
   device_id: string
   name: string
@@ -243,13 +248,16 @@ export async function request(path: string, init?: RequestInit) {
     const messages = details.map((detail: unknown) => friendlyMessage(detail, fallback))
     throw new ApiError(response.status, [...new Set(messages)].join('；') || fallback)
   }
+  if (init?.method === 'POST' && (path.startsWith('/files') || path === '/clipboard/paste' || path === '/capture')) {
+    window.dispatchEvent(new Event('workspace-sync'))
+  }
   return response
 }
 export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   return (await request(path, { signal })).json()
 }
-export async function findCapture(id: string) {
-  try { return await get<CaptureReceipt>('/captures/' + encodeURIComponent(id)) }
+export async function findCapture(id: string, signal?: AbortSignal) {
+  try { return await get<CaptureReceipt>('/captures/' + encodeURIComponent(id), signal) }
   catch (e) {
     if (e instanceof ApiError && e.status === 404) return null
     throw e

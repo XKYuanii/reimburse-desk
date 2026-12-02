@@ -6,7 +6,7 @@ from pathlib import Path
 from backend.core.bundler import draft_title
 from backend.core.models import ExpenseItem, SourceFile
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 _TEXT_LLM_CACHE = """
 CREATE TABLE IF NOT EXISTS text_llm_cache (
     text_sha256 TEXT NOT NULL, prompt_version TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL,
@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS text_llm_cache (
 );
 """
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS workspace_revision (
+    id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO workspace_revision VALUES (1,0);
 CREATE TABLE IF NOT EXISTS text_llm_usage (
     month TEXT PRIMARY KEY, calls INTEGER NOT NULL DEFAULT 0, cache_hits INTEGER NOT NULL DEFAULT 0,
     successes INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, estimated_tokens INTEGER NOT NULL DEFAULT 0
@@ -98,6 +102,7 @@ CREATE TABLE IF NOT EXISTS recognition_jobs (
     ocr_copy_hash TEXT,
     text_role_check INTEGER NOT NULL DEFAULT 0,
     title_only INTEGER NOT NULL DEFAULT 0,
+    local_repair INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'done', 'failed')),
     attempts INTEGER NOT NULL DEFAULT 0,
     error TEXT,
@@ -187,6 +192,13 @@ class Database:
                     db.execute("ALTER TABLE recognition_jobs ADD COLUMN text_role_check INTEGER NOT NULL DEFAULT 0")
                 if "title_only" not in {r[1] for r in db.execute("PRAGMA table_info(recognition_jobs)")}:
                     db.execute("ALTER TABLE recognition_jobs ADD COLUMN title_only INTEGER NOT NULL DEFAULT 0")
+                if "local_repair" not in {r[1] for r in db.execute("PRAGMA table_info(recognition_jobs)")}:
+                    db.execute("ALTER TABLE recognition_jobs ADD COLUMN local_repair INTEGER NOT NULL DEFAULT 0")
+                for table in ("sources", "recognition_jobs", "attachments", "expenses", "captures",
+                              "transactions", "bundle_rejections"):
+                    for event in ("INSERT", "UPDATE", "DELETE"):
+                        db.execute(f"""CREATE TRIGGER IF NOT EXISTS revision_{table}_{event} AFTER {event} ON {table}
+                                       BEGIN UPDATE workspace_revision SET revision=revision+1 WHERE id=1; END""")
                 if db.execute("PRAGMA user_version").fetchone()[0] < 1:
                     # Older copies predate the OFL/subset and placement checks.
                     db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE copy_hash IS NOT NULL")

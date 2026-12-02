@@ -102,6 +102,11 @@ def workspace_runtime(request: Request, app: AppService):
     return {"data_dir": str(app.store.root), "listen_lan": request.app.state.listen_lan}
 
 
+@management.get("/sync-state")
+def sync_state(request: Request, app: AppService):
+    return {**app.sync_state(), "listen_lan": request.app.state.listen_lan}
+
+
 @management.get("/settings")
 def get_settings(request: Request, app: AppService, section: Literal["network"] | None = None):
     if section == "network":
@@ -240,6 +245,7 @@ class ExpensePatch(Model):
 
 class Allocation(Model):
     allocation_cents: Cents | None = None
+    expected_role: Role | None = None
 
 
 class Annotation(Model):
@@ -356,7 +362,8 @@ def delete_expense(item_id: str, app: AppService):
 
 @router.put("/expenses/{item_id}/attachments/{digest}")
 def attach(item_id: str, digest: Digest, app: AppService, body: Allocation = Allocation()):
-    return app.attach(ExpenseAttachment(expense_id=item_id, sha256=digest, allocation_cents=body.allocation_cents))
+    return app.attach(ExpenseAttachment(expense_id=item_id, sha256=digest, allocation_cents=body.allocation_cents),
+                      expected_role=body.expected_role, replace_allocation="allocation_cents" in body.model_fields_set)
 
 
 @router.delete("/expenses/{item_id}/attachments/{digest}", status_code=204)
@@ -379,6 +386,13 @@ def annotate(item_id: str, digest: Digest, app: AppService, body: Annotation):
 def preview_copy(item_id: str, digest: Digest, copy_hash: Digest, app: AppService):
     return Response(app.preview_copy(item_id, digest, copy_hash), media_type="application/pdf",
                     headers={"Cache-Control": "no-store"})
+
+
+@router.head("/expenses/{item_id}/attachments/{digest}/preview")
+def check_preview_copy(item_id: str, digest: Digest, copy_hash: Digest, request: Request, app: AppService):
+    require_local(request)
+    app.preview_copy(item_id, digest, copy_hash, metadata_only=True)
+    return Response(status_code=204)
 
 
 class MergeRequest(Model):
@@ -487,9 +501,11 @@ def _read_companion(ocr_image):
 
 @router.post("/files/{digest}/reprocess", status_code=202)
 def reprocess(digest: Digest, app: AppService, request: Request, ocr_image: UploadFile | None = None,
-              title_only: bool = False):
+              title_only: bool = False, local_repair: bool = False):
+    if local_repair:
+        require_local(request)
     return app.reprocess(digest, _read_companion(ocr_image), getattr(request.state, "device_id", None),
-                         title_only=title_only)
+                         title_only=title_only, local_repair=local_repair)
 
 
 @router.post("/capture", status_code=201)

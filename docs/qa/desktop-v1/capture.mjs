@@ -56,6 +56,8 @@ async function captureFrame() {
     const pdf=document.querySelector('.inline-original iframe')
     if (!pdf) return null
     const {x,y,width,height}=pdf.getBoundingClientRect()
+    const body=pdf.closest('.review-body').getBoundingClientRect()
+    if (y < body.top || y + height > body.bottom) return null
     if (y < 0 || y + height > innerHeight) return null
     return [Math.ceil(x),Math.ceil(y),Math.floor(width*.85),Math.floor(height*.85)]
   })()`)
@@ -168,6 +170,10 @@ def stop():
             seed()
         elif command.strip() == "lan-on":
             app.state.listen_lan = True
+        elif command.strip() in ("title-only", "recognize"):
+            with service.db.transaction(write=True) as db:
+                db.execute("UPDATE recognition_jobs SET title_only=? WHERE capture_id='qa-first-device'",
+                           (int(command.strip()=="title-only"),))
         else:
             break
     server.should_exit=True
@@ -380,6 +386,8 @@ async function capture() {
   async function longBoardLayout() {
     await seedLongList()
     await go('board','document.querySelectorAll(".board-rows tbody tr").length===29')
+    if (await evaluate('!!document.querySelector(".bundle-card[open]")')) await click('.bundle-card summary')
+    await wait('document.querySelector(".workspace").dataset.layout==="fit"')
     await equalEdges('board long list',boardCards)
     assert.ok(await evaluate('document.querySelector(".board-rows").scrollHeight>document.querySelector(".board-rows").clientHeight'))
     await viewport(1024,768)
@@ -435,6 +443,7 @@ async function capture() {
   await wait(`fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.length===${records.length})`)
   // The final original is attached after its expense is created.
   await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length===11)")
+  await wait("fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.at(-1)?.attachments.length===3)")
   if (emptyStatesOnly || inboxStatesOnly) {
     if (!inboxStatesOnly) {
       await appearance()
@@ -448,6 +457,15 @@ async function capture() {
     return
   }
   await go('board','document.querySelector(".inline-original img")?.naturalWidth && document.querySelector(".inline-original iframe")')
+  await wait('document.querySelector(".bundle-card[open] .bundle-compare")')
+  await afterLayout()
+  await boardSpace('1240x800 expanded suggestion','flow')
+  await equalEdges('board expanded suggestion',boardCards)
+  if (!layoutOnly) await shot('board-suggestion.png',1240,800)
+  await click('.bundle-card summary')
+  await wait('document.querySelector(".bundle-card:not([open])") && document.querySelector(".workspace").dataset.layout==="fit"')
+  await afterLayout()
+  await boardSpace('1240x800 collapsed suggestion','fit')
   await sidebarEdge('.board-list')
   await equalEdges('board populated',boardCards)
   if (!layoutOnly) {
@@ -458,23 +476,25 @@ async function capture() {
     await click('[aria-label="切换明暗"]')
     await wait('document.documentElement.dataset.mode==="light"')
   }
-  await boardSpace('1240x800 before expanding suggestion','fit')
-  await click('.bundle-card summary')
-  await wait('document.querySelector(".bundle-card[open] .bundle-compare")')
-  await afterLayout()
-  await boardSpace('1240x800 expanded suggestion','flow')
-  await equalEdges('board expanded suggestion',boardCards)
-  if (!layoutOnly) await shot('board-suggestion.png',1240,800)
-  await click('.bundle-card summary')
-  await wait('document.querySelector(".bundle-card:not([open])") && document.querySelector(".workspace").dataset.layout==="fit"')
-  await afterLayout()
-  await boardSpace('1240x800 collapsed suggestion','fit')
+  async function checkSlots() {
+    await wait('document.querySelector(".evidence-slot:last-child .inline-original img")?.naturalWidth > 0')
+    const slots=await evaluate(`Array.from(document.querySelectorAll('.evidence-slot'),slot=>{
+      const {x,y,right,width}=slot.getBoundingClientRect()
+      return {x,y,right,width,title:slot.querySelector('b').textContent}
+    })`)
+    assert.deepEqual(slots.map(slot=>slot.title),['支付记录','电子发票','订单详情'])
+    const [a,b,c]=slots
+    assert.ok(a.right<b.x && a.y===b.y && c.y>a.y && a.x===c.x && b.right===c.right)
+    console.log('review slots '+await evaluate('innerWidth')+'px: '+slots.map(slot=>slot.width+'px').join(' / ')+'; order image loaded')
+  }
+  await checkSlots()
+  await viewport(1024,768)
+  await checkSlots()
+  await sidebarEdge('.board-list')
+  await equalEdges('1024x768 board populated',boardCards)
+  await shot('board-1024.png',1024,768)
+  await viewport(1240,800)
   if (layoutOnly) {
-    await equalEdges('board collapsed suggestion',boardCards)
-    await viewport(1024,768)
-    await sidebarEdge('.board-list')
-    await equalEdges('1024x768 board populated',boardCards)
-    await shot('board-1024.png',1024,768)
     await go('materials','document.querySelectorAll(".library-row").length===11')
     await sidebarEdge('.library')
     await viewport(1240,800)
@@ -590,24 +610,32 @@ async function capture() {
           if(!events.has(args.event))events.set(args.event,new Set())
           events.get(args.event).add(args.handler);return args.handler
         }
+        if(cmd==='get_export_dir')return window.qaExportDir ?? null
+        if(cmd==='pick_export_dir')return window.qaExportDir='示例导出目录'
+        if(cmd==='clear_export_dir'){window.qaExportDir=null;return}
+        if(cmd==='open_original_file'){window.qaOpened=args.digest;return}
         if(cmd==='plugin:window|is_visible')return true
         if(cmd==='get_desktop_runtime_info')return ${JSON.stringify({backend_url:origin,workspace_id:identity.workspace_id,instance_token:identity.instance_token})}
       }
     }
     window.emitVisible=value=>{const name='desktop-window-visible';for(const id of events.get(name)||[])callbacks.get(id)({event:name,id,payload:value})}
   })()`)
-  const polls=[]
+  const polls=[], probes=[], lists=[]
   await cdp('Network.enable')
   socket.addEventListener('message',({data})=>{
     const event=JSON.parse(data)
-    if(event.method==='Network.requestWillBeSent' && event.params.request.url===origin+'/api/captures?origin=device')polls.push(event.params.timestamp)
+    if(event.method!=='Network.requestWillBeSent')return
+    const {request,timestamp}=event.params
+    if(request.url===origin+'/api/captures?origin=device')polls.push(timestamp)
+    if(request.url===origin+'/api/sync-state')probes.push(timestamp)
+    if(request.url===origin+'/api/expenses' && request.method==='GET')lists.push(timestamp)
   })
   await go('inbox','document.querySelector(".inbox-panel .empty-state") && document.querySelector(".inbox-status .inbox-address")')
   const form=new FormData()
   form.set('capture_id','qa-first-device')
   // A fresh original queues recognition and switches the inbox to its faster polling interval.
   form.set('file',new Blob([await readFile(join(scratch,'1-detail.jpg'))],{type:'image/jpeg'}),'手机收件样本.jpg')
-  await localApi('/capture',{method:'POST',headers:{'X-Device-Token':device.token},body:form})
+  const received=await localApi('/capture',{method:'POST',headers:{'X-Device-Token':device.token},body:form})
   await wait('document.querySelector(".inbox-row a")?.textContent==="手机收件样本.jpg"')
   assert.equal(await evaluate('getComputedStyle(document.querySelector(".inbox-row")).borderTopWidth'),'0px')
   await shot('inbox-received.png',1240,800)
@@ -616,13 +644,74 @@ async function capture() {
   const [idle,working]=[polls[1]-polls[0],polls[2]-polls[1]]
   assert.ok(idle>=4.8 && idle<7 && working>=1.4 && working<3,'poll intervals '+[idle,working])
   await evaluate('emitVisible(false);window.dispatchEvent(new Event("focus"))')
-  const hidden=polls.length
+  const hidden=polls.length, hiddenProbes=probes.length
   await delay(5400)
   assert.equal(polls.length,hidden)
+  assert.equal(probes.length,hiddenProbes)
   await evaluate('emitVisible(true)')
   await delay(400)
   assert.equal(polls.length,hidden+1)
+  assert.equal(probes.length,hiddenProbes+1)
   console.log('desktop-window-visible IPC: hidden 5400ms, 0 polls; restored 400ms, 1 poll; idle/active='+[idle,working].map(n=>n.toFixed(2)).join('/')+'s')
+  await go('materials?file='+received.sha256,'document.querySelector(".library-row .file-info")?.textContent.includes("正在识别中…")')
+  await shot('materials-recognizing.png',1240,800)
+  server.stdin.write('title-only\n')
+  await wait('!document.querySelector(".library-row .file-info").textContent.includes("正在识别中…")')
+  const createExpense=title=>localApi('/expenses',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,claim_amount_cents:100})})
+  const target=await createExpense('同步核对')
+  await localApi('/expenses/'+target.id+'/attachments/'+received.sha256,{method:'PUT'})
+  await go('expense/'+target.id,'document.querySelector("#linked-materials .file-info")')
+  server.stdin.write('recognize\n')
+  await wait('document.querySelector("#linked-materials .file-info")?.textContent.includes("正在识别中…")')
+  await go('board','document.querySelector(".review-actions")')
+  await change('[aria-label="搜索事项"]','同步核对')
+  await wait('document.querySelector(".review-heading h3")?.textContent==="同步核对"')
+  const unchanged=lists.length
+  await delay(3200)
+  assert.equal(lists.length,unchanged,'unchanged revision caused list reads')
+  const otherExpense=await createExpense('同步核对二')
+  await wait('document.querySelectorAll(".expense-table tbody tr").length===2')
+  await click('.review-actions .danger')
+  const modal='dialog[open]'
+  await wait('document.activeElement.textContent==="取消"')
+  const mouse=(type,x,y)=>cdp('Input.dispatchMouseEvent',{type,x,y,button:type==='mouseMoved'?'none':'left',clickCount:1})
+  const backdropClick=async()=>{await mouse('mousePressed',4,4);await mouse('mouseReleased',4,4)}
+  const [x,y]=await evaluate('((r)=>[r.x+8,r.y+8])(document.querySelector("dialog .modal-copy").getBoundingClientRect())')
+  await mouse('mousePressed',x,y);await mouse('mouseMoved',4,4);await mouse('mouseReleased',4,4)
+  assert.ok(await evaluate('!!document.querySelector("dialog[open]")'),'drag closed dialog')
+  await backdropClick()
+  await wait('!document.querySelector("dialog[open]")')
+  await click('.review-actions .danger')
+  // Change the reviewed row during the open confirmation using a real committed edit.
+  await localApi('/expenses/'+target.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'已更名'})})
+  await wait('document.querySelector(".review-heading h3")?.textContent==="同步核对二"')
+  assert.match(await evaluate('document.querySelector("dialog .modal-copy").textContent'),/「同步核对」/)
+  await evaluate(`(() => {const original=window.fetch;window.fetch=async (url,init)=>{
+    if (init?.method==='DELETE') {window.deletedUrl=String(url);await new Promise(resolve=>window.finishDelete=resolve)}
+    return original(url,init)
+  }})()`)
+  await click(modal+' .danger')
+  await wait('document.querySelector("dialog[aria-busy=true]") && window.finishDelete')
+  await backdropClick()
+  assert.ok(await evaluate('!!document.querySelector("dialog[open]")'),'busy dialog closed')
+  assert.equal(await evaluate('window.deletedUrl'),origin+'/api/expenses/'+target.id)
+  await evaluate('window.finishDelete()')
+  await wait('!document.querySelector("dialog[open]")')
+  const survivors=await localApi('/expenses')
+  assert.ok(!survivors.some(i=>i.id===target.id) && survivors.some(i=>i.id===otherExpense.id))
+  console.log('revision refresh: board create/rename seen, stable revision 3200ms/0 list reads; normal vs title-only jobs verified in library/detail')
+  console.log('modal: backdrop closes, inside drag stays, busy stays, initial focus cancel; deletion retained original ID after focus moved')
+  await go('settings?tab=backup','document.querySelector(".setting-row .data-path")?.textContent==="每次导出询问位置"')
+  await click('.setting-row .btn')
+  await wait('document.querySelector(".setting-row .data-path").textContent==="示例导出目录"')
+  await click('.setting-row .text-button')
+  await wait('document.querySelector(".setting-row .data-path").textContent==="每次导出询问位置"')
+  await shot('settings-export-directory.png',1240,800)
+  await go('materials?file='+received.sha256,'document.querySelector(".library-row .actions .text-button")')
+  await click('.library-row .actions .text-button')
+  await click('dialog .modal-foot button')
+  assert.equal(await evaluate('window.qaOpened'),received.sha256)
+  await click('dialog .modal-head button')
   const {code}=await localApi('/devices/'+device.device.device_id+'/pairing-code',{method:'POST'})
   await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
   await cdp('Page.navigate',{url:'http://capture.test:'+backendPort+'/capture?code='+encodeURIComponent(code)})

@@ -330,7 +330,9 @@ def test_worker_privacy_async_fallback_and_local_documents(server, xml, ofd, pdf
         while record(imported.json()["sha256"])["amount_cents"] is None and monotonic() < until:
             sleep(.02)
         enhanced = record(imported.json()["sha256"])
-        assert enhanced["amount_cents"] == 2100 and enhanced["role_source"] == "llm" and len(calls) == 3
+        assert len(calls) == 3 and enhanced["amount_cents"] == 2100
+        assert enhanced["role"] == "detail" and enhanced["role_source"] is None
+        assert enhanced["role_review_required"] is False
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 消息泵")

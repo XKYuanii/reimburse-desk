@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState, type FormEvent, type React
 import { ApiError, downloadZip, errorText, friendlyMessage, get, mutate, readRoute, request, type TextModelSettings } from './api'
 import { ThemeSettings } from './theme/ThemeSettings'
 import { DeviceManager } from './components/DeviceManager'
-import { getAutostart,getDesktopRuntimeInfo,isDesktop,onFileDrop,openDataDir,readSelectedFile,setAutostart } from './desktop/bridge'
+import { getExportDir,pickExportDir,clearExportDir,getAutostart,getDesktopRuntimeInfo,isDesktop,onFileDrop,openDataDir,readSelectedFile,setAutostart } from './desktop/bridge'
 import { copyText, formProblem, Icon, type IconName } from './ui'
 
 interface NetworkSettings { listen_lan: boolean; port: number }
@@ -319,6 +319,38 @@ function storageSize(bytes: number) {
 
 const restoreCommand = 'python -m backend.infra.backup restore "备份.zip" "目标数据目录"'
 
+function ExportDirectory({notify}: {notify: (message: string) => void}) {
+  const [directory,setDirectory] = useState<string | null>()
+  const [busy,setBusy] = useState(true)
+  const [error,setError] = useState('')
+  useEffect(() => {
+    let active = true
+    getExportDir().then(path => { if (active) setDirectory(path) })
+      .catch(e => { if (active) setError(errorText(e)) })
+      .finally(() => { if (active) setBusy(false) })
+    return () => { active = false }
+  }, [])
+  async function change(clear: boolean) {
+    setBusy(true)
+    try {
+      if (clear) { await clearExportDir(); setDirectory(null) }
+      else {
+        const path = await pickExportDir()
+        if (!path) return
+        setDirectory(path)
+      }
+      setError('')
+      notify(clear ? '已恢复每次询问导出位置' : '已更新默认导出目录')
+    } catch (e) { setError(errorText(e)) }
+    finally { setBusy(false) }
+  }
+  return <div className="setting-row"><div><strong>默认导出目录</strong>
+    <p className="data-path">{directory === undefined ? error || '正在读取…' : directory ?? '每次导出询问位置'}</p></div>
+    <div className="actions"><button className="btn secondary" disabled={busy} onClick={()=>void change(false)}>选择目录</button>
+      {directory && <button className="text-button" disabled={busy} onClick={()=>void change(true)}>恢复每次询问</button>}</div>
+    {error && directory !== undefined && <span role="alert">{error}</span>}</div>
+}
+
 function BackupCard({ storage, describe, notify }: { storage: StorageStats; describe: DescribeError; notify: (message: string) => void }) {
   const [exporting, setExporting] = useState(false)
   const [exportResult, setExportResult] = useState<Feedback>(null)
@@ -375,6 +407,7 @@ function BackupCard({ storage, describe, notify }: { storage: StorageStats; desc
   }, [])
   return <section className="card setting-card backup-card" aria-labelledby="backup-title">
     <CardTitle icon="storage" title="数据安全与备份" id="backup-title" />
+    {isDesktop() && <ExportDirectory notify={notify}/>}
     <dl className="storage-metrics">
       <div><dt>原件数</dt><dd>{storage.original_count.toLocaleString('zh-CN')}<small>份</small></dd></div>
       <div><dt>报销事项</dt><dd>{storage.expense_count.toLocaleString('zh-CN')}<small>笔</small></dd></div>

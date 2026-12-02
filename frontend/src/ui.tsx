@@ -1,6 +1,18 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { errorText, request, type Expense } from './api'
 
+import { isDesktop, openOriginalFile } from './desktop/bridge'
+
+export function OpenPreviewFile({url, label, open, className = 'text-button'}: {
+  url: string; label: string; open: () => Promise<void>; className?: string
+}) {
+  const [error,setError] = useState('')
+  if (!isDesktop()) return <a className={className} href={url} target="_blank" rel="noreferrer">{label} <Icon name="external" size={14}/></a>
+  return <>{error && <small className="error" role="alert">{error}</small>}
+    <button type="button" className={className} onClick={()=>{setError(''); void open().catch(e=>setError(errorText(e)))}}>
+      {label} <Icon name="external" size={14}/></button></>
+}
+
 export function OriginalPreview({ digest, label, thumbnail = false, inline = false }: {
   digest: string; label: string; thumbnail?: boolean; inline?: boolean
 }) {
@@ -27,7 +39,8 @@ export function OriginalPreview({ digest, label, thumbnail = false, inline = fal
     {inline && <span className="expand-original"><Icon name="expand" size={13}/>放大</span>}</button>
     {open && <Modal wide title={label} onClose={()=>setOpen(false)}><div className="original-lightbox">
       {error ? <p className="error">{error} <button className="text-button" onClick={()=>setRetry(n=>n+1)}>重试</button></p> : preview}
-    </div>{asset && <div className="modal-foot"><a className="btn secondary" href={asset.url} target="_blank" rel="noreferrer">单独打开原件 <Icon name="external" size={14}/></a></div>}</Modal>}</>
+    </div>{asset && <div className="modal-foot"><OpenPreviewFile url={asset.url} label="单独打开原件"
+      className="btn secondary" open={()=>openOriginalFile(digest)}/></div>}</Modal>}</>
 }
 
 const paths = {
@@ -96,6 +109,12 @@ export function Modal({ title, header, onClose, children, wide = false, busy = f
   title: string; header?: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean; busy?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const outsideDown = useRef(false)
+  const outside = (event: React.MouseEvent<HTMLDialogElement>) => {
+    if (event.target !== event.currentTarget) return false
+    const {left,right,top,bottom} = event.currentTarget.getBoundingClientRect()
+    return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom
+  }
   const id = useId()
   useLayoutEffect(() => {
     const dialog = ref.current!
@@ -121,6 +140,13 @@ export function Modal({ title, header, onClose, children, wide = false, busy = f
     return () => document.removeEventListener('keydown', keepOpen, true)
   }, [busy])
   return <dialog ref={ref} closedby={busy ? 'none' : 'closerequest'} className={wide ? 'modal wide' : 'modal'} aria-labelledby={header ? undefined : id} aria-label={header ? title : undefined} aria-busy={busy}
+    onPointerDown={e => { outsideDown.current = !busy && e.isPrimary && e.button === 0 && outside(e) }}
+    onPointerCancel={() => { outsideDown.current = false }}
+    onClick={e => {
+      const close = outsideDown.current && !busy && outside(e)
+      outsideDown.current = false
+      if (close) onClose()
+    }}
     onCancel={event => { event.preventDefault(); if (!busy) onClose() }}>
     <div className="modal-head">{header ?? <h2 id={id}>{title}</h2>}<button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={onClose}><Icon name="close" /></button></div>
     {children}

@@ -193,6 +193,12 @@ def enhance_image(local, previous, data, companion, config, send):
             raise llm_vision.VisionError("大模型结果与本地材料不一致，请人工核对")
         # Keep nested InvoiceRecord typed when copying into the stored model.
         updates = {name: getattr(result, name) for name in result.model_fields_set if name != "provider"}
+        if local.role != "other" and not local.role_review_required:
+            updates = {name: value for name, value in updates.items()
+                       if name in ("amount_cents", "event_date", "invoice", "item_title")
+                       and getattr(local, name) is None and value is not None}
+            if result.status == "parsed":
+                updates["status"] = "parsed"
         updates["event_date"] = local.event_date or result.event_date
         return local.model_copy(update=updates)
     except llm_vision.VisionCancelled:

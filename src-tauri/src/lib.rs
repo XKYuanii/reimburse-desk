@@ -3,7 +3,10 @@ mod icons;
 mod paths;
 mod sidecar;
 
-use files::{pick_import_files, pick_theme_image, read_selected_file, save_export_file, Selection};
+use files::{
+    clear_export_dir, get_export_dir, open_derived_copy, open_original_file, pick_export_dir,
+    pick_import_files, pick_theme_image, read_selected_file, save_export_file, Selection,
+};
 use paths::{canonical, wide, Paths};
 use serde::Serialize;
 use std::{
@@ -46,6 +49,8 @@ struct RuntimeInfo {
 
 struct Desktop {
     info: RuntimeInfo,
+    program_dir: PathBuf,
+    app_dir: PathBuf,
     custom_workspace: bool,
     icons: icons::WindowIcons,
     engine: Mutex<Option<sidecar::Engine>>,
@@ -246,6 +251,8 @@ fn launch() -> Result<(), String> {
     context.config_mut().app.windows[0].data_directory =
         Some(PathBuf::from("workspaces").join(&paths.workspace));
     let desktop = Desktop {
+        program_dir: canonical(exe.parent().ok_or("无法定位程序目录")?)?,
+        app_dir: canonical(&app)?,
         info: RuntimeInfo {
             backend_url,
             app_version: env!("CARGO_PKG_VERSION"),
@@ -278,6 +285,11 @@ fn launch() -> Result<(), String> {
             pick_theme_image,
             read_selected_file,
             save_export_file,
+            open_original_file,
+            open_derived_copy,
+            get_export_dir,
+            pick_export_dir,
+            clear_export_dir,
             get_autostart,
             set_autostart,
             set_app_icon,

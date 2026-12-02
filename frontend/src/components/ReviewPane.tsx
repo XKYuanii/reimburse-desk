@@ -3,25 +3,29 @@ import { money, roleNames, type Expense, type SourceFile } from '../api'
 import { needsProductName, ProductNameAction, RoleSelect } from '../materials'
 import { Icon, OriginalPreview, Status, WorkspaceEmpty } from '../ui'
 
-function EvidenceSlot({ role, files }: { role: 'invoice' | 'payment'; files: SourceFile[] }) {
+const general = ['payment','invoice','detail'] as const
+const transport = ['invoice','itinerary','payment'] as const
+function EvidenceSlot({ role, files, optional }: { role: typeof general[number] | 'itinerary'; optional: boolean; files: SourceFile[] }) {
   const [chosen, setChosen] = useState('')
   const group = files.filter(f => f.role === role)
   const file = group.find(f => f.sha256 === chosen) || group[0]
-  return <div className="evidence-slot"><div className="evidence-title"><Icon name={role === 'payment' ? 'wallet' : 'receipt'} size={15} /><b>{role === 'payment' ? '支付记录' : '电子发票'}</b></div>
+  return <div className="evidence-slot"><div className="evidence-title"><Icon name={role === 'payment' ? 'wallet' : 'receipt'} size={15} /><b>{role === 'invoice' ? '电子发票' : roleNames[role]}</b></div>
     {group.length > 1 && <select aria-label={'切换' + roleNames[role]} value={file.sha256} onChange={e => setChosen(e.target.value)}>{group.map(f => <option key={f.sha256} value={f.sha256}>{f.original_name}</option>)}</select>}
     {file && ['pdf', 'png', 'jpeg', 'jpg', 'gif', 'webp'].includes(file.format) ? <OriginalPreview key={file.sha256} inline digest={file.sha256} label={file.original_name} /> :
-      <div className="evidence-missing"><Icon name={role === 'payment' ? 'wallet' : 'file'} size={25} /><small>{file ? '此格式可随原件导出' : '待关联' + roleNames[role]}</small></div>}
+      <div className="evidence-missing"><Icon name={role === 'payment' ? 'wallet' : 'file'} size={25} /><small>{file ? '此格式可随原件导出' : optional ? '未关联' : '待关联' + roleNames[role]}</small></div>}
     {file && <small className="source-caption" title={file.original_name}>{file.original_name}</small>}</div>
 }
-export function ReviewPane({ item, detail, files, edit, manage, refresh }: { item?: Expense; detail: boolean; files: SourceFile[]; edit: () => void; manage: () => void; refresh: () => Promise<void> }) {
+export function ReviewPane({ item, detail, files, edit, manage, refresh, onDelete }: { onDelete: (item: Expense) => void; item?: Expense; detail: boolean; files: SourceFile[]; edit: () => void; manage: () => void; refresh: () => Promise<void> }) {
   const linked = files.filter(f => item?.attachments.some(a => a.sha256 === f.sha256))
   return <aside className="review-pane card" aria-label="原件核对"><div className="review-bar"><div className="heading-icon"><Icon name="panel" size={17} /><h2>原件核对</h2></div><small>{linked.length} 份材料</small></div>
     {item ? <div className="review-body">{!detail && <div className="review-heading"><Status item={item} /><h3>{item.title}</h3><div className="review-amount"><span>申报金额</span><strong className="amount">{money(item.amount_source === 'pending' ? null : item.claim_amount_cents)}</strong></div></div>}
-      <div className="evidence-grid"><EvidenceSlot role="payment" files={linked} /><EvidenceSlot role="invoice" files={linked} /></div>
+      <div className="evidence-grid">{(item.category === 'transport' ? transport : general).map(role =>
+        <EvidenceSlot key={role} role={role} files={linked} optional={item.category === 'transport' && role === 'payment'} />)}</div>
       <div className="excel-preview"><h3><Icon name="list" size={16} />报销清单.xlsx <small>导出预览</small></h3><table><thead><tr><th>项目</th><th>申报金额</th></tr></thead>
         <tbody><tr><td>{item.excel_project || item.title}{item.confirmed_amount_cents === null ? '（待核对）' : ''}</td><td className="amount">{money(item.confirmed_amount_cents)}</td></tr></tbody>
         <tfoot><tr><th>申报合计</th><td className="amount">{money(item.confirmed_amount_cents ?? 0)}</td></tr></tfoot></table></div>
-      <div className="review-actions"><button className="btn secondary" onClick={manage}><Icon name="link" size={14} />事项与材料</button><button className="btn secondary" disabled={item.sealed} onClick={edit}><Icon name="check" size={14} />核对金额</button></div>
+      <div className="review-actions"><button className="btn secondary" onClick={manage}><Icon name="link" size={14} />事项与材料</button><button className="btn secondary" disabled={item.sealed} onClick={edit}><Icon name="check" size={14} />核对金额</button>{!detail &&
+        <button className="btn secondary danger" disabled={item.sealed} onClick={()=>onDelete(item)}>删除</button>}</div>
       {!!linked.length && <details className="review-roles"><summary>材料角色与商品名</summary>{linked.map(f => <div key={f.sha256}><strong>{f.original_name}</strong><fieldset disabled={item.sealed}><RoleSelect file={f} refresh={refresh} />
         {needsProductName(f) && <ProductNameAction file={f} refresh={refresh} />}</fieldset></div>)}</details>}</div> :
       <WorkspaceEmpty className="review-empty" icon="panel" description="选择报销事项后核对原件" />}</aside>

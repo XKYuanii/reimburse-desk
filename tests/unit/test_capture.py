@@ -9,6 +9,10 @@ from backend.core.models import InvoiceRecord, SourceFile
 from backend.api.routes import _import_clipboard
 from backend.infra import clipboard
 from backend.main import create_app
+from backend.infra.db import source
+from backend.infra.documents import enhance_image
+from backend.infra.settings import LLMSettings
+from backend.core.models import ExpenseFields, ExpenseAttachment, ParseResult
 
 
 @pytest.fixture
@@ -16,6 +20,62 @@ def service(tmp_path):
     service = create_app(tmp_path, start_worker=False).state.service
     service.initialize()
     return service
+
+
+@pytest.mark.parametrize("role", ["detail", "payment"])
+def test_vision_only_fills_reference_fields_for_confirmed_role(role, monkeypatch):
+    local = SourceFile(role=role, sha256="a"*64, original_name="material.png", format="png",
+                       order_no="ORDER12345", status="parsed", item_title="本地品名")
+    reply = ParseResult(role=role, status="parsed", role_review_required=True, role_source="llm",
+                        item_title="模型品名", amount_cents=5959)
+    monkeypatch.setattr("backend.infra.ocr.llm_vision.recognize", lambda *args: reply)
+    config = LLMSettings(enabled=True, model="test", base_url="https://example.com",
+                         send_payment_images=True, send_detail_images=True, send_invoice_images=True)
+    def enhance(record):
+        return enhance_image(record, record, b"\x89PNG\r\n\x1a\n", None, config, None)
+    result = enhance(local)
+    assert (result.role, result.role_source, result.role_review_required) == (role, None, False)
+    assert (result.item_title, result.order_no, result.amount_cents, result.valid_paid_amount) == ("本地品名", "ORDER12345", 5959, None)
+    assert enhance(local.model_copy(update={"role": "other"})).role_review_required
+
+
+def test_repair_uses_only_local_invoice_and_is_idempotent(service, pdf, number, monkeypatch):
+    raw = pdf(["电子发票", "发票号码：" + number, "（小写）￥59.59", "备", "注", "订单号:ORDER12345"])
+    receipt, _ = service.capture_file(raw, "invoice.pdf", "repair", device_id=None)
+    assert service.process_next_job()
+    with service.db.transaction(write=True) as db:
+        old = source(db, receipt.sha256).model_copy(update={"order_no": None, "manual_role": True})
+        service._save_source(db, old)
+    def unexpected(*args):
+        pytest.fail("local repair called an external adapter")
+    monkeypatch.setattr(service, "_enhance_image", unexpected)
+    monkeypatch.setattr(service, "_enhance_text", unexpected)
+    queued = service.reprocess(receipt.sha256, None, None, local_repair=True)
+    assert service.reprocess(receipt.sha256, None, None, local_repair=True) == queued
+    assert service.process_next_job()
+    assert service.reprocess(receipt.sha256, None, None, local_repair=True) == {**queued, "job_status": "done"}
+    with service.db.transaction() as db:
+        repaired = source(db, receipt.sha256)
+        assert repaired.order_no == "ORDER12345" and repaired.manual_role
+
+
+def test_manual_move_rolls_back_confirmation_receipt_and_revision(service, monkeypatch):
+    receipt, _ = service.capture_file(b"test", "订单详情.png", "manual-move", device_id=None, group_mode="auto")
+    monkeypatch.setattr(service.ocr, "recognize_layout", lambda path: "", raising=False)
+    assert service.process_next_job()
+    old_id = service.get_capture(receipt.capture_id).expense_id
+    target = service.create(ExpenseFields(title="目标", claim_amount_cents=0))
+    revision = service.sync_state()["revision"]
+    def fail(db):
+        raise RuntimeError("writeback")
+    monkeypatch.setattr(service, "_recalculate_all", fail)
+    with pytest.raises(RuntimeError, match="writeback"):
+        service.attach(ExpenseAttachment(expense_id=target.id, sha256=receipt.sha256), expected_role="detail")
+    assert service.sync_state()["revision"] == revision
+    assert service.get_capture(receipt.capture_id).expense_id == old_id
+    with service.db.transaction() as db:
+        assert [row[0] for row in db.execute("SELECT expense_id FROM attachments")] == [old_id]
+        assert source(db, receipt.sha256).role_review_required
 
 
 def test_capture_origin_survives_device_removal_and_local_imports(service, monkeypatch):

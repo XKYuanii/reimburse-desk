@@ -168,6 +168,7 @@ details.bundle-card>summary small { margin-inline-start:6px; color:var(--ink-sec
 }
 @media(min-width:1024px) {
   .workbench,.detail-workbench { grid-template-columns:minmax(0,1.53fr) minmax(300px,1fr); }
+  .evidence-slot:nth-child(3) { grid-column:1 / -1; }
   .workbench { align-items:stretch; }
   .workbench>.board-list,.workbench>.review-pane { display:flex; flex-direction:column; min-height:0; overflow:hidden; }
   .workbench .board-rows,.workbench .review-body { min-height:0; flex:1 1 auto; overflow:auto; }

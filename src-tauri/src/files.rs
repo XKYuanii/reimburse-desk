@@ -1,12 +1,17 @@
-use crate::paths::{canonical, wide};
+use crate::paths::{canonical, key, wide};
+use crate::Desktop;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     ffi::OsString,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     mem::size_of,
-    os::windows::ffi::OsStringExt,
+    os::windows::{
+        ffi::OsStringExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -18,6 +23,24 @@ use tauri::{
     State, WebviewWindow,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::{
+    Storage::FileSystem::{
+        MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    },
+    System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+    UI::{
+        Shell::{
+            SHBrowseForFolderW, SHGetPathFromIDListEx, ShellExecuteW, BIF_NEWDIALOGSTYLE,
+            BIF_RETURNONLYFSDIRS, BROWSEINFOW, GPFIDL_DEFAULT,
+        },
+        WindowsAndMessaging::SW_SHOWNORMAL,
+    },
+};
+use winreg::{
+    enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+    RegKey,
+};
 
 const MATERIAL: &[&str] = &[
     "pdf", "ofd", "xml", "png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "tif", "tiff", "gif",
@@ -192,7 +215,7 @@ pub async fn read_selected_file(
     Ok(Response::new(data))
 }
 
-fn save_atomic(destination: &Path, data: &[u8]) -> io::Result<()> {
+fn stage_file(destination: &Path, data: &[u8]) -> io::Result<PathBuf> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let (stage, mut file) = loop {
         let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -206,11 +229,299 @@ fn save_atomic(destination: &Path, data: &[u8]) -> io::Result<()> {
     };
     let written = file.write_all(data).and_then(|()| file.sync_all());
     drop(file);
-    let result = written.and_then(|()| fs::rename(&stage, destination));
+    if let Err(e) = written {
+        let _ = fs::remove_file(stage);
+        return Err(e);
+    }
+    Ok(stage)
+}
+
+fn save_atomic(destination: &Path, data: &[u8]) -> io::Result<()> {
+    let stage = stage_file(destination, data)?;
+    let result = fs::rename(&stage, destination);
     if result.is_err() {
         let _ = fs::remove_file(stage);
     }
     result
+}
+
+// Keep each directory open without delete sharing while resolving a child by name.
+// OPEN_REPARSE_POINT also makes a junction visible in the metadata of that exact handle.
+fn pin_directory(path: &Path) -> io::Result<Vec<File>> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("请选择绝对目录"));
+    }
+    let mut pins = Vec::new();
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for dir in ancestors.into_iter().rev() {
+        let handle = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)?;
+        let metadata = handle.metadata()?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("目录已重定向或不可用，请重新选择"));
+        }
+        pins.push(handle);
+    }
+    Ok(pins)
+}
+
+fn check_export_dir(path: &Path, protected: &[&Path]) -> Result<Vec<File>, String> {
+    let pins = pin_directory(path).map_err(|e| e.to_string())?;
+    let resolved = key(&canonical(path)?);
+    if resolved != key(path) || protected.iter().any(|p| resolved.starts_with(key(p))) {
+        return Err("请选择程序和工作区数据目录以外的目录".into());
+    }
+    Ok(pins)
+}
+
+fn export_from_preference(
+    dir: &Path,
+    protected: &[&Path],
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let _pins = check_export_dir(dir, protected)?;
+    let first = dir.join("报销材料.zip");
+    let stage = stage_file(&first, bytes).map_err(|e| e.to_string())?;
+    let mut destination = first;
+    let mut suffix = 1u64;
+    loop {
+        // Same directory and no MOVEFILE_REPLACE_EXISTING: concurrent exports cannot overwrite.
+        if unsafe { MoveFileExW(wide(&stage).as_ptr(), wide(&destination).as_ptr(), 0) } != 0 {
+            return Ok(destination);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&stage);
+            return Err(error.to_string());
+        }
+        destination = dir.join(format!("报销材料-{suffix}.zip"));
+        suffix += 1;
+    }
+}
+
+fn registry_path(state: &Desktop) -> String {
+    format!(
+        r"Software\ReimburseDesk\Workspaces\{}",
+        state.info.workspace_id
+    )
+}
+
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn preview_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"%PDF-") {
+        Some("pdf")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn read_regular(path: &Path) -> Result<File, String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let metadata = f.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("文件已移动或发生重定向".into());
+    }
+    Ok(f)
+}
+
+fn open_preview(
+    window: &WebviewWindow,
+    root: &Path,
+    area: &str,
+    digest: &str,
+) -> Result<(), String> {
+    if !valid_hex(digest, 64) {
+        return Err("文件标识无效".into());
+    }
+    let shard = root.join(area).join(&digest[..2]);
+    let _source_dirs = pin_directory(&shard).map_err(|e| format!("无法读取材料目录：{e}"))?;
+    let original = read_regular(&shard.join(digest))?;
+    let mut data = Vec::new();
+    // The original upload limit is 32 MiB; leave room for annotated PDF copies.
+    original
+        .take(64 * 1024 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > 64 * 1024 * 1024 || format!("{:x}", Sha256::digest(&data)) != digest {
+        return Err("文件完整性校验失败".into());
+    }
+    let ext = preview_extension(&data).ok_or("此格式不支持打开预览")?;
+    if area == "derived" && ext != "pdf" {
+        return Err("事由副本格式无效".into());
+    }
+    let cache = root.join("preview-cache");
+    match fs::create_dir(&cache) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.to_string()),
+    }
+    let _cache_dirs = pin_directory(&cache).map_err(|e| e.to_string())?;
+    let path = cache.join(format!("{digest}.{ext}"));
+    if !path.exists() {
+        let stage = stage_file(&path, &data).map_err(|e| e.to_string())?;
+        if unsafe { MoveFileExW(wide(&stage).as_ptr(), wide(&path).as_ptr(), 0) } == 0 {
+            let error = io::Error::last_os_error();
+            let _ = fs::remove_file(stage);
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error.to_string());
+            }
+        }
+    }
+    let mut pinned = read_regular(&path)?;
+    if pinned.metadata().map_err(|e| e.to_string())?.len() != data.len() as u64 {
+        return Err("预览缓存完整性校验失败".into());
+    }
+    let mut hash = Sha256::new();
+    io::copy(&mut pinned, &mut hash).map_err(|e| e.to_string())?;
+    if format!("{:x}", hash.finalize()) != digest {
+        return Err("预览缓存完整性校验失败".into());
+    }
+    let owner = window.hwnd().map_err(|e| e.to_string())?.0.cast();
+    let result = unsafe {
+        ShellExecuteW(
+            owner,
+            wide("open").as_ptr(),
+            wide(&path).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    match result {
+        31 | 27 => Err("没有可打开此格式的默认应用，请在 Windows 中设置默认应用".into()),
+        n if n <= 32 => Err(format!("无法打开文件（系统错误 {n}）")),
+        _ => Ok(()),
+    }
+}
+
+#[tauri::command]
+pub async fn open_original_file(
+    window: WebviewWindow,
+    state: State<'_, Desktop>,
+    digest: String,
+) -> Result<(), String> {
+    open_preview(&window, &state.info.data_dir, "originals", &digest)
+}
+
+#[tauri::command]
+pub async fn open_derived_copy(
+    window: WebviewWindow,
+    state: State<'_, Desktop>,
+    expense_id: String,
+    digest: String,
+    copy_hash: String,
+) -> Result<(), String> {
+    if !valid_hex(&expense_id, 32) || !valid_hex(&digest, 64) || !valid_hex(&copy_hash, 64) {
+        return Err("事项或副本标识无效".into());
+    }
+    let path =
+        format!("/api/expenses/{expense_id}/attachments/{digest}/preview?copy_hash={copy_hash}");
+    crate::sidecar::check_copy(&state.info, &path)?;
+    open_preview(&window, &state.info.data_dir, "derived", &copy_hash)
+}
+
+fn export_preference(state: &Desktop) -> Result<Option<PathBuf>, String> {
+    match RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(registry_path(state))
+        .and_then(|k| k.get_value::<String, _>("ExportDir"))
+    {
+        Ok(dir) => Ok(Some(dir.into())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取导出目录失败：{e}")),
+    }
+}
+
+#[tauri::command]
+pub fn get_export_dir(state: State<Desktop>) -> Result<Option<PathBuf>, String> {
+    export_preference(&state)
+}
+
+#[tauri::command]
+pub fn clear_export_dir(state: State<Desktop>) -> Result<(), String> {
+    match RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(registry_path(&state), KEY_SET_VALUE)
+        .and_then(|k| k.delete_value("ExportDir"))
+    {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清除导出目录失败：{e}")),
+    }
+}
+
+#[tauri::command]
+pub fn pick_export_dir(
+    window: WebviewWindow,
+    state: State<Desktop>,
+) -> Result<Option<PathBuf>, String> {
+    let title = wide("选择报销材料的默认导出目录");
+    let mut display = [0u16; 260];
+    let options = BROWSEINFOW {
+        hwndOwner: window.hwnd().map_err(|e| e.to_string())?.0.cast(),
+        pszDisplayName: display.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        ..Default::default()
+    };
+    let mut buffer = vec![0u16; 32768];
+    unsafe {
+        if CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return Err("无法打开目录选择器".into());
+        }
+        let pidl = SHBrowseForFolderW(&options);
+        if pidl.is_null() {
+            CoUninitialize();
+            return Ok(None);
+        }
+        let ok = SHGetPathFromIDListEx(
+            pidl,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            GPFIDL_DEFAULT,
+        );
+        CoTaskMemFree(pidl.cast());
+        CoUninitialize();
+        if ok == 0 {
+            return Err("请选择文件系统目录".into());
+        }
+    }
+    let length = buffer.iter().position(|&c| c == 0).ok_or("目录路径过长")?;
+    let path = PathBuf::from(OsString::from_wide(&buffer[..length]));
+    let _pins = check_export_dir(
+        &path,
+        &[&state.program_dir, &state.app_dir, &state.info.data_dir],
+    )?;
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(registry_path(&state))
+        .map_err(|e| e.to_string())?
+        .0;
+    key.set_value(
+        "ExportDir",
+        &path.to_str().ok_or("请选择有效 Unicode 路径")?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Some(path))
 }
 
 #[tauri::command]
@@ -218,14 +529,19 @@ pub fn save_export_file(
     window: WebviewWindow,
     request: Request<'_>,
     grants: State<'_, Selection>,
+    state: State<'_, Desktop>,
 ) -> Result<Option<PathBuf>, String> {
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("缺少导出的 ZIP 数据".into());
     };
-    let suggested = request
+    let filename = request
         .headers()
         .get("X-Export-Filename")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.to_str().ok());
+    let backup = filename.is_some_and(|v| {
+        v.to_ascii_lowercase().starts_with("backup") && v.to_ascii_lowercase().ends_with(".zip")
+    });
+    let suggested = filename
         .filter(|s| {
             s.starts_with("backup")
                 && s.ends_with(".zip")
@@ -233,7 +549,23 @@ pub fn save_export_file(
                 && s.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
         })
-        .unwrap_or("报销材料.zip");
+        .unwrap_or(if backup {
+            "backup.zip"
+        } else {
+            "报销材料.zip"
+        });
+    if !backup {
+        if let Ok(Some(dir)) = export_preference(&state) {
+            if let Ok(path) = export_from_preference(
+                &dir,
+                &[&state.program_dir, &state.app_dir, &state.info.data_dir],
+                bytes,
+            ) {
+                *grants.last_export.lock().unwrap() = Some(path.clone());
+                return Ok(Some(path));
+            }
+        }
+    }
     let Some(path) = dialog(&window, &["zip"], false, Some(suggested))?.pop() else {
         return Ok(None);
     };
@@ -252,6 +584,71 @@ pub fn save_export_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_accepts_only_lowercase_digests_and_known_signatures() {
+        let digest = "a3".repeat(32);
+        assert!(valid_hex(&digest, 64));
+        for value in [
+            digest.to_uppercase(),
+            digest[1..].into(),
+            format!("../{digest}"),
+        ] {
+            assert!(!valid_hex(&value, 64));
+        }
+        for (data, ext) in [
+            (&b"%PDF-1.7"[..], "pdf"),
+            (&b"\x89PNG\r\n\x1a\n"[..], "png"),
+            (&b"\xff\xd8\xff"[..], "jpg"),
+            (&b"GIF89a"[..], "gif"),
+            (&b"RIFF1234WEBP"[..], "webp"),
+        ] {
+            assert_eq!(preview_extension(data), Some(ext));
+        }
+        assert_eq!(preview_extension(b"RIFF1234WAVE"), None);
+        assert_eq!(preview_extension(b"MZfake.pdf"), None);
+    }
+
+    #[test]
+    fn export_rejects_protected_trees_and_publishes_concurrently_without_overwrite() {
+        let root =
+            std::env::temp_dir().join(format!("reimburse-export-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let program = root.join("program");
+        let data = root.join("ledger");
+        let output = root.join("ledger-exports");
+        for path in [
+            program.join("resources"),
+            data.join("originals"),
+            output.clone(),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let protected = [program.as_path(), data.as_path()];
+        for path in [
+            &program,
+            &program.join("resources"),
+            &data,
+            &data.join("originals"),
+            &root.join("missing"),
+        ] {
+            assert!(check_export_dir(path, &protected).is_err());
+        }
+        let existing = output.join("报销材料.zip");
+        fs::write(&existing, b"existing").unwrap();
+        std::thread::scope(|scope| {
+            let first =
+                scope.spawn(|| export_from_preference(&output, &protected, b"first").unwrap());
+            let second = export_from_preference(&output, &protected, b"second").unwrap();
+            let first = first.join().unwrap();
+            assert_ne!(first, second);
+            assert_eq!(fs::read(first).unwrap(), b"first");
+            assert_eq!(fs::read(second).unwrap(), b"second");
+        });
+        assert_eq!(fs::read(existing).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn dropped_backup_is_exclusive_to_single_zip() {

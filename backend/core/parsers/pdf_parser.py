@@ -5,7 +5,7 @@ from io import BytesIO
 from pypdf import PdfReader
 
 from .screenshot_parser import parse_screenshot
-from ..bundler import labeled_order
+from ..bundler import labeled_order, labeled_orders
 from ..models import MONEY_WIDTHS, InvoiceRecord, ParseResult, parse_cents, read_date
 from ..product_names import extended_name
 
@@ -108,6 +108,18 @@ def _pdf_items(text):
             yield re.sub(r"(?<=[\u3400-\u9fff]) (?=[\u3400-\u9fff])", "", "".join(parts))
 
 
+def _invoice_orders(result, orders, *, ambiguous=False):
+    if len(orders) > 1 or ambiguous:
+        facts = [f for f in result.extracted_facts if f["field"] not in ("order_no", "multiple_order_numbers")]
+        facts.append(dict(field="multiple_order_numbers", value=True, source="pdf"))
+        return result.model_copy(update={"order_no": None, "extracted_facts": facts})
+    return result.model_copy(update={"order_no": next(iter(orders), None)})
+
+
+def _page_orders(text):
+    return labeled_orders(re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", text))
+
+
 def _pdf_fields(text):
     labels = re.sub(r"(?<=[\u3400-\u9fff]) (?=[\u3400-\u9fff])", "", text)
 
@@ -139,8 +151,9 @@ def parse_text(text: str, *, follows_order: bool = False) -> ParseResult:
                 amounts = {parse_cents(total) for total in totals}
                 if len(amounts) == 1:
                     invoice = InvoiceRecord(invoice_no=numbers.pop(), amount_cents=amounts.pop(), issue_date=issued)
-                    return ParseResult(role="invoice", status="parsed", invoice=invoice,
-                                       event_date=issued, amount_cents=invoice.amount_cents, **_pdf_fields(columns))
+                    result = ParseResult(role="invoice", status="parsed", invoice=invoice,
+                                         event_date=issued, amount_cents=invoice.amount_cents, **_pdf_fields(columns))
+                    return _invoice_orders(result, _page_orders(columns))
             except ValueError:
                 pass
     if not order_page and invoice_labels:
@@ -180,7 +193,10 @@ def combine_pdf_pages(results: list[ParseResult]) -> ParseResult:
             order = next((r for r in results if r.role in ("detail", "payment")), None)
             if order:
                 return order
-        return bills[0] if all(b.invoice == bills[0].invoice for b in bills) else ParseResult(role="invoice")
+        if not all(b.invoice == bills[0].invoice for b in bills):
+            return ParseResult(role="invoice")
+        return _invoice_orders(bills[0], {b.order_no for b in bills if b.order_no},
+                               ambiguous=any(f["field"] == "multiple_order_numbers" for b in bills for f in b.extracted_facts))
     return payments[0] if payments else next((r for r in results if r.role != "other"), ParseResult())
 
 
@@ -202,7 +218,8 @@ def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], s
         from_ocr = ocr_indices is not None and index in ocr_indices
         if layout_text is not None and not from_ocr and (result.role == "invoice" or ("发票" in text and re.search(_TOTAL, text, re.I))):
             # Layout can reunite labels with values and put an order title above its billing footer.
-            layout = parse_text(layout_text(index), follows_order=follows_order)
+            positioned = layout_text(index)
+            layout = parse_text(positioned, follows_order=follows_order)
             if layout.invoice and result.invoice and layout.invoice != result.invoice:
                 results.append(ParseResult(role="invoice"))
                 continue
@@ -217,6 +234,8 @@ def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], s
                     fact for fact in result.extracted_facts if fact["field"] in supplemental]})
             if layout.invoice or layout.role == "detail":
                 result = layout
+            if result.invoice:
+                result = _invoice_orders(result, _page_orders(text) | _page_orders(positioned))
         semantic = parse_screenshot(text)
         if (result.role not in ("invoice", "itinerary") and semantic.status == "parsed"
                 and (semantic.role in ("payment", result.role) or result.role == "other")):

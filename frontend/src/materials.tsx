@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react'
 import { deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
 import { formProblem, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
 import { readSelectedFile } from './desktop/bridge'
@@ -15,42 +15,44 @@ export async function uploadClipboardFiles(files: File[], upload: (files: File[]
 function jobFields(receipt: CaptureReceipt) {
   return { jobStatus: receipt.job_status, jobError: receipt.job_status === 'failed' ? friendlyMessage(receipt.job_error, '请重试或上传更清晰的原件') : undefined }
 }
-export function useImport(refresh: Refresh) {
+export function useImport(refresh: Refresh, reader: RefObject<((signal: AbortSignal) => Promise<void>) | null>, managed: boolean) {
   const [receipts, setReceipts] = useState<Receipt[]>([])
   const [progress, setProgress] = useState('')
   const importing = useRef(false)
 
   const jobs = useRef(new Set<string>())
+  useLayoutEffect(() => {
+    async function checkReceipts(signal: AbortSignal) {
+      for (const id of Array.from(jobs.current)) {
+        const receipt = await findCapture(id, signal)
+        if (signal.aborted) return
+        if (!receipt || receipt.job_status === 'done' || receipt.job_status === 'failed') {
+          jobs.current.delete(id)
+          setReceipts(rows => receipt ? rows.map(row => row.id === id ? {...row,...jobFields(receipt)} : row)
+            : rows.filter(row => row.id !== id))
+        }
+      }
+    }
+    reader.current = checkReceipts
+    return () => { reader.current = null }
+  }, [reader])
+  // The phone sender has no access to the management sync endpoint.
   useEffect(() => {
-    let active = true
+    if (managed) return
+    const abort = new AbortController()
     let checking = false
     const timer = window.setInterval(async () => {
-      if (checking || !jobs.current.size) return
+      if (checking || !jobs.current.size || document.hidden) return
       checking = true
       try {
-        let changed = false
-        for (const id of Array.from(jobs.current)) {
-          const receipt = await findCapture(id)
-          if (!receipt) {
-            if (!active) return
-            jobs.current.delete(id)
-            setReceipts(previous => previous.filter(row => row.id !== id))
-            changed = true
-            continue
-          }
-          if (receipt.job_status === 'done' || receipt.job_status === 'failed') {
-            if (!active) return
-            setReceipts(previous => previous.map(row => row.id === id ? {...row, ...jobFields(receipt)} : row))
-            jobs.current.delete(id)
-            changed = true
-          }
-        }
-        if (active && changed) await refresh()
-      } catch { /* Retry after the workspace reconnects. */ }
+        const count = jobs.current.size
+        await reader.current?.(abort.signal)
+        if (!abort.signal.aborted && jobs.current.size !== count) await refresh()
+      } catch { /* Retry on the next visible tick. */ }
       finally { checking = false }
-    }, 1200)
-    return () => { active = false; clearInterval(timer) }
-  }, [refresh])
+    }, 1500)
+    return () => { abort.abort(); clearInterval(timer) }
+  }, [managed, reader, refresh])
 
   function track(receipt: CaptureReceipt) {
     if (receipt.job_status === 'queued' || receipt.job_status === 'running') jobs.current.add(receipt.capture_id)
@@ -215,12 +217,12 @@ export function ProductNameAction({ file, refresh }: { file: SourceFile; refresh
     {message && <small role="status">{message} <button className="text-button" onClick={() => void refresh()}>刷新</button></small>}</div>
 }
 
-export function FileInfo({ file }: { file: SourceFile }) {
+export function FileInfo({ file, recognizing = false }: { file: SourceFile; recognizing?: boolean }) {
   return <div className="file-info"><span className="file-tile"><Icon name="file" /></span>
-    <div><strong>{file.item_title?.trim() || roleNames[file.role]}</strong><small>{roleNames[file.role]} · {file.format.toUpperCase()} · {file.manually_verified && file.role === 'invoice' ? '已人工核定' : parseNames[file.status]}
+    <div><strong>{file.item_title?.trim() || (recognizing ? file.original_name : roleNames[file.role])}</strong><small>{recognizing ? '正在识别中…' : <>{roleNames[file.role]} · {file.format.toUpperCase()} · {file.manually_verified && file.role === 'invoice' ? '已人工核定' : parseNames[file.status]}
       {file.role_review_required && (file.role_source === 'llm' ? ' · 角色由 AI 识别建议，请核对'
         : file.role_source === 'filename' ? ' · 角色由文件名推测，待确认' : ' · 材料角色待核对')}
-      {file.invoice && <> · 票号 <span className="number">{file.invoice.invoice_no}</span></>}</small>
+      {file.invoice && <> · 票号 <span className="number">{file.invoice.invoice_no}</span></>}</>}</small>
       {file.order_no && <small>订单号 <span className="number">{file.order_no}</span></small>}
       {file.merchant && <small>{file.merchant}</small>}<small>原文件 · {file.original_name}</small>
       <RecognitionNotes file={file} /></div>
@@ -251,7 +253,7 @@ export function ImportPanel({ batch, files, refresh, pick }: {
         const file = files.find(f => f.sha256 === (receipt.digest || receipt.record?.sha256)) || receipt.record
         const needsReview = receipt.jobStatus === 'done' && file && file.status !== 'parsed'
         return <div className="material-row" key={i}>{file ? <>
-          <FileInfo file={file} /><div className="file-meta"><b>{money(file.amount_cents)}</b>
+          <FileInfo file={file} recognizing={receipt.jobStatus === 'queued' || receipt.jobStatus === 'running'}/><div className="file-meta"><b>{money(file.amount_cents)}</b>
             {(receipt.jobError || needsReview) && <small role="alert">{receipt.jobError ? '已收件，识别失败 · ' + receipt.jobError : '已收件，未识别出有效信息'}
               </small>}
             <small>{receipt.duplicate ? '重复文件，已去重' : '已导入'}{receipt.name !== file.original_name && ' · ' + receipt.name}</small></div>
@@ -263,8 +265,8 @@ export function ImportPanel({ batch, files, refresh, pick }: {
     </div>}
   </section>
 }
-export function Library({ files, items, refresh, onDeleted, focusFile }: {
-  focusFile?: string|null; files: SourceFile[]; items: Expense[]; refresh: Refresh; onDeleted: (digests: Set<string>) => void
+export function Library({ files, items, refresh, onDeleted, focusFile, recognizing }: {
+  recognizing?: ReadonlySet<string>; focusFile?: string|null; files: SourceFile[]; items: Expense[]; refresh: Refresh; onDeleted: (digests: Set<string>) => void
 }) {
   const [search, setSearch] = useState('')
   const [role,setRole] = useState<Role|''>('')
@@ -333,7 +335,7 @@ export function Library({ files, items, refresh, onDeleted, focusFile }: {
       <button className="icon-button" aria-label="关闭删除结果" onClick={() => setResult('')}><Icon name="close" size={16} /></button></div>}
     <div className="panel-scroll">{list.map(file => <div className="material-row library-row" key={file.sha256}>
       <ListCheck name={'选择 ' + file.original_name} checked={selected.has(file.sha256)} onChange={() => toggle(file.sha256)} />
-      <FileInfo file={file} /><div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
+      <FileInfo file={file} recognizing={recognizing?.has(file.sha256)}/><div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
       <div className="actions">{['pdf','png','jpg','jpeg','webp','gif'].includes(file.format) && <OriginalPreview digest={file.sha256} label="查看原件"/>}<RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
         {!sealed.has(file.sha256) && needsProductName(file) && <ProductNameAction file={file} refresh={refresh} />}
         <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></div>

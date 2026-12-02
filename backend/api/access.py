@@ -46,7 +46,7 @@ class WorkspaceAccess:
         local = _direct_loopback(scope, headers)
         exchange = path == "/api/devices/exchange" and scope["method"] == "POST"
         admin = not exchange and (path.startswith("/api/devices/") or path in {"/api/devices", "/api/captures/process"})
-        admin |= path in {"/api/settings", "/api/clipboard/paste"} or path.startswith(("/api/settings/", "/api/backup/"))
+        admin |= path in {"/api/settings", "/api/clipboard/paste", "/api/sync-state"} or path.startswith(("/api/settings/", "/api/backup/"))
         admin |= path == "/api/theme" or path.startswith("/api/theme/")
         capture = path == "/api/capture"
         reprocess = bool(re.fullmatch(r"/api/files/[a-f0-9]{64}/reprocess", path))

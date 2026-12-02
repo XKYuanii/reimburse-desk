@@ -34,6 +34,7 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
   current?: string; inspect?: (id:string)=>void; onExport:(ids:string[])=>Promise<void>
   suggestions: BundleSuggestion[]; refresh: () => Promise<void>; items: Expense[]; files: SourceFile[]; notify: (message: string) => void }) {
   const [acting, setActing] = useState(false)
+  const [expanded,setExpanded] = useState(true)
   const [page, setPage] = useState(0)
   const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
@@ -69,7 +70,7 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
   }
   const index = Math.min(page, suggestions.length - 1)
   const card = suggestions[index]
-  return <>{card && <details className="card bundle-card"><summary>智能归集建议 <small>{suggestions.length}</small></summary>
+  return <>{card && <details className="card bundle-card" open={expanded} onToggle={e=>setExpanded(e.currentTarget.open)}><summary>智能归集建议 <small>{suggestions.length}</small></summary>
     <div className="section-head"><h3>核对交易</h3><div className="actions">
       <button className="icon-button pager" disabled={index <= 0} aria-label="上一条建议" onClick={() => setPage(index - 1)}><Icon name="back" /></button>
       <small>{index + 1} / {suggestions.length}</small>

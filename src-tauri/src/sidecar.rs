@@ -228,40 +228,80 @@ fn health_token(body: &[u8], workspace: &str, expected: Option<&str>) -> Option<
     .then(|| token.to_owned())
 }
 
+fn local_request(
+    stream: &mut TcpStream,
+    port: u16,
+    request: &str,
+    workspace: &str,
+    instance: Option<&str>,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    stream.set_write_timeout(Some(timeout))?;
+    write!(
+        stream,
+        "{request} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nX-Reimburse-Workspace: {workspace}\r\n"
+    )?;
+    if let Some(token) = instance {
+        write!(stream, "X-Reimburse-Instance: {token}\r\n")?;
+    }
+    stream.write_all(b"Connection: close\r\n\r\n")?;
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let count = stream.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        if reply.len() + count > 16384 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        reply.extend_from_slice(&buf[..count]);
+    }
+    Ok(reply)
+}
+
+pub(super) fn check_copy(info: &crate::RuntimeInfo, path: &str) -> Result<(), String> {
+    let port = dev_port(&info.backend_url)?;
+    let timeout = Duration::from_secs(3);
+    let mut stream =
+        TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), timeout)
+            .map_err(|_| "无法连接本地服务")?;
+    let reply = local_request(
+        &mut stream,
+        port,
+        &format!("HEAD {path}"),
+        &info.workspace_id,
+        Some(&info.instance_token),
+        timeout,
+    )
+    .map_err(|_| "无法核对事由副本")?;
+    if reply.starts_with(b"HTTP/1.1 204 ") || reply.starts_with(b"HTTP/1.0 204 ") {
+        Ok(())
+    } else {
+        Err("事由副本已变更或不可用，请刷新预览".into())
+    }
+}
+
 fn healthy(port: u16, workspace: &str, instance: Option<&str>) -> Result<Option<String>, String> {
     let timeout = Duration::from_millis(450);
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return Ok(None);
     };
-    let mut check = || -> io::Result<Vec<u8>> {
-        let deadline = Instant::now() + timeout;
-        stream.set_write_timeout(Some(timeout))?;
-        write!(stream, "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nX-Reimburse-Workspace: {workspace}\r\n")?;
-        if let Some(token) = instance {
-            write!(stream, "X-Reimburse-Instance: {token}\r\n")?;
-        }
-        stream.write_all(b"Connection: close\r\n\r\n")?;
-        let mut reply = Vec::new();
-        let mut buf = [0u8; 2048];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            stream.set_read_timeout(Some(remaining))?;
-            let count = stream.read(&mut buf)?;
-            if count == 0 {
-                break;
-            }
-            if reply.len() + count > 16384 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            reply.extend_from_slice(&buf[..count]);
-        }
-        Ok(reply)
-    };
-    let reply = match check() {
+    let reply = match local_request(
+        &mut stream,
+        port,
+        "GET /api/health",
+        workspace,
+        instance,
+        timeout,
+    ) {
         Ok(reply) => reply,
         Err(e)
             if matches!(

@@ -40,7 +40,7 @@ pub fn canonical(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn key(path: &Path) -> PathBuf {
+pub(crate) fn key(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 fn overlaps(a: &Path, b: &Path) -> bool {

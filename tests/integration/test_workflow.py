@@ -1,11 +1,90 @@
 from io import BytesIO
 from collections import Counter
 from zipfile import ZipFile
+from threading import Event
 
+import pytest
 from openpyxl import load_workbook
 from pypdf import PdfReader
 
 from backend.core.matcher import content_hash
+from test_capture_api import REMOTE, capture, pair, wait_done
+from test_v21b_bundling import upload
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 0, 1), (1, 2, 0)])
+def test_order_pdf_triplet_groups_in_any_arrival_order(api, pdf, number, order):
+    files = [
+        ("pay.png", "支付成功\n支付金额 ¥59.59\n商户订单号 ORDER12345".encode()),
+        ("detail.png", "订单详情\n订单编号 ORDER12345\n实 付 款 共 减 ¥ 5 合 计 ¥ 59 59 >".encode()),
+        ("bill.pdf", pdf(["电子发票", "发票号码：" + number, "（小写）￥59.59", "备", "注", "订单号:ORDER12345"])),
+    ]
+    for i in order:
+        upload(api, *files[i])
+    item, = api.request("GET", "/api/expenses").json()
+    transaction, = item["transactions"]
+    assert len(transaction["source_hashes"]) == 3
+    assert item["confirmed_amount_cents"] == 5959 and item["status"]["light"] == "green"
+
+
+def test_manual_attach_adopts_only_unprotected_draft(api):
+    def draft(text):
+        owner = upload(api, "订单详情.png", text)
+        return "/api/expenses/" + owner, content_hash(text)
+
+    old, digest = draft(b"plain original")
+    target = api.expense("保留的事项", 5959)
+    path = target + "/attachments/" + digest
+    assert api.request("PUT", path, body={"expected_role": "payment"}).status == 409
+    assert api.request("PUT", path, body={"expected_role": "detail"}).status == 200
+    assert api.request("GET", old).status == 404
+    assert api.request("GET", "/api/files/" + digest).json()["manual_role"]
+    receipt, = api.request("GET", "/api/captures").json()
+    assert target.endswith(receipt["expense_id"])
+    assert api.request("PUT", path, body={"allocation_cents": 50}).status == 200
+    assert api.request("PUT", path).json()["allocation_cents"] == 50
+
+    locked, digest = draft(b"protected")
+    assert api.request("PUT", locked + "/seal", body={"sealed": True}).status == 200
+    assert api.request("PUT", target + "/attachments/" + digest, body={"expected_role": "detail"}).status == 409
+    assert api.request("GET", "/api/files/" + digest).json()["role_review_required"]
+    assert api.request("GET", locked).json()["sealed"]
+    assert api.request("PUT", locked + "/seal", body={"sealed": False}).status == 200
+    assert api.request("PATCH", locked, body={"reason": "人工事由"}).status == 200
+    assert api.request("PUT", target + "/attachments/" + digest, body={"expected_role": "detail"}).status == 200
+    assert api.request("GET", locked).json()["reason"] == "人工事由"
+
+
+def test_sync_state_tracks_mobile_arrival_running_and_completion(server):
+    started, finish = Event(), Event()
+    class PausedOCR:
+        def recognize(self, path):
+            started.set()
+            assert finish.wait(8)
+            return "订单详情\n商品名称：合成材料"
+
+    with server(ocr=PausedOCR(), listen_lan=True) as api:
+        token = pair(api)["token"]
+        def state():
+            return api.request("GET", "/api/sync-state").json()
+        assert api.request("GET", "/api/sync-state", headers={**REMOTE, "X-Device-Token": token}).status == 403
+        before = state()
+        assert before["listen_lan"] and before["active_jobs"] == []
+        try:
+            first = capture(api, "first", b"first", token=token).json()
+            assert started.wait(4)
+            second = capture(api, "second", b"second", token=token).json()
+            active = state()
+            assert active["active_jobs"] == [
+                {"sha256": first["sha256"], "status": "running", "title_only": False},
+                {"sha256": second["sha256"], "status": "queued", "title_only": False},
+            ]
+        finally:
+            finish.set()
+        wait_done(api, "second")
+        after = state()
+        assert before["revision"] < active["revision"] < after["revision"]
+        assert after["active_jobs"] == [] and state() == after
 
 
 def test_full_reimbursement_package(api, pdf, xml, ofd, number):
@@ -53,6 +132,7 @@ def test_full_reimbursement_package(api, pdf, xml, ofd, number):
         original = api.request("GET", f"/api/files/{digest}/preview")
         assert original.data == originals[digest] and original.headers["content-type"] == "application/pdf"
         preview = api.request("GET", previews[-1])
+        assert api.request("HEAD", previews[-1]).status == 204
         pages = PdfReader(BytesIO(preview.data)).pages
         assert len(pages) == (1 if mode == "overlay" else 2)
         assert "出行事由：金属加工厂现场验收" in pages[-1].extract_text()
@@ -83,6 +163,7 @@ def test_full_reimbursement_package(api, pdf, xml, ofd, number):
 
     api.request("PATCH", transport, body={"reason": "重新核对路线"})
     assert all(api.request("GET", url).status == 404 for url in previews)
+    assert all(api.request("HEAD", url).status == 404 for url in previews)
     assert api.request("DELETE", spring).status == 204
     assert api.request("GET", spring).status == 404
     assert api.request("GET", "/api/files/" + pay).status == 200

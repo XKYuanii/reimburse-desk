@@ -1,6 +1,6 @@
 from collections import defaultdict
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import date, datetime, timezone
 from pathlib import Path, PureWindowsPath
 import secrets
@@ -465,14 +465,59 @@ class Service:
             for companion in companions:
                 self._cleanup_ocr_staging(companion)
 
-    def attach(self, link: ExpenseAttachment):
-        with self.db.transaction(write=True) as db:
-            expense(db, link.expense_id)
-            source(db, link.sha256)
-            bundles.attach(db, link.expense_id, link.sha256, link.allocation_cents, replace=True)
+    def sync_state(self):
+        with self.db.transaction() as db:
+            revision = db.execute("SELECT revision FROM workspace_revision WHERE id=1").fetchone()[0]
+            active = db.execute("""SELECT sha256,status,title_only FROM recognition_jobs
+                                   WHERE status IN ('queued','running') ORDER BY id""")
+            return {"revision": revision, "active_jobs": [
+                {"sha256": row[0], "status": row[1], "title_only": bool(row[2])} for row in active]}
+
+    @staticmethod
+    def _singleton_draft(db, record, target):
+        links = db.execute("SELECT expense_id,allocation_cents,copy_hash FROM attachments WHERE sha256=?",
+                           (record.sha256,)).fetchall()
+        if len(links) != 1:
+            return None
+        owner, allocation, copy_hash = links[0]
+        if owner == target or allocation is not None or copy_hash:
+            return None
+        item = expense(db, owner)
+        if (not item.auto_created or item.sealed or item.title_locked or item.category_locked or item.reason_locked
+                or item.amount_locked or item.reason or item.manual_amount_cents is not None or item.lock_evidence
+                or (item.expense_date is not None and item.expense_date != record.event_date)):
+            return None
+        if db.execute("SELECT 1 FROM attachments WHERE expense_id=? AND sha256!=?", (owner, record.sha256)).fetchone():
+            return None
+        if db.execute("SELECT 1 FROM bundle_rejections WHERE decision='split' AND (left_sha=? OR right_sha=?)",
+                      (record.sha256, record.sha256)).fetchone():
+            return None
+        return owner
+
+    def attach(self, link: ExpenseAttachment, *, expected_role: Role | None = None, replace_allocation=None):
+        review = self._review_lock(link.sha256) if expected_role is not None else nullcontext()
+        with review, self._copy_change() as db:
+            bundles.editable(db, link.expense_id)
+            record = source(db, link.sha256)
+            if expected_role is not None:
+                if record.role != expected_role:
+                    raise StateConflict("材料角色已变更，请刷新后重新确认")
+                if expected_role != "other" and record.role_review_required:
+                    self._editable_material(db, link.sha256)
+                    record = record.model_copy(update={"role_review_required": False, "manual_role": True})
+                    db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (record.model_dump_json(), link.sha256))
+                owner = self._singleton_draft(db, record, link.expense_id) if link.allocation_cents is None else None
+                if owner:
+                    db.execute("UPDATE captures SET expense_id=? WHERE expense_id=?", (link.expense_id, owner))
+                    db.execute("DELETE FROM expenses WHERE id=?", (owner,))
+            if replace_allocation is None:
+                replace_allocation = "allocation_cents" in link.model_fields_set
+            bundles.attach(db, link.expense_id, link.sha256, link.allocation_cents, replace=replace_allocation)
+            allocation = db.execute("SELECT allocation_cents FROM attachments WHERE expense_id=? AND sha256=?",
+                                    (link.expense_id, link.sha256)).fetchone()[0]
             self._reconcile(db)
             self._recalculate_all(db)
-        return link
+        return link.model_copy(update={"allocation_cents": allocation})
 
     def detach(self, item_id, digest):
         with self._copy_change() as db:
@@ -685,14 +730,15 @@ class Service:
                 copies[sha] = Copy(copy_hash, result.mode)
             return copies
 
-    def preview_copy(self, item_id, digest, expected_hash):
-        with self.db.transaction(write=True) as db:
+    def preview_copy(self, item_id, digest, expected_hash, *, metadata_only=False):
+        with self.db.transaction(write=not metadata_only) as db:
             _, row = self._itinerary(db, item_id, digest)
             if not row["copy_hash"]:
                 raise MissingRecord("尚无当前事由的副本")
             if expected_hash != row["copy_hash"]:
                 raise StateConflict("副本已更新，请刷新预览")
-            return self.store.copy(expected_hash)
+            if not metadata_only:
+                return self.store.copy(expected_hash)
 
     def export(self, item_ids: list[str] | None = None):
         with self.db.transaction(write=True) as db:
@@ -1143,6 +1189,29 @@ class Service:
                 yield
         return self.text_assistant.enhance(local, text, config, authorize)
 
+    @staticmethod
+    def _repair_fields(previous, local):
+        if (local.status != "parsed" or local.role != previous.role or local.role_review_required
+                or previous.invoice and local.invoice != previous.invoice):
+            return previous
+        updates = {name: getattr(local, name) for name in ("invoice", "event_date", "merchant", "item_title",
+                   "amount_cents", "paid_amount_cents", "list_amount_cents", "discount_amount_cents")
+                   if getattr(previous, name) is None and getattr(local, name) is not None}
+        updates["status"] = local.status
+        if previous.role_review_required and not previous.manual_role:
+            updates.update(role_review_required=False, role_source=local.role_source)
+        # Rebuild invoice order evidence as a unit: stale remarks or facts may carry a second order.
+        if local.role == "invoice":
+            updates.update(order_no=local.order_no, remarks=local.remarks)
+        elif not previous.order_no and local.order_no:
+            updates["order_no"] = local.order_no
+        replaced = set(updates) | {"role"}
+        if local.role == "invoice":
+            replaced.add("multiple_order_numbers")
+        facts = [f for f in previous.extracted_facts if f.get("field") not in replaced]
+        facts.extend(f for f in local.extracted_facts if f.get("field") in replaced)
+        return previous.model_copy(update={**updates, "extracted_facts": facts})
+
     def process_next_job(self) -> bool:
         now = _utc_now()
         with self.db.transaction(write=True) as db:
@@ -1168,7 +1237,10 @@ class Service:
             if job["title_only"] and src.format.lower() in HEIF_FORMATS and not ocr_copy_hash:
                 raise ValueError(_MISSING_TITLE_PNG)
             data = self.store.original(digest)
-            if job["text_role_check"]:
+            if job["local_repair"]:
+                local = inspect_source(data, src.original_name, digest, self.store, self.ocr, src.format)
+                parsed = self._repair_fields(src, local)
+            elif job["text_role_check"]:
                 # An earlier OCR result may depend on a now-retired sidecar.
                 # Update it only when the original text proves the role changed.
                 result = parse_pdf(data)
@@ -1189,7 +1261,7 @@ class Service:
                     except Exception:
                         # Adapter, cache and provider diagnostics may contain private text.
                         notice = "纯文本字段整理暂不可用"
-            latest = parsed or src
+            latest = local if job["local_repair"] else parsed or src
             error = latest.llm_error or latest.ocr_error
         except Exception as exc:
             parsed = None
@@ -1203,7 +1275,11 @@ class Service:
                     "WHERE id=? AND status='running' AND attempts=?",
                     ("failed" if error else "done", error or notice, _utc_now(), job_id, attempt),
                 ).rowcount
-                if claimed and parsed is not None and job["title_only"]:
+                if claimed and job["local_repair"]:
+                    if (parsed is not None and parsed != src and source(db, digest) == src
+                            and not self._material_sealed(db, digest)):
+                        self._save_source(db, parsed)
+                elif claimed and parsed is not None and job["title_only"]:
                     self._save_product_name(db, src, parsed)
                 elif claimed and parsed is not None:
                     if before_text is not None and not self._text_review_open(db, src):
@@ -1213,7 +1289,7 @@ class Service:
                             parsed = retain_on_fallback(src, parsed)
                         parsed = parsed.model_copy(update={"text_llm_notice": notice})
                     self._save_source(db, merge_background_parse(source(db, digest), parsed))
-                if claimed and not job["title_only"] and not db.execute("SELECT 1 FROM recognition_jobs WHERE sha256=? AND status='queued'",
+                if claimed and not job["title_only"] and not job["local_repair"] and not db.execute("SELECT 1 FROM recognition_jobs WHERE sha256=? AND status='queued'",
                                               (digest,)).fetchone():
                     self._finish_auto(db, digest)
         except Exception as exc:
@@ -1228,7 +1304,9 @@ class Service:
                        (str(failure), _utc_now(), failure.job_id, failure.attempt))
         self._cleanup_ocr_staging(failure.companion)
 
-    def reprocess(self, digest: str, companion: bytes | None, device_id: str | None, *, title_only=False):
+    def reprocess(self, digest: str, companion: bytes | None, device_id: str | None, *, title_only=False, local_repair=False):
+        if local_repair and (companion is not None or title_only or device_id is not None):
+            raise ValueError("本地重解析仅使用工作区原件")
         if companion is not None and preview_type(companion) != "image/png":
             raise ValueError("识别副本必须是 PNG 图片")
         copy_hash = None
@@ -1241,12 +1319,21 @@ class Service:
                                   (digest,)).fetchone()
                 if record.manually_verified or self._material_sealed(db, digest):
                     raise StateConflict("材料已核定或所属事项已封板")
+                if local_repair:
+                    if last and last["local_repair"] and last["status"] != "failed":
+                        return {"sha256": digest, "job_id": last["id"], "job_status": last["status"]}
+                    if last and last["status"] in ("queued", "running"):
+                        raise StateConflict("材料正在识别中")
+                    if not (record.role in ("invoice", "detail") and
+                            (record.role_review_required or not record.order_no or record.amount_cents is None
+                             or (record.role == "detail" and (not record.item_title or record.paid_amount_cents is None)))):
+                        raise StateConflict("此材料无需本地重解析")
                 if title_only and (record.status != "parsed" or not needs_product_name(record.item_title)):
                     raise StateConflict("仅可对缺少品名或品名疑似截断的已解析材料补识别")
                 needs_png = title_only and record.format.lower() in HEIF_FORMATS
                 if needs_png and companion is None:
                     raise ValueError(_MISSING_TITLE_PNG)
-                if not title_only and (record.status == "parsed" and record.role != "payment"
+                if not local_repair and not title_only and (record.status == "parsed" and record.role != "payment"
                                        and not (last and not last["title_only"] and last["status"] == "failed")):
                     raise StateConflict("材料已有识别或核定结果")
                 if title_only and last and last["status"] in ("queued", "running"):
@@ -1259,8 +1346,9 @@ class Service:
                 if last and not last["title_only"] and last["status"] in ("queued", "running") and (not copy_hash or copy_hash == last["ocr_copy_hash"]):
                     return {"sha256": digest, "job_id": last["id"], "job_status": last["status"]}
                 now = _utc_now()
-                job_id = db.execute("""INSERT INTO recognition_jobs(sha256, ocr_copy_hash, title_only, status, created_at, updated_at)
-                                     VALUES (?, ?, ?, 'queued', ?, ?)""", (digest, copy_hash, title_only, now, now)).lastrowid
+                job_id = db.execute("""INSERT INTO recognition_jobs(sha256, ocr_copy_hash, title_only, local_repair,
+                                     status, created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)""",
+                                    (digest, copy_hash, title_only, local_repair, now, now)).lastrowid
         except Exception:
             self._cleanup_ocr_staging(copy_hash)
             raise

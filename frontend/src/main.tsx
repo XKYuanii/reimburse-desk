@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ApiError, authorizeLink, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, type BundleSuggestion, type Expense, type SourceFile } from './api'
-import { Inbox } from './Inbox'
+import { expensePath, mutate, type SyncState, ApiError, authorizeLink, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, type BundleSuggestion, type Expense, type SourceFile } from './api'
+import { Inbox, type PollReader } from './Inbox'
 import { useWorkspaceLayout } from './useWorkspaceLayout'
 import { Board, Summary } from './Board'
 import { CaptureView, PairingCard } from './CaptureView'
@@ -10,7 +10,7 @@ import { ExpenseForm } from './ExpenseForm'
 import { SettingsView } from './SettingsView'
 import { ImportPanel, Library, uploadClipboardFiles, useImport } from './materials'
 import { Icon, Modal } from './ui'
-import { isDesktop, localWorkspace, openDataDir, pickImportFiles, revealPathInExplorer } from './desktop/bridge'
+import { isDesktop, localWorkspace, onWindowVisible, openDataDir, pickImportFiles, revealPathInExplorer } from './desktop/bridge'
 import { ThemeProvider,presets,useAppearance,type Appearance } from './theme/appearance'
 import { TitleBar, Sidebar, SkinLayer } from './components/DesktopShell'
 import { FileDrop, inboxDropMessage } from './components/FileDrop'
@@ -56,7 +56,7 @@ function App() {
   const revision = useRef(0)
   const pairing = useRef<{ code: string; pending: Promise<void> } | null>(null)
   const timeout = useRef<number | undefined>(undefined)
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     const version = ++revision.current
     if (pairing.current) {
       try { await pairing.current.pending } catch { return }
@@ -64,9 +64,10 @@ function App() {
     }
     try {
       const [expenses, library, pending] = await Promise.all([
-        get<Expense[]>('/expenses'), get<SourceFile[]>('/files'), get<BundleSuggestion[]>('/bundle/suggestions')])
-      if (revision.current === version) { setItems(expenses); setFiles(library); setSuggestions(pending); setConnection('online'); setLoadError('') }
+        get<Expense[]>('/expenses',signal), get<SourceFile[]>('/files',signal), get<BundleSuggestion[]>('/bundle/suggestions',signal)])
+      if (!signal?.aborted && revision.current === version) { setItems(expenses); setFiles(library); setSuggestions(pending); setConnection('online'); setLoadError('') }
     } catch (e) {
+      if (signal) throw e
       if (revision.current !== version) return
       const unauthorized = e instanceof ApiError && e.status === 401
       setItems([]); setFiles([]); setSuggestions([])
@@ -74,7 +75,83 @@ function App() {
       setLoadError(unauthorized ? '' : errorText(e))
     }
   }, [])
-  const batch = useImport(refresh)
+  const inboxReader = useRef<PollReader | null>(null)
+  const receiptReader = useRef<PollReader | null>(null)
+  const managed = localWorkspace() && route !== 'capture'
+  const inbox = route === 'inbox'
+  const batch = useImport(refresh, receiptReader, managed)
+  const [recognizing,setRecognizing] = useState<ReadonlySet<string>>(new Set())
+  useEffect(() => {
+    if (!managed || !loaded || expired) return
+    let lastRevision: number | undefined
+    let disposed = false
+    let nativeVisible = false
+    let timer: number | undefined
+    let pending: AbortController | undefined
+    const visible = () => !disposed && nativeVisible && !document.hidden
+    function stop() {
+      clearTimeout(timer)
+      pending?.abort()
+      pending = undefined
+    }
+    async function probe() {
+      if (!visible() || pending) return
+      const controller = new AbortController()
+      const signal = controller.signal
+      pending = controller
+      let delay = 5000
+      try {
+        const [state] = await Promise.all([
+          get<SyncState>('/sync-state',signal), inboxReader.current?.(signal), receiptReader.current?.(signal),
+        ])
+        if (signal.aborted) return
+        if (lastRevision !== state.revision) {
+          setRecognizing(new Set(state.active_jobs.filter(job=>!job.title_only).map(job=>job.sha256)))
+          await refresh(signal)
+          lastRevision = state.revision
+        }
+        delay = state.active_jobs.length ? 1500 : state.listen_lan || inbox ? 5000 : 0
+      } catch { /* Keep the current snapshot and retry a failed probe. */ }
+      finally {
+        if (pending === controller) {
+          pending = undefined
+          if (visible() && delay) timer = window.setTimeout(probe, delay)
+        }
+      }
+    }
+    function wake() { stop(); if (visible()) void probe() }
+    const subscription = onWindowVisible(value => { nativeVisible = value; wake() })
+    void subscription.catch(() => {})
+    window.addEventListener('focus',wake)
+    window.addEventListener('workspace-sync',wake)
+    document.addEventListener('visibilitychange',wake)
+    return () => {
+      disposed = true; stop()
+      window.removeEventListener('focus',wake)
+      window.removeEventListener('workspace-sync',wake)
+      document.removeEventListener('visibilitychange',wake)
+      void subscription.then(unlisten=>unlisten(),()=>{})
+    }
+  }, [managed,loaded,expired,inbox,refresh])
+  const [deletion,setDeletion] = useState<Pick<Expense,'id' | 'title'> | null>(null)
+  const [deleteBusy,setDeleteBusy] = useState(false)
+  const [deleteError,setDeleteError] = useState('')
+  function askDelete({id,title}: Expense) { setDeleteError(''); setDeletion({id,title}) }
+  async function removeExpense() {
+    if (!deletion || deleteBusy) return
+    const {id} = deletion
+    setDeleteBusy(true)
+    try {
+      await mutate(expensePath(id),'DELETE')
+      setDeletion(null)
+      setSelected(previous=>previous.filter(value=>value!==id))
+      setFocus(previous=>previous===id ? null : previous)
+      if (readRoute().page === 'expense/'+id) location.hash='board'
+      await refresh()
+      notify('已删除报销事项')
+    } catch (e) { setDeleteError(errorText(e)) }
+    finally { setDeleteBusy(false) }
+  }
   useEffect(() => {
     let current = true
     async function start() {
@@ -168,7 +245,6 @@ function App() {
   const library = route === 'materials'
   const capture = route === 'capture'
   const detail = route.startsWith('expense/')
-  const inbox = route === 'inbox'
   const board = !settings && !library && !capture && !inbox && !detail
   const workspace = useWorkspaceLayout(loaded && (board || library || inbox), route)
   const item = detail ? items.find(i=>i.id===route.slice(8)) :
@@ -228,7 +304,7 @@ function App() {
     window.addEventListener('keydown',shortcut);window.addEventListener('contextmenu',context)
     return ()=>{window.removeEventListener('keydown',shortcut);window.removeEventListener('contextmenu',context)}
   })
-  const review = <ReviewPane key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setForm(item)} manage={()=>{
+  const review = <ReviewPane onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setForm(item)} manage={()=>{
     if (!item) return
     if (detail) document.getElementById('linked-materials')?.scrollIntoView({block:'start'})
     else location.hash='expense/'+item.id
@@ -249,11 +325,11 @@ function App() {
           refresh={refresh} notify={notify} token={token}
         changeToken={value => { storeToken(value); setToken(value); void refresh() }} /> :
         !loaded ? null :
-        inbox ? <Inbox/> : detail ? item ? <div className="detail-workbench"><div className="detail-main"><ExpenseDetail key={item.id} item={item} files={files} refresh={refresh} notify={notify} edit={()=>setForm(item)} onExport={doExport}/></div>{review}</div> :
+        inbox ? <Inbox reader={inboxReader}/> : detail ? item ? <div className="detail-workbench"><div className="detail-main"><ExpenseDetail items={items} recognizing={recognizing} onDelete={askDelete} key={item.id} item={item} files={files} refresh={refresh} notify={notify} edit={()=>setForm(item)} onExport={doExport}/></div>{review}</div> :
           <div className="card empty-state"><h2>找不到此报销事项</h2><a className="text-button" href="#board">返回报销单</a></div> :
           <>{board && <Summary items={items}/>}
             <ImportPanel files={files} refresh={refresh} batch={batch} pick={()=>void chooseFiles()}/>
-            {library ? <Library focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/> :
+            {library ? <Library recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/> :
               <Board review={wide && review} suggestions={suggestions} refresh={refresh} items={items} files={files} notify={notify}
                 ids={selectedIds} setSelected={setSelected} inspect={wide?setFocus:undefined} current={item?.id} onCurrent={setFocus} onExport={doExport}/>}</>}
       </main>
@@ -265,6 +341,11 @@ function App() {
     {form && <ExpenseForm item={form === 'new' ? undefined : form} close={() => setForm(null)}
       saved={async () => { await refresh(); notify(form === 'new' ? '已新建报销事项' : '已保存报销事项') }} />}
     {toast && <div className="toast" role="status"><Icon name="circleCheck" size={17} />{toast}{savedPath && <button className="reveal" onClick={()=>void revealPathInExplorer(savedPath).catch(e=>notify(errorText(e)))}>打开所在目录</button>}<button className="icon-button" onClick={() => setToast('')} aria-label="关闭提示"><Icon name="close" size={14} /></button></div>}
+    {deletion && <Modal title="删除报销事项" busy={deleteBusy} onClose={()=>setDeletion(null)}>
+      <p className="modal-copy">确定删除「{deletion.title}」及其材料关联？已导入的原件仍可在材料库查看。</p>
+      {deleteError && <p className="error inset" role="alert">{deleteError}</p>}
+      <div className="modal-foot"><button className="btn secondary" data-initial-focus disabled={deleteBusy} onClick={()=>setDeletion(null)}>取消</button>
+        <button className="btn danger" disabled={deleteBusy || !!items.find(item=>item.id===deletion.id)?.sealed} onClick={()=>void removeExpense()}>确认删除</button></div></Modal>}
     {expired && <Modal title="当前工作区连接已失效" busy onClose={() => {}}>
       <p>{staleWorkspaceMessage}</p><button className="btn primary" onClick={() => location.reload()}>刷新窗口</button>
     </Modal>}

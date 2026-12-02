@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useState, type RefObject } from 'react'
 import { errorText, get, jobStatusNames, type CaptureReceipt, type DeviceListResponse } from './api'
-import { getDesktopRuntimeInfo, onWindowVisible } from './desktop/bridge'
+import { getDesktopRuntimeInfo } from './desktop/bridge'
 import { Icon, WorkspaceEmpty } from './ui'
 
 interface Reception { ready: boolean; message: string; action?: string; address?: string; stopping?: boolean }
@@ -28,56 +28,26 @@ async function reception(signal: AbortSignal): Promise<Reception> {
   }
 }
 
-export function Inbox() {
+export type PollReader = (signal: AbortSignal) => Promise<void>
+export function Inbox({ reader }: { reader: RefObject<PollReader | null> }) {
   const [state, setState] = useState<Reception>()
   const [rows, setRows] = useState<CaptureReceipt[]>()
   const [error, setError] = useState('')
-  const [attempt, setAttempt] = useState(0)
-  useEffect(() => {
-    let active = true
-    let nativeVisible = false
-    let timer: number | undefined
-    let pending: AbortController | undefined
-    const visible = () => active && nativeVisible && document.visibilityState === 'visible'
-    const cancel = () => { clearTimeout(timer); pending?.abort(); pending = undefined }
-    async function refresh() {
-      clearTimeout(timer)
-      if (!visible() || pending) return
-      const request = new AbortController()
-      pending = request
-      let interval = 5000
+  useLayoutEffect(() => {
+    reader.current = async signal => {
       try {
         const [status, captures] = await Promise.all([
-          reception(request.signal), get<CaptureReceipt[]>('/captures?origin=device', request.signal),
+          reception(signal), get<CaptureReceipt[]>('/captures?origin=device', signal),
         ])
-        if (request.signal.aborted) return
-        setState(status); setRows(captures); setError('')
-        if (captures.some(row => row.job_status === 'queued' || row.job_status === 'running')) interval = 1500
-      } catch (e) {
-        if (!request.signal.aborted) setError(errorText(e))
-      } finally {
-        if (pending === request) {
-          pending = undefined
-          if (visible()) timer = window.setTimeout(refresh, interval)
-        }
-      }
+        if (!signal.aborted) { setState(status); setRows(captures); setError('') }
+      } catch (e) { if (!signal.aborted) setError(errorText(e)) }
     }
-    const sync = () => { if (visible()) void refresh(); else cancel() }
-    const subscription = onWindowVisible(value => { nativeVisible = value; sync() })
-    void subscription.catch(e => { if (active) setError(errorText(e)) })
-    document.addEventListener('visibilitychange', sync)
-    window.addEventListener('focus', sync)
-    return () => {
-      active = false; cancel()
-      document.removeEventListener('visibilitychange', sync)
-      window.removeEventListener('focus', sync)
-      void subscription.then(stop => stop(), () => {})
-    }
-  }, [attempt])
+    return () => { reader.current = null }
+  }, [reader])
 
   return <>
     <div className="inbox-status" role="status"><Icon name="network" size={16}/>
-      {error ? <>{error}<button className="text-button" onClick={() => setAttempt(n => n + 1)}>重试</button></> :
+      {error ? <>{error}<button className="text-button" onClick={() => window.dispatchEvent(new Event('workspace-sync'))}>重试</button></> :
         state ? <><span>{state.message}</span>{state.address && <span className="inbox-address">{state.address}</span>}
           {state.stopping && <span>重启后停止接收</span>}{state.action && <a className="text-button" href="#settings/phone">{state.action}</a>}</> :
           <span>正在读取接收状态…</span>}

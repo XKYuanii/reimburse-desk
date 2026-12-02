@@ -17,9 +17,13 @@ def normalize_order(value):
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value or "")).upper()
 
 
+def labeled_orders(text):
+    return set(re.findall(r"(?:订单编号|商户订单号|订单号码?|行程单号)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,63})(?![A-Za-z0-9-])",
+                          unicodedata.normalize("NFKC", text or "")))
+
+
 def labeled_order(text):
-    tokens = set(re.findall(r"(?:订单编号|商户订单号|订单号码?|行程单号)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,63})(?![A-Za-z0-9-])",
-                            unicodedata.normalize("NFKC", text or "")))
+    tokens = labeled_orders(text)
     return tokens.pop() if len(tokens) == 1 else None
 
 
@@ -34,9 +38,14 @@ def strong_keys(file):
 
 
 def order_numbers(file):
+    if file.role == "invoice" and any(f.get("field") == "multiple_order_numbers" for f in file.extracted_facts):
+        return set()
     values = [file.order_no, labeled_order(file.remarks)]
+    if file.role == "invoice":
+        values.extend(labeled_orders(file.remarks))
     values.extend(f.get("value") for f in file.extracted_facts if f.get("field") == "order_no")
-    return {normalize_order(v) for v in values if isinstance(v, str) and v.strip()}
+    orders = {normalize_order(v) for v in values if isinstance(v, str) and v.strip()}
+    return set() if file.role == "invoice" and len(orders) > 1 else orders
 
 
 def payment_groups(files):

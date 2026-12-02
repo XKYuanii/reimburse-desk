@@ -62,6 +62,13 @@ export const openDataDir = () => command('open_data_dir', undefined)
 export const revealPathInExplorer = (path: string) => command('reveal_path_in_explorer', undefined, { path })
 export const getAutostart = () => command('get_autostart', false)
 export const setAutostart = (enabled: boolean) => command('set_autostart', undefined, { enabled })
+export const openOriginalFile = (digest: string) => command<void>('open_original_file', undefined, { digest })
+export const openDerivedCopy = (expenseId: string, digest: string, copyHash: string) =>
+  command<void>('open_derived_copy', undefined, { expenseId, digest, copyHash })
+export const getExportDir = () => command<string | null>('get_export_dir', null)
+export const pickExportDir = () => command<string | null>('pick_export_dir', null)
+export const clearExportDir = () => command<void>('clear_export_dir', undefined)
+
 export const pickImportFiles = () => command<string[]>('pick_import_files', [])
 export const pickThemeImage = () => command<string | null>('pick_theme_image', null)
 

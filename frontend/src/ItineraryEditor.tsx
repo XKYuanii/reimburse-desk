@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { attachmentPath, errorText, expensePath, modeNames, mutate, request, type Attachment, type Copy, type Expense, type Mode, type SourceFile } from './api'
-import { Icon, Modal } from './ui'
+import { openDerivedCopy } from './desktop/bridge'
+import { Icon, Modal, OpenPreviewFile } from './ui'
 
 export function ItineraryEditor({ item, file, link, close }: {
   item: Expense; file: SourceFile; link: Attachment; close: () => void
@@ -10,7 +11,7 @@ export function ItineraryEditor({ item, file, link, close }: {
   const [retry, setRetry] = useState(0)
   const [phase, setPhase] = useState<'waiting' | 'working' | 'ready' | 'empty' | 'error'>('waiting')
   const [error, setError] = useState('')
-  const [preview, setPreview] = useState<{ url: string; mode: Mode } | null>(null)
+  const [preview, setPreview] = useState<{ url: string; mode: Mode; hash: string } | null>(null)
   const saved = useRef({ reason: item.reason, requestedMode: mode, copy: link.derived })
   const queue = useRef(Promise.resolve())
   const path = attachmentPath(item.id, file.sha256)
@@ -42,7 +43,7 @@ export function ItineraryEditor({ item, file, link, close }: {
           const pdf = await (await request(path + '/preview?copy_hash=' + copy.sha256, { cache: 'no-store' })).blob()
           if (!current) return
           blobUrl = URL.createObjectURL(pdf)
-          setPreview({ url: blobUrl, mode: copy.mode })
+          setPreview({ url: blobUrl, mode: copy.mode, hash: copy.sha256 })
           setPhase('ready')
         } catch (e) {
           if (current) { setPhase('error'); setError(errorText(e)); saved.current.copy = null }
@@ -63,7 +64,7 @@ export function ItineraryEditor({ item, file, link, close }: {
       <p className="hint">编辑后自动保存事项事由，并更新当前行程单副本。</p>
       {error && <div className="error" role="alert">{error} <button className="text-button" onClick={() => setRetry(n => n + 1)}>重试</button></div>}
     </div><div className="preview-panel"><div className="preview-head"><strong>事由副本预览</strong>
-      {preview && <a href={preview.url} target="_blank" rel="noreferrer">单独打开 <Icon name="external" size={13} /></a>}</div>
+      {preview && <OpenPreviewFile url={preview.url} label="单独打开" open={()=>openDerivedCopy(item.id,file.sha256,preview.hash)}/>}</div>
       {preview ? <iframe title="带事由的行程单 PDF" src={preview.url + '#toolbar=0&navpanes=0&view=FitH'} /> :
         <div className="preview-placeholder" role="status"><Icon name="file" size={34} />
           {busy ? '正在更新预览…' : phase === 'error' ? '副本预览暂不可用' : '填写事由后即可预览副本'}</div>}
