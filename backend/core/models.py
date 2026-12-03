@@ -24,10 +24,13 @@ class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class ManualOrientation(Model):
-    mode: Literal["manual"] = "manual"
+class OrientationRequest(Model):
     rotation: Rotation
     expected_rotation_version: Version
+
+
+class ManualOrientation(OrientationRequest):
+    mode: Literal["manual"] = "manual"
 
 
 class AutoOrientation(Model):
@@ -70,8 +73,28 @@ class ParseResult(Model):
     discount_amount_cents: Cents | None = None
     extracted_facts: list[dict] = Field(default_factory=list)
 
+    def preserves_evidence(self, previous: "ParseResult") -> bool:
+        """Require an independent read to substantiate the existing financial evidence."""
+        if self.status != "parsed" or self.role != previous.role or self.role_review_required:
+            return False
+        for key in ("amount_cents", "paid_amount_cents", "list_amount_cents", "discount_amount_cents",
+                    "order_no", "event_date", "provider", "merchant", "item_title"):
+            value = getattr(previous, key)
+            if value is not None and getattr(self, key) != value:
+                return False
+        if previous.invoice and (not self.invoice or any(getattr(self.invoice, key) != value
+                for key, value in previous.invoice if value is not None)):
+            return False
+        # Order numbers and payment exceptions can also be carried solely by facts.
+        def facts(record, field):
+            return {str(f.get("value")) for f in record.extracted_facts if f.get("field") == field}
+        return (facts(self, "payment_exception") == facts(previous, "payment_exception")
+                and facts(self, "multiple_order_numbers") == facts(previous, "multiple_order_numbers")
+                and all(facts(previous, key) <= facts(self, key) for key in ("order_no", "category")))
+
 
 class SourceFile(ParseResult):
+    auto_rotation: Rotation = 0
     sha256: Digest
     original_name: str
     format: str
@@ -132,6 +155,11 @@ class ExpectedProgress(Model):
 class ProgressChange(Model):
     target_progress: Progress
     items: Annotated[list[ExpectedProgress], Field(min_length=1)]
+
+
+class BatchDelete(Model):
+    items: Annotated[list[ExpectedProgress], Field(min_length=1)]
+    allow_protected: Annotated[bool, Field(strict=True)] = False
 
 
 class PayoutQuery(Model):

@@ -5,8 +5,8 @@ import { Icon, Modal } from '../ui'
 import { AppIcon, presets, ThemeImage, useAppearance, type BackgroundConfig, type Preset } from './appearance'
 import { uploadThemeAsset, type ThemeAsset } from './images'
 
-const baseThemes: Preset[] = ['warm-craft', 'custom', 'slate-mist', 'graphite-gray']
-const memberThemes: Preset[] = ['tomori-mist', 'anon-sakura', 'rana-matcha', 'soyo-amber', 'taki-indigo']
+const baseThemes: Preset[] = ['warm-craft', 'classic-cobalt', 'slate-mist', 'graphite-gray']
+const moreThemes: Preset[] = ['tomori-mist', 'anon-sakura', 'rana-matcha', 'soyo-amber', 'taki-indigo', 'custom']
 const modes = [['light', '浅色', 'sun'], ['dark', '黑夜', 'moon'], ['system', '跟随系统', 'monitor'], ['schedule', '定时', 'clock']] as const
 
 function DarkPeriod() {
@@ -109,7 +109,7 @@ export function ThemeSettings() {
   }
   return <section className="card theme-settings">
     <div className="theme-head"><div className="heading-icon"><Icon name="palette" size={21} /><h2>主题</h2></div>
-      <button className="btn secondary" disabled={!ready} onClick={() => setMore(true)}>{memberThemes.includes(theme.preset) ? '当前：' + presets[theme.preset] : '更多主题'}</button></div>
+      <button className="btn secondary" disabled={!ready} onClick={() => setMore(true)}>{moreThemes.includes(theme.preset) ? '当前：' + presets[theme.preset] : '更多主题'}</button></div>
     {error && <p className="error" role="alert">{error} <button className="text-button" onClick={retry}>重新读取</button></p>}
     <fieldset disabled={!ready} className="theme-fields">
       <div className="preset-grid recent-presets" aria-label="通用主题">{baseThemes.map(card)}</div>
@@ -130,7 +130,7 @@ export function ThemeSettings() {
         <div className="background-controls"><label>背景图片<select value={background.source === 'asset' ? background.asset_id! : background.source}
           onChange={e => { const v = e.target.value; changeBackground(v === 'none' || v === 'builtin'
             ? { source: v, asset_id: null } : { source: 'asset', asset_id: v }) }}>
-          {(!['slate-mist','graphite-gray'].includes(theme.preset) || background.source === 'builtin') && <option value="builtin">内置背景</option>}<option value="none">关闭背景</option>
+          {(!['classic-cobalt','slate-mist','graphite-gray'].includes(theme.preset) || background.source === 'builtin') && <option value="builtin">内置背景</option>}<option value="none">关闭背景</option>
           {assets.map(a => <option key={a.asset_id} value={a.asset_id}>本地图片 · {a.asset_id.slice(0, 8)}</option>)}</select></label>
           <label>显示位置<select value={background.slot} onChange={e => changeBackground({ slot: e.target.value as BackgroundConfig['slot'] })}>
             <option value="sidebar">侧边栏</option><option value="canvas">主工作区</option></select></label>
@@ -165,7 +165,7 @@ export function ThemeSettings() {
     </fieldset>
     {message && <p role="status" className="hint inset">{message}</p>}
     {more && <Modal title="更多主题" onClose={() => setMore(false)}><div className="theme-picker">
-      <section><h3>MyGO!!!!! 成员主题</h3><div className="preset-grid">{memberThemes.map(card)}</div></section>
+      <div className="preset-grid">{moreThemes.map(card)}</div>
     </div></Modal>}
   </section>
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
-import { expensePath, progressRequest, mutate, type SyncState, ApiError, authorizeLink, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, type BundleSuggestion, type Expense, type SourceFile } from './api'
+import { ExpenseMenus } from './components/ExpenseMenu'
+import { expenseSnapshot, progressRequest, mutate, type SyncState, ApiError, authorizeLink, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, type BundleSuggestion, type Expense, type SourceFile } from './api'
 import { Inbox, type PollReader } from './Inbox'
 import { useWorkspaceLayout } from './useWorkspaceLayout'
 import { Board, Summary } from './Board'
@@ -172,23 +173,25 @@ function App() {
       void subscription.then(unlisten=>unlisten(),()=>{})
     }
   }, [managed,loaded,expired,route,inbox,refresh])
-  const [deletion,setDeletion] = useState<Pick<Expense,'id' | 'title'> | null>(null)
+  const [deletion,setDeletion] = useState<Expense[] | null>(null)
   const [deleteBusy,setDeleteBusy] = useState(false)
   const [deleteError,setDeleteError] = useState('')
-  function askDelete({id,title}: Expense) { setDeleteError(''); setDeletion({id,title}) }
+  function askDelete(target:Expense|Expense[]) { setDeleteError(''); setDeletion(Array.isArray(target)?target:[target]) }
+  const protectedCount = deletion?.filter(i=>i.progress!=='unsubmitted').length ?? 0
+  const legacyCount = deletion?.filter(i=>i.legacy_sealed).length ?? 0
   async function removeExpense() {
     if (!deletion || deleteBusy) return
-    const {id} = deletion
+    const ids = new Set(deletion.map(i=>i.id))
     setDeleteBusy(true)
     try {
-      await mutate(expensePath(id),'DELETE')
+      await mutate('/expenses/batch-delete','POST',{items:deletion.map(expenseSnapshot),allow_protected:protectedCount+legacyCount>0})
       setDeletion(null)
-      setSelected(previous=>previous.filter(value=>value!==id))
-      setFocus(previous=>previous===id ? null : previous)
-      if (readRoute().page === 'expense/'+id) location.hash='board'
+      setSelected(previous=>previous.filter(value=>!ids.has(value)))
+      setFocus(previous=>previous && ids.has(previous) ? null : previous)
+      if (deletion.some(i=>readRoute().page==='expense/'+i.id)) location.hash='board'
       await refresh()
       notify('已删除报销事项')
-    } catch (e) { setDeleteError(errorText(e)) }
+    } catch (e) { setDeleteError(errorText(e)); if (e instanceof ApiError && e.status===409) await refresh() }
     finally { setDeleteBusy(false) }
   }
   useEffect(() => {
@@ -349,6 +352,7 @@ function App() {
       }
     }
     function context(e:MouseEvent) {
+      if (e.defaultPrevented) return
       if(isDesktop() && !(e.target as Element).closest('input,textarea,select,[contenteditable=true]') && !window.getSelection()?.toString()) e.preventDefault()
     }
     window.addEventListener('keydown',shortcut);window.addEventListener('contextmenu',context)
@@ -359,7 +363,7 @@ function App() {
     if (detail) document.getElementById('linked-materials')?.scrollIntoView({block:'start'})
     else location.hash='expense/'+item.id
   }}/>
-  return <div className={'app-shell'+(capture?' capture-shell':'')}>
+  return <ExpenseMenus refresh={refresh} notify={notify} onExport={doExport} onDelete={askDelete}><div className={'app-shell'+(capture?' capture-shell':'')}>
     <TitleBar search={()=>setCommand(true)} notify={notify}/>
     <Sidebar route={route} items={items} count={files.length} connection={connection} notify={notify}/>
     {!capture && <nav className="mobile-nav" aria-label="手机导航"><a href="#board">报销单</a><a href="#materials">材料库</a><a href={localWorkspace() ? '#inbox' : '#capture'}>手机快传</a><a href="#settings">设置</a></nav>}
@@ -380,7 +384,7 @@ function App() {
           <>{board && <Summary items={items}/>}
             <ImportPanel items={items} files={files} refresh={refresh} batch={batch} pick={()=>void chooseFiles()}/>
             {library ? <Library titleJobs={titleJobs} recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/> :
-              <Board review={wide && review} suggestions={suggestions} refresh={refresh} items={items} files={files} notify={notify}
+              <Board onDelete={askDelete} review={wide && review} suggestions={suggestions} refresh={refresh} items={items} files={files} notify={notify}
                 ids={selectedIds} setSelected={setSelected} inspect={wide?setFocus:undefined} current={item?.id} onCurrent={setFocus} onExport={doExport}/>}</>}
       </main>
     </div>
@@ -392,14 +396,14 @@ function App() {
       saved={async () => { await refresh(); notify(form === 'new' ? '已新建报销事项' : '已保存报销事项') }} />}
     {toast && <div className="toast" role="status"><Icon name="circleCheck" size={17} />{toast}{exported.length>0 && <button className="reveal" disabled={marking} onClick={()=>void markExported()}>标记为已提交（{exported.length} 笔）</button>}{savedPath && <button className="reveal" onClick={()=>void revealPathInExplorer(savedPath).catch(e=>notify(errorText(e)))}>打开所在目录</button>}<button className="icon-button" onClick={() => setToast('')} aria-label="关闭提示"><Icon name="close" size={14} /></button></div>}
     {deletion && <Modal title="删除报销事项" busy={deleteBusy} onClose={()=>setDeletion(null)}>
-      <p className="modal-copy">确定删除「{deletion.title}」及其材料关联？已导入的原件仍可在材料库查看。</p>
+      <p className="modal-copy">将删除 {deletion.length} 项{deletion.length===1 && '「'+deletion[0].title+'」'}{protectedCount+legacyCount>0 && `，其中 ${protectedCount} 项已提交或已报销、${legacyCount} 项为历史封板`}。删除后将从报销记录与到账统计中移除，材料原件仍保留在材料库。</p>
       {deleteError && <p className="error inset" role="alert">{deleteError}</p>}
       <div className="modal-foot"><button className="btn secondary" data-initial-focus disabled={deleteBusy} onClick={()=>setDeletion(null)}>取消</button>
-        <button className="btn danger" disabled={deleteBusy || !!items.find(item=>item.id===deletion.id)?.sealed} onClick={()=>void removeExpense()}>确认删除</button></div></Modal>}
+        <button className="btn danger" disabled={deleteBusy || !!deleteError} onClick={()=>void removeExpense()}>确认删除</button></div></Modal>}
     {expired && <Modal title="当前工作区连接已失效" busy onClose={() => {}}>
       <p>{staleWorkspaceMessage}</p><button className="btn primary" onClick={() => location.reload()}>刷新窗口</button>
     </Modal>}
-  </div>
+  </div></ExpenseMenus>
 }
 
 createRoot(document.getElementById('root')!).render(<ThemeProvider><App /></ThemeProvider>)

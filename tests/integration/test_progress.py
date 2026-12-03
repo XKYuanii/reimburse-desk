@@ -5,6 +5,7 @@ from zipfile import ZipFile
 
 from openpyxl import load_workbook
 import pytest
+import sqlite3
 
 from backend.core.models import ExpenseAttachment, ExpenseFields, ProgressChange
 from backend.infra import backup
@@ -26,6 +27,60 @@ def progress(api, target, *items, status=200):
                         body={"target_progress": target, "items": [expected(i) for i in items]})
     assert reply.status == status, reply.data
     return reply.json()
+
+
+def test_batch_delete_protection_conflict_and_shared_original(api):
+    paths = [api.expense(title, 100) for title in ("未提交", "已提交", "已报销", "历史封板", "保留")]
+    digest = api.add("payment.png", payment(100))
+    for index in (1, 4):
+        api.attach(paths[index], digest)
+    progress(api, "submitted", get(api, paths[1]))
+    progress(api, "reimbursed", get(api, paths[2]))
+    assert api.request("PUT", paths[3]+"/seal", body={"sealed": True}).status == 200
+    snapshots = [expected(get(api, p)) for p in paths[:4]]
+    endpoint = "/api/expenses/batch-delete"
+    for row in snapshots[1:]:
+        assert api.request("POST", endpoint, body={"items":[snapshots[0], row]}).status == 409
+    for key in ("expected_state_version", "expected_amount_version", "expected_progress", "id"):
+        stale = snapshots[-1] | {key: {"expected_progress":"submitted", "id":"missing"}.get(key, 9999)}
+        assert api.request("POST", endpoint, body={"items":[*snapshots[:-1], stale], "allow_protected":True}).status == 409
+        assert snapshots == [expected(get(api, p)) for p in paths[:4]]
+    assert api.request("POST", endpoint, body={"items":snapshots, "allow_protected":True}).status == 204
+    remaining, = get(api, "/api/expenses")
+    assert paths[-1].endswith(remaining["id"]) and remaining["attachments"][0]["sha256"] == digest
+    assert get(api, "/api/files/"+digest)["sha256"] == digest
+    assert api.request("POST", endpoint, body={"items":[expected(remaining)]}).status == 204
+
+
+def test_batch_delete_finishes_pending_auto_captures(api, tmp_path):
+    owner = api.expense("待归集", 100)
+    row = get(api, owner)
+    digest = api.add("payment.png", payment(100))
+    api.attach(owner, digest)
+    with sqlite3.connect(tmp_path/"data/reimburse.sqlite3") as db:
+        for cid, parent in [("linked",row["id"]), ("pending",None)]:
+            db.execute("""INSERT INTO captures(capture_id,sha256,size_bytes,original_name,format,group_mode,
+                          expense_id,received_at) VALUES (?,?,1,'payment.png','png','auto',?,'today')""", (cid,digest,parent))
+    assert api.request("POST", "/api/expenses/batch-delete", body={"items":[expected(get(api, owner))]}).status == 204
+    with sqlite3.connect(tmp_path/"data/reimburse.sqlite3") as db:
+        assert db.execute("SELECT expense_id,auto_handled FROM captures").fetchall() == [(None,1),(None,1)]
+        db.row_factory = sqlite3.Row
+        Service(tmp_path/"data", None, None)._finish_auto(db, digest)
+        assert not db.execute("SELECT id FROM expenses").fetchall()
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_batch_delete_preserves_payout_receipt_replay(api):
+    from test_payout_reconcile import call, confirmation, item
+    paid, other = item(api,"一",100), item(api,"二",200)
+    query = {"received_amount_cents":300}
+    payload = confirmation(query,call(api,"preview",query))
+    receipt = call(api,"confirm",payload)
+    assert len(receipt["matched_ids"]) == 2
+    assert api.request("POST", "/api/expenses/batch-delete", body={"items":[expected(get(api,paid))],
+                       "allow_protected":True}).status == 204
+    assert call(api,"confirm",payload) == receipt
+    assert get(api,other)["progress"] == "reimbursed" and api.request("GET",paid).status == 404
 
 
 def get(api, path):

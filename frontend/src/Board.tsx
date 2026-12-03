@@ -1,8 +1,9 @@
 import { useLayoutEffect, useState, type ReactNode } from 'react'
 import { PayoutReconcileModal } from './components/PayoutReconcileModal'
+import { ProgressBadge, useExpenseContextMenu } from './components/ExpenseMenu'
 import { ProgressControl } from './components/ProgressControl'
 import { confirmedClaim, displayClaim, progressNames, amountLabel, mutate, roleNames, type BundleSuggestion, type Transaction, type SourceFile, categoryNames, errorText, issues, money, yuan, type Expense } from './api'
-import { Icon, ListCheck, PaperArt, Status, WorkspaceEmpty } from './ui'
+import { Icon, ListCheck, PaperArt, WorkspaceEmpty } from './ui'
 
 export function Summary({ items }: { items: Expense[] }) {
   const drafts = items.filter(i=>i.progress==='unsubmitted')
@@ -38,11 +39,13 @@ export function byProgress(items:Expense[], progress:string) {
 export function readyForSubmission(items:Expense[]) {
   return items.filter(i=>i.progress==='unsubmitted' && !i.sealed && i.status.light==='green')
 }
-export function Board({ review, items, files, ids, setSelected, notify, suggestions, refresh, inspect, current, onCurrent, onExport }: {
-  review: ReactNode; ids: string[]; setSelected: (ids: string[]) => void
+export function Board({ review, items, files, ids, setSelected, notify, suggestions, refresh, inspect, current, onCurrent, onExport, onDelete }: {
+  onDelete:(items:Expense[])=>void; review: ReactNode; ids: string[]; setSelected: (ids: string[]) => void
   onCurrent: (id: string) => void
   current?: string; inspect?: (id:string)=>void; onExport:(ids:string[])=>Promise<void>
   suggestions: BundleSuggestion[]; refresh: () => Promise<void>; items: Expense[]; files: SourceFile[]; notify: (message: string) => void }) {
+  const contextMenu = useExpenseContextMenu()
+  const selectedItems = items.filter(i=>ids.includes(i.id))
   const [payout,setPayout] = useState(false)
   const [acting, setActing] = useState(false)
   const [expanded,setExpanded] = useState(true)
@@ -112,8 +115,8 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
       {shown.length > 0 && <ListCheck className="mobile-selection" caption name="全选当前列表" mixed={partlyShown} checked={allShown} onChange={selectShown} />}</div>}
     {shown.length > 0 ? <div className="board-rows"><table className="expense-table"><thead><tr><th className="check-cell"><ListCheck name="全选当前列表" mixed={partlyShown} checked={allShown} onChange={selectShown} /></th>
       <th>事项名称</th><th className="category">分类</th><th>申报金额</th><th>状态</th><th aria-label="详情" /></tr></thead>
-      <tbody>{shown.map(item => <tr key={item.id} className={item.id===current ? 'inspected' : undefined} onClick={event => {
-        if ((event.target as Element).closest('a, input, .check-cell') || window.getSelection()?.toString()) return
+      <tbody>{shown.map(item => <tr key={item.id} tabIndex={0} {...contextMenu(item)} className={item.id===current ? 'inspected' : undefined} onClick={event => {
+        if ((event.target as Element).closest('a, button, input, .check-cell') || window.getSelection()?.toString()) return
         if (inspect) inspect(item.id)
         else location.hash = 'expense/' + item.id
       }}>
@@ -121,13 +124,13 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
           onChange={() => setSelected(ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id])} /></td>
         <td className="item-name"><a href={'#expense/' + item.id} onClick={e=>{if(inspect){e.preventDefault();inspect(item.id)}}}>{item.title}</a>{description(item) && <small>{description(item)}</small>}<small>{item.expense_date || '未填写日期'} · {item.attachments.length} 份材料</small></td>
         <td className="category">{categoryNames[item.category]}</td><td className="claim">{money(displayClaim(item))}{amountLabel(item) && <small>{amountLabel(item)}</small>}</td>
-        <td className="status-cell"><Status item={item} />{issues(item) && <small>{issues(item)}</small>}</td>
+        <td className="status-cell"><ProgressBadge item={item} />{issues(item) && <small>{issues(item)}</small>}</td>
         <td className="row-link"><a href={'#expense/' + item.id} aria-label={'查看' + item.title}><Icon name="chevron" size={16} /></a></td>
       </tr>)}</tbody></table></div> :
       items.length > 0 ? <div className="empty-state"><Icon name="receipt" size={28}/><strong>没有匹配的报销事项</strong>
         <button className="text-button" onClick={() => { setFilter('all'); setSearch(''); setProgress('all') }}>清除筛选</button></div> :
       <WorkspaceEmpty icon="receipt" title="暂无报销事项" description="拖入报销材料可自动创建草稿，也可点击「新建事项」。" />}
-    {(shown.length > 0 || ids.length > 0) && <div className="table-foot"><span>已选择 <b>{ids.length}</b> 项</span>{ids.length>0 && <ProgressControl items={items.filter(i=>ids.includes(i.id))} refresh={refresh}/>}<button className="text-button" disabled={!ready.length || exporting} onClick={() => setSelected(ready.map(i => i.id))}>全选可申报项</button></div>}
+    {(shown.length > 0 || ids.length > 0) && <div className="table-foot"><span>已选择 <b>{ids.length}</b> 项</span>{ids.length>0 && <><ProgressControl items={selectedItems} refresh={refresh}/><button className="text-button danger" onClick={()=>onDelete(selectedItems)}>删除所选</button></>}<button className="text-button" disabled={!ready.length || exporting} onClick={() => setSelected(ready.map(i => i.id))}>全选可申报项</button></div>}
     {error && <p className="error inset" role="alert">{error}</p>}
   </section>{review}</div></>
 }

@@ -173,10 +173,11 @@ export function confirmedClaim(item: Expense) {
 export function displayClaim(item: Expense) {
   return item.progress === 'unsubmitted' && item.amount_source !== 'pending' ? item.claim_amount_cents : confirmedClaim(item)
 }
+export function expenseSnapshot(i:Expense) {
+  return {id:i.id, expected_progress:i.progress, expected_state_version:i.state_version, expected_amount_version:i.amount_version}
+}
 export function progressRequest(target: Progress, items: Expense[]) {
-  return mutate('/expenses/progress','POST',{target_progress:target, items:items.map(i => ({
-    id:i.id, expected_progress:i.progress, expected_state_version:i.state_version, expected_amount_version:i.amount_version,
-  }))})
+  return mutate('/expenses/progress','POST',{target_progress:target, items:items.map(expenseSnapshot)})
 }
 export function amountLabel(item: Expense) {
   if (item.progress === 'submitted' || item.progress === 'reimbursed') return item.submitted_amount_cents === null ? '提交时金额待核对' : ''

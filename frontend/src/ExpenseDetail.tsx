@@ -81,7 +81,7 @@ export function ExpenseDetail({ item, items, recognizing, onDelete, files, refre
   }
   return <>
     <div className="page-heading"><div><a className="back-link" href="#board"><Icon name="back" size={14} />报销单</a><h1>{item.title}</h1></div>
-      <div className="actions"><button className="btn secondary danger" disabled={busy || item.sealed} onClick={()=>onDelete(item)}>删除</button>
+      <div className="actions"><button className="btn secondary danger" disabled={busy} onClick={()=>onDelete(item)}>删除</button>
         <button className="btn secondary" disabled={item.sealed} onClick={edit}><Icon name="edit" size={16} />编辑事项</button><ProgressControl items={[item]} refresh={refresh}/><button className="btn primary" disabled={busy} onClick={()=>void run(()=>onExport([item.id]))}><Icon name="download" size={16}/>导出</button></div></div>
     <section className="card detail-summary"><div className="detail-facts"><div><small>申报金额</small><strong className="detail-money">{money(displayClaim(item))}</strong><small>{amountLabel(item)}</small></div>
       <div><small>分类</small><b>{categoryNames[item.category]}</b></div><div><small>发生日期</small><b>{item.expense_date || '未填写'}</b></div>

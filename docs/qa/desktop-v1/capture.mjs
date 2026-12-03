@@ -9,6 +9,7 @@ import {once} from 'node:events'
 import {copyFile,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises'
 import {basename,dirname,join,resolve} from 'node:path'
 import {createInterface} from 'node:readline'
+import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
 import {setTimeout as delay} from 'node:timers/promises'
 
@@ -41,14 +42,19 @@ async function evaluate(expression) {
   if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description || expression)
   return r.result.value
 }
-async function wait(test) {
-  for(let n=0;n<120;n++){if(await evaluate('(async()=>Boolean(await ('+test+')))()'))return;await delay(75)}
+async function wait(test, attempts=120) {
+  for(let n=0;n<attempts;n++){if(await evaluate('(async()=>Boolean(await ('+test+')))()'))return;await delay(75)}
   throw Error('Timed out: '+test)
 }
 async function click(selector) {
   const node='document.querySelector('+JSON.stringify(selector)+')'
   await wait(node+' && !'+node+'.disabled')
   await evaluate(node+'.click()')
+}
+async function clickText(selector,label) {
+  const button='[...document.querySelectorAll('+JSON.stringify(selector)+')].find(b=>b.textContent.trim()==='+JSON.stringify(label)+')'
+  await wait(button+'?.matches(":enabled")')
+  await evaluate(button+'.click()')
 }
 // Check the pixels of the actual saved frame: the embedded PDF surface can repaint
 // independently of both the outer page and a separate clipped capture.
@@ -132,7 +138,7 @@ function receipt(kind,title,price,index) {
 }
 const records=[['会议资料装订',12800],['市内调研交通费',8650],['档案收纳用品',24500],['实验耗材采购',48600],['项目文献印刷',16800]]
 const fixture = String.raw`
-import io, json, os, socket, sys, threading
+import asyncio, io, json, os, socket, sys, threading
 from pathlib import Path
 import uvicorn
 from pypdf import PdfWriter
@@ -180,7 +186,7 @@ def seed():
             service.attach(ExpenseAttachment(expense_id=item.id,sha256=digest))
 sock=socket.socket()
 sock.bind(("127.0.0.1",0))
-server=uvicorn.Server(uvicorn.Config(app,log_level="error",access_log=False,proxy_headers=False))
+server=uvicorn.Server(uvicorn.Config(app,log_level="error",access_log=False,proxy_headers=False,timeout_graceful_shutdown=5))
 def stop():
     for command in sys.stdin:
         if command.strip() == "seed":
@@ -205,7 +211,10 @@ def stop():
     server.should_exit=True
 threading.Thread(target=stop,daemon=True).start()
 print(sock.getsockname()[1],flush=True)
-server.run(sockets=[sock])
+# Chromium aborts preview requests on route changes. Use a selector loop for this
+# socket-only fixture so Windows delivers disconnects before graceful shutdown.
+with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+    runner.run(server.serve(sockets=[sock]))
 `
 function installNative(info) {
   const callbacks=new Map(), events=new Map();let id=0
@@ -341,7 +350,7 @@ async function capture() {
   }
   async function appearance() {
     await go('settings?tab=appearance','document.querySelector(".theme-fields:not([disabled]) .preset[aria-pressed=true]")')
-    assert.ok(await evaluate('document.querySelector("[data-choice=custom] .mini-window svg") !== null'))
+    assert.ok(await evaluate('document.querySelector(".recent-presets [data-choice=classic-cobalt]")?.textContent.includes("经典钴蓝")'))
     if (!screenshots.includes('theme-settings.png')) await shot('theme-settings.png',1240,800)
   }
   async function checkScheduledAppearance() {
@@ -377,7 +386,8 @@ async function capture() {
     await stored("t.dark_start==='19:00' && t.dark_end==='22:00'")
     await change(end,'07:00')
     await change(start,'22:00')
-    await click('[data-choice=custom]')
+    await click('.theme-head button')
+    await click('.theme-picker [data-choice=custom]')
     await stored("t.preset==='custom' && t.dark_start==='22:00' && t.dark_end==='07:00'")
     const cache=await evaluate("JSON.parse(localStorage.getItem('reimburse.appearance'))")
     assert.equal(cache.dark_start,'22:00');assert.equal(cache.dark_end,'07:00')
@@ -402,8 +412,8 @@ async function capture() {
     const {identifier}=await cdp('Page.addScriptToEvaluateOnNewDocument',{source:await nativeStub()+';('+installClock.toString()+')()'})
     await cdp('Page.reload')
     await wait('window.qaFirstPaint && '+settings)
-    assert.deepEqual(await evaluate('window.qaFirstPaint'),['dark',cache.dark.color])
-    assert.deepEqual(await evaluate('['+root+'.dataset.mode,'+root+'.style.getPropertyValue("--custom-color")]'),['dark',cache.dark.color])
+    assert.deepEqual(await evaluate('window.qaFirstPaint'),['dark',cache.custom_accent])
+    assert.deepEqual(await evaluate('['+root+'.dataset.mode,'+root+'.style.getPropertyValue("--custom-color")]'),['dark',cache.custom_accent])
     await evaluate("window.emitVisible(false);window.qaTime=[7,0,0,0];window.dispatchEvent(new Event('focus'))")
     await afterLayout()
     assert.equal(await evaluate(root+'.dataset.mode'),'dark')
@@ -712,12 +722,9 @@ async function capture() {
   }
   async function boardToolbar() {
     assert.ok(await evaluate(`(() => {
-      const sel=document.querySelector('.review-bar select'), style=getComputedStyle(sel)
-      const ctx=document.createElement('canvas').getContext('2d');ctx.font=style.font
-      const available=sel.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)-20
-      const count=document.querySelector('.review-tools small').getBoundingClientRect()
-      return sel.options[0].text==='更改进度' && ctx.measureText('更改进度').width<=available &&
-        count.width>=ctx.measureText('3 份材料').width-2 && count.right<=sel.getBoundingClientRect().left
+      const bar=document.querySelector('.review-bar'), count=bar.querySelector('small')
+      return !bar.querySelector('select') && !!document.querySelector('.review-heading button[aria-haspopup=menu]') &&
+        count.getBoundingClientRect().right<=bar.getBoundingClientRect().right && count.scrollWidth<=count.clientWidth
     })()`),'progress label and count must fit')
     assert.ok(await evaluate(`[...document.querySelectorAll('.board-list :is(.list-tools,.section-head,.table-foot)')].every(t=>
       t.scrollWidth<=t.clientWidth && [...t.children].every(c=>!c.getClientRects().length ||
@@ -785,13 +792,15 @@ async function capture() {
   await click('.toast .icon-button')
   await go('board','document.querySelector(".board-list .list-tools")')
   await change('[aria-label="按报销进度筛选"]','submitted')
-  await wait("document.querySelectorAll('.expense-table tbody tr').length===1 && document.querySelector('.table-foot > .text-button')?.disabled")
+  await wait("document.querySelectorAll('.expense-table tbody tr').length===1 && document.querySelector('.table-foot > .text-button:last-child')?.disabled")
   await click('.expense-table tbody input')
   await boardToolbar()
   if(await evaluate("!!document.querySelector('.bundle-card[open]')")) await click('.bundle-card summary')
   await shot('board-submitted.png',1240,800)
   await click('.evidence-slot[data-role=payment] .inline-original')
-  await wait("document.querySelector('.preview-controls fieldset:disabled') && document.querySelector('.preview-controls')?.textContent.includes('受保护')")
+  await wait("document.querySelector('.preview-controls fieldset:enabled') && document.querySelector('.preview-controls')?.textContent.includes('受保护')")
+  await clickText('.preview-controls button','向左旋转')
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.preview-controls button')].map(b=>b.textContent)"),['向左旋转','向右旋转'])
   await click('dialog .modal-head button')
   await change('.table-foot .progress-control','标记已报销')
   await click('dialog .modal-foot .primary')
@@ -822,11 +831,40 @@ async function capture() {
   await viewport(1240,800)
   await appearance()
 
-  const fixed=['warm-craft','custom','slate-mist','graphite-gray']
+  const fixed=['warm-craft','classic-cobalt','slate-mist','graphite-gray']
   const cardOrder=()=>evaluate('Array.from(document.querySelectorAll(".recent-presets button"),e=>e.dataset.choice)')
   assert.deepEqual(await cardOrder(),fixed)
   await click('.theme-head button')
-  assert.equal(await evaluate('document.querySelectorAll(".theme-picker .preset").length'),5)
+  const picker=await evaluate(`[...document.querySelectorAll('.theme-picker .preset')].map(b=>({
+    id:b.dataset.choice,top:b.getBoundingClientRect().top,left:b.getBoundingClientRect().left
+  }))`)
+  assert.deepEqual(picker.map(c=>c.id),['tomori-mist','anon-sakura','rana-matcha','soyo-amber','taki-indigo','custom'])
+  assert.equal(new Set(picker.map(c=>c.top)).size,2)
+  assert.equal(new Set(picker.map(c=>c.left)).size,3)
+  await shot('theme-more.png',1240,800)
+  await click('.theme-picker [data-choice=custom]')
+  await wait('document.querySelector(".theme-head button")?.textContent==="当前：自定义强调色" && document.querySelector(".custom-accent input[type=color]")?.value==="#7ab3a6"')
+  await go('board','document.querySelector(".metric.total") && document.documentElement.dataset.preset==="custom"')
+  const mint=await evaluate(`(() => {
+    const style=sel=>getComputedStyle(document.querySelector(sel))
+    const btn=style('.page-heading .btn.primary'), nav=style('.nav-item.selected'), total=style('.metric.total')
+    return {button:[btn.color,btn.backgroundColor],nav:[nav.color,nav.backgroundColor],
+      money:style('.big-money').color,gradient:total.backgroundImage}
+  })()`)
+  const luminance=rgb=>{
+    const [r,g,b]=rgb.match(/[\d.]+/g).map(v=>Number(v)/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4)
+    return .2126*r+.7152*g+.0722*b
+  }
+  const ratio=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)}
+  assert.equal(mint.button[1],'rgb(122, 179, 166)')
+  const stops=mint.gradient.match(/rgb\([^)]+\)/g)
+  assert.ok(stops?.includes(mint.button[1]),mint.gradient)
+  const ratios=[ratio(...mint.button),ratio(...mint.nav),...stops.map(color=>ratio(mint.money,color))]
+  assert.ok(ratios.every(r=>r>=4.5),JSON.stringify(mint))
+  console.log('mint rendered contrast (button/nav/amount gradient stops): '+ratios.map(r=>r.toFixed(2)).join('/'))
+  await shot('theme-mint-board.png',1240,800)
+  await go('settings?tab=appearance','document.querySelector(".custom-accent")')
+  await click('.theme-head button')
   await click('.theme-picker [data-choice=anon-sakura]')
   await wait('document.querySelector(".theme-head button").textContent==="当前：千早爱音"')
   assert.deepEqual(await cardOrder(),fixed)
@@ -938,14 +976,14 @@ async function capture() {
   await wait('document.querySelector(".review-heading h3")?.textContent==="同步核对二"')
   assert.match(await evaluate('document.querySelector("dialog .modal-copy").textContent'),/「同步核对」/)
   await evaluate(`(() => {const original=window.fetch;window.fetch=async (url,init)=>{
-    if (init?.method==='DELETE') {window.deletedUrl=String(url);await new Promise(resolve=>window.finishDelete=resolve)}
+    if (init?.method==='POST' && String(url).endsWith('/expenses/batch-delete')) {window.fetch=original;window.deletedBody=JSON.parse(init.body);await new Promise(resolve=>window.finishDelete=resolve)}
     return original(url,init)
   }})()`)
   await click(modal+' .danger')
   await wait('document.querySelector("dialog[aria-busy=true]") && window.finishDelete')
   await backdropClick()
   assert.ok(await evaluate('!!document.querySelector("dialog[open]")'),'busy dialog closed')
-  assert.equal(await evaluate('window.deletedUrl'),origin+'/api/expenses/'+target.id)
+  assert.deepEqual(await evaluate('window.deletedBody.items.map(i=>i.id)'),[target.id])
   await evaluate('window.finishDelete()')
   await wait('!document.querySelector("dialog[open]")')
   const survivors=await localApi('/expenses')
@@ -963,28 +1001,82 @@ async function capture() {
   await click('dialog .original-foot > button')
   assert.equal(await evaluate('window.qaOpened'),received.sha256)
   await click('dialog .modal-head button')
-  const imageFile=received
-  if(await evaluate('!!document.querySelector(".toast")')) await click('.toast .icon-button')
-  await click('.library-row .actions > .text-button')
-  await wait("document.querySelector('.preview-controls fieldset:not(:disabled)')")
-  await click('.preview-controls fieldset button:nth-child(2)')
-  await wait("document.querySelectorAll('dialog .original-foot > button').length===2 && document.querySelector('dialog img')?.naturalHeight===1266")
+  const imageFile=(await localApi('/files')).find(f=>f.original_name===records[0][0]+'－订单详情.jpg')
+  assert.equal(imageFile.status,'parsed');assert.equal(imageFile.role,'detail')
+  const filePath='/files/'+imageFile.sha256
+  const originals=()=>localApi(filePath)
+  const orientation=()=>localApi(filePath+'/orientation')
+  const jobCount=()=>{
+    const db=new DatabaseSync(join(workspace,'reimburse.sqlite3'),{readOnly:true})
+    try {return db.prepare('SELECT count(*) AS n FROM recognition_jobs WHERE sha256=?').get(imageFile.sha256).n}
+    finally {db.close()}
+  }
+  const writes=[]
+  const observeWrites=({data})=>{
+    const event=JSON.parse(data)
+    if(event.method==='Network.requestWillBeSent'){
+      const {url,method}=event.params.request
+      if(url.startsWith(origin+'/api') && !['GET','HEAD','OPTIONS'].includes(method)) writes.push([method,new URL(url).pathname])
+    }
+  }
+  socket.addEventListener('message',observeWrites)
+  const initial=await orientation(), jobsBefore=jobCount(), beforeExpense=await localApi('/expenses/'+expense.id)
+  assert.equal(beforeExpense.status.light,'green')
+  await go('materials?file='+imageFile.sha256,'document.querySelector(".library-row .file-info")?.textContent.includes("'+records[0][0]+'")')
+  const openImage=async()=>{
+    await click('.library-row .actions > .text-button')
+    await wait("document.querySelector('.preview-controls fieldset:enabled') && document.querySelector('dialog img')?.naturalWidth>0")
+  }
+  const rotate=label=>clickText('.preview-controls button',label)
+  const fits=()=>evaluate(`(() => {
+    const d=document.querySelector('dialog[open]'), box=d.getBoundingClientRect()
+    const light=d.querySelector('.original-lightbox').getBoundingClientRect()
+    const inside=(r,b)=>r.top>=b.top-1 && r.bottom<=b.bottom+1 && r.left>=b.left-1 && r.right<=b.right+1
+    return inside(box,{top:0,left:0,right:innerWidth,bottom:innerHeight}) && d.scrollHeight<=d.clientHeight+1 &&
+      inside(d.querySelector('img').getBoundingClientRect(),light) &&
+      [...d.querySelectorAll('.original-foot button')].every(e=>inside(e.getBoundingClientRect(),box))
+  })()`)
+  await openImage()
+  await rotate('向左旋转')
+  assert.ok(await fits())
+  await rotate('向右旋转')
+  assert.equal(await evaluate("document.querySelector('dialog img').style.transform"),'rotate(0deg)')
+  await rotate('向右旋转')
+  await click('dialog .modal-head button')
+  await openImage()
+  assert.equal(await evaluate("document.querySelector('dialog img').style.transform"),'rotate(0deg)')
+  assert.deepEqual(await orientation(),initial);assert.deepEqual(await originals(),imageFile)
+  assert.deepEqual(writes,[]);assert.equal(jobCount(),jobsBefore)
+  await rotate('向右旋转')
+  assert.ok(await fits())
+  await shot('original-rotation.png',1240,800)
+  await rotate('保存当前方向')
+  await wait("document.querySelectorAll('dialog .original-foot > button').length===2 && document.querySelector('dialog img')?.naturalWidth===1266")
+  const changed=await orientation(), saved=await originals()
+  assert.equal(changed.rotation_version,initial.rotation_version+1)
+  assert.equal(changed.rotation,(initial.rotation+90)%360)
+  assert.deepEqual(writes,[['PUT','/api'+filePath+'/orientation']]);assert.equal(jobCount(),jobsBefore)
+  const evidence=({rotation,rotation_source,rotation_version,auto_rotation,...rest})=>rest
+  assert.deepEqual(evidence(saved),evidence(imageFile))
   await click('dialog .original-foot > .btn')
-  const changed=await localApi('/files/'+imageFile.sha256+'/orientation')
   assert.deepEqual(await evaluate('window.qaUpright'),{digest:imageFile.sha256,copyHash:changed.copy_hash,rotationVersion:changed.rotation_version})
   await click('dialog .original-foot > button:last-child')
   assert.equal(await evaluate('window.qaOpened'),imageFile.sha256)
-  assert.ok(await evaluate(`(() => {
-    const dialog=document.querySelector('dialog[open]'), box=dialog.getBoundingClientRect()
-    return dialog.scrollHeight<=dialog.clientHeight+1 && [...dialog.querySelectorAll('.original-lightbox img,.original-foot button')].every(e=>{
-      const r=e.getBoundingClientRect()
-      return r.top>=box.top && r.bottom<=box.bottom && r.left>=box.left && r.right<=box.right
-    })
-  })()`),'rotation footer and whole image fit inside dialog')
-  await shot('original-rotation.png',1240,800)
-  await click('.preview-controls fieldset button:last-child')
-  await wait("document.querySelector('dialog img')?.naturalWidth===1266 && document.querySelectorAll('.preview-controls button').length===2")
+  await rotate('按当前方向重新识别')
+  await wait("document.querySelector('.preview-controls [role=status]')?.textContent.includes('已保留原识别结果')",800)
+  assert.deepEqual(writes,[['PUT','/api'+filePath+'/orientation'],['POST','/api'+filePath+'/reprocess-orientation']])
+  assert.equal(jobCount(),jobsBefore+1)
+  assert.deepEqual(await originals(),saved)
+  const afterExpense=await localApi('/expenses/'+expense.id)
+  assert.deepEqual(afterExpense.status,beforeExpense.status)
+  assert.equal(afterExpense.amount_version,beforeExpense.amount_version)
+  assert.ok(await fits())
+  await shot('original-recognition-retained.png',1240,800)
+  await rotate('恢复自动方向')
+  await wait("document.querySelector('dialog img')?.naturalWidth===600 && document.querySelectorAll('.preview-controls button').length===3")
   await click('dialog .modal-head button')
+  socket.removeEventListener('message',observeWrites)
+  console.log('rotation: preview writes/jobs=0/0; save PUT/jobs=1/0; explicit local reread retained parsed evidence, readiness and amount version')
   await go('expense/'+expense.id,'document.querySelector(".detail-main .page-heading .btn.primary")')
   const save='.detail-main .page-heading .btn.primary'
   await click(save)
@@ -1026,6 +1118,117 @@ async function capture() {
   assert.equal(await evaluate("!!document.querySelector('[aria-label=\"会议资料装订的匹配约束\"]')"),false)
   await click('dialog .modal-head button')
   console.log('payout: scope, constraints, exact result, explicit difference and settled item removal verified')
+  const prefix='资料采购'
+  const paper=await createExpense(prefix+' · 打印纸'), ink=await createExpense(prefix+' · 墨盒'), folder=await createExpense(prefix+' · 文件夹')
+  const row=i=>'.expense-table tr:has(a[href="#expense/'+i.id+'"])'
+  const shortcut=i=>'.quick-list a[href="#expense/'+i.id+'"]'
+  const q=selector=>'document.querySelector('+JSON.stringify(selector)+')'
+  const menu='.expense-menu', actions=menu+' button'
+  const choose=label=>clickText(actions,label)
+  const key=(value,shift=false)=>evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,cancelable:true,key:"+JSON.stringify(value)+",shiftKey:"+shift+"}))")
+  async function rightClick(selector,edge=false) {
+    const target=q(selector)
+    const canceled=await evaluate(`(() => {
+      const el=${target};el.scrollIntoView({block:'nearest'})
+      const r=el.getBoundingClientRect()
+      return !el.dispatchEvent(new MouseEvent('contextmenu',{button:2,bubbles:true,cancelable:true,
+        clientX:${edge?'innerWidth-1':'r.left+r.width/2'},clientY:${edge?'innerHeight-1':'r.top+r.height/2'}}))
+    })()`)
+    assert.ok(canceled);await wait(q(menu))
+    assert.ok(await evaluate(`(() => {
+      const e=${q(menu)}, r=e.getBoundingClientRect()
+      return e.parentElement===document.body && r.top>=0 && r.left>=0 && r.right<=innerWidth && r.bottom<=innerHeight
+    })()`))
+  }
+  const dismissToast=async()=>{if(await evaluate('!!'+q('.toast .icon-button'))) await click('.toast .icon-button')}
+  const selected=()=>evaluate("[...document.querySelectorAll('.expense-table tbody input:checked')].map(e=>e.getAttribute('aria-label')).sort()")
+  const waitState=(i,status)=>wait(q(row(i)+' .badge')+'?.textContent==='+JSON.stringify(status)+' && !document.querySelector("dialog[open],.expense-menu")')
+  await change('[aria-label="搜索事项"]',prefix)
+  await wait('document.querySelectorAll(".expense-table tbody tr").length===3')
+  if(await evaluate("!!document.querySelector('.bundle-card[open]')")) await click('.bundle-card summary')
+  await click(row(paper)+' .item-name a')
+  await wait('document.querySelector(".review-heading h3")?.textContent==='+JSON.stringify(paper.title))
+  await click(row(paper)+' input');await click(row(ink)+' input')
+  const checked=['选择'+paper.title,'选择'+ink.title].sort()
+  assert.deepEqual(await selected(),checked)
+  await dismissToast()
+  await click(row(paper)+' .progress-badge')
+  await wait(q(menu))
+  assert.equal(await evaluate(q(menu+' [aria-checked=true]')+'.textContent'),'未提交✓')
+  await key('ArrowDown')
+  assert.equal(await evaluate('document.activeElement.textContent'),'标记已报销')
+  await shot('progress-menu.png',1240,800)
+  await choose('标记已提交');await waitState(paper,'已提交')
+  await click('.review-heading .progress-badge')
+  await choose('撤回到未提交');await waitState(paper,'待补齐')
+  assert.equal(await evaluate("location.hash"),'#board')
+  assert.ok(await evaluate(`(() => {
+    const context=el=>el.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}))
+    const nativeInput=context(document.querySelector('.search input')), selected=getSelection(), r=document.createRange()
+    const amount=document.querySelector('.expense-table .claim');r.selectNodeContents(amount)
+    selected.removeAllRanges();selected.addRange(r)
+    const nativeText=!!selected.toString() && context(amount);selected.removeAllRanges()
+    return nativeInput && nativeText && !document.querySelector('.expense-menu')
+  })()`),'native menu remains available to inputs and selected text')
+  await dismissToast()
+  await rightClick(shortcut(paper))
+  await shot('sidebar-context-menu.png',1240,800)
+  await key('Escape')
+  assert.ok(await evaluate('document.activeElement==='+q(shortcut(paper))+' && !'+q(menu)))
+  await key('F10',true)
+  await choose('标记已提交');await waitState(paper,'已提交')
+  await rightClick(row(paper),true)
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.expense-menu button')].map(b=>b.textContent)"),
+    ['查看详情','撤回到未提交','标记已报销','导出','删除'])
+  await key('Escape')
+  await dismissToast()
+  await rightClick(row(paper))
+  await shot('board-context-menu.png',1240,800)
+  await backdropClick()
+  await wait('!'+q(menu))
+  assert.deepEqual(await selected(),checked)
+  await rightClick(row(folder))
+  const exports=[]
+  const watchExport=({data})=>{const e=JSON.parse(data);if(e.method==='Network.requestWillBeSent'){
+    const url=new URL(e.params.request.url);if(url.pathname==='/api/export')exports.push(url.searchParams.getAll('item_id'))
+  }}
+  socket.addEventListener('message',watchExport)
+  await choose('导出')
+  await wait("document.querySelector('.toast')?.textContent.includes('报销材料已保存')")
+  socket.removeEventListener('message',watchExport)
+  assert.deepEqual(exports,[[folder.id]])
+  await rightClick(row(folder))
+  await choose('删除')
+  await wait('document.activeElement.textContent==="取消"')
+  assert.match(await evaluate(q('dialog .modal-copy')+'.textContent'),/将删除 1 项「资料采购 · 文件夹」/)
+  await click('dialog .btn.danger')
+  await wait('!'+q(row(folder))+' && !document.querySelector("dialog[open]")')
+  assert.deepEqual(await selected(),checked)
+  for(const [w,h] of [[1024,768],[1240,800]]) {
+    await viewport(w,h);await boardToolbar()
+    assert.ok(await evaluate(`(() => {
+      const button=document.querySelector('.table-foot .danger'), r=button.getBoundingClientRect()
+      return button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))
+    })()`),'delete selection remains clickable with a toast at '+w+'px')
+  }
+  await dismissToast()
+  await viewport(1024,768)
+  await shot('board-selection-1024.png',1024,768)
+  await viewport(1240,800)
+  await click('.table-foot .danger')
+  await wait('document.activeElement.textContent==="取消"')
+  assert.match(await evaluate(q('dialog .modal-copy')+'.textContent'),/将删除 2 项，其中 1 项已提交或已报销、0 项为历史封板/)
+  await shot('batch-delete-protected.png',1240,800)
+  await click('dialog .btn.danger')
+  await wait("!document.querySelector('dialog[open],.table-foot .danger,.review-heading,.expense-table tbody tr') && document.querySelector('.board-list .empty-state')")
+  assert.deepEqual(await selected(),[])
+  const remaining=await localApi('/expenses')
+  assert.ok([paper,ink,folder].every(i=>!remaining.some(r=>r.id===i.id)) && remaining.some(i=>i.id===expense.id))
+  await change('[aria-label="搜索事项"]','')
+  await wait('document.querySelector(".review-heading h3") && document.querySelector(".table-foot b")?.textContent==="0"')
+  const focusedTitle=await evaluate('document.querySelector(".review-heading h3").textContent')
+  assert.ok(remaining.some(i=>i.title===focusedTitle))
+  console.log('expense menus: row/review one-step progress, sidebar/row context, keyboard/edge dismissal, scoped export/delete and protected batch verified')
   const {code}=await localApi('/devices/'+device.device.device_id+'/pairing-code',{method:'POST'})
   await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
   await cdp('Page.navigate',{url:'http://capture.test:'+backendPort+'/capture?code='+encodeURIComponent(code)})

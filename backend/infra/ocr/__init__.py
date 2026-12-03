@@ -33,6 +33,10 @@ class LocalOCR:
                 blocks[angle].append(line)
         return {angle: self._rows("\n".join(lines)) for angle, lines in blocks.items()}
 
+    def probe_upside_down(self, path, exif):
+        return self._rows(self._run(["-ImagePath", str(path.resolve()), "-Layout", "-Thumbnail",
+                                     "-Exif", str(exif), "-Rotation", "180"]))
+
     def payment_rereads(self, path: Path, exif=0, rotation=0):
         for scale in (55, 75, 125):
             yield self._rows(self._run(["-ImagePath", str(path.resolve()), "-Layout",

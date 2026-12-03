@@ -50,15 +50,33 @@ def test_theme_text_contrast(preset, mode):
         linear = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in channels]
         return sum(v * weight for v, weight in zip(linear, (.2126, .7152, .0722)))
 
-    for ink, surfaces in [
+    pairs = [
         ("--ink-primary", ["--surface-canvas", "--surface-card"]),
         ("--accent-fg", ["--accent"]),
         ("--accent-ink", ["--surface-canvas", "--surface-card"]),
-    ]:
+    ]
+    if preset == "classic-cobalt":
+        pairs.extend([("--accent-fg", ["--accent-hover"]), ("--accent-ink", ["--accent-soft"]),
+                      ("--ink-muted", ["--surface-sidebar"]), ("--ink-secondary", ["--surface-titlebar"])])
+    for ink, surfaces in pairs:
         for surface in surfaces:
             low, high = sorted([luminance(ink), luminance(surface)])
             ratio = (high + .05) / (low + .05)
             assert ratio >= 4.5, (preset, mode, ink, surface, ratio)
+
+
+def test_cobalt_and_legacy_custom_theme_roundtrip(tmp_path):
+    store = ThemeStore(tmp_path)
+    assert store.load().custom_accent == "#7AB3A6"
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(json.dumps(dict(preset="custom", custom_accent="#175C4A",
+                          saved_profiles=[dict(name="旧组合", preset="custom", custom_accent="#DDAAFF")])), "utf-8")
+    old = store.load()
+    assert old.preset_backgrounds["classic-cobalt"].source == "none"
+    store.save(old.model_copy(update={"preset": "classic-cobalt"}))
+    saved = store.load()
+    assert (saved.preset, saved.custom_accent) == ("classic-cobalt", "#175C4A")
+    assert saved.saved_profiles[0].custom_accent == "#DDAAFF"
 
 
 def test_workspace_theme_lifecycle_and_financial_export(tmp_path, xml):

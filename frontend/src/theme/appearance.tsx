@@ -4,7 +4,7 @@ import { isDesktop, localWorkspace, onWindowVisible, resetAppIcon, setAppIcon } 
 import { uploadThemeAsset } from './images'
 
 export const presets = {
-  'warm-craft': '暖纸墨绿', custom: '自定义强调色',
+  'warm-craft': '暖纸墨绿', 'classic-cobalt': '经典钴蓝', custom: '自定义强调色',
   'slate-mist': '雾蓝灰', 'graphite-gray': '石墨灰',
   'tomori-mist': '高松灯', 'anon-sakura': '千早爱音', 'rana-matcha': '要乐奈',
   'soyo-amber': '长崎爽世', 'taki-indigo': '椎名立希',
@@ -33,48 +33,18 @@ export interface Profile extends Omit<Appearance, 'preset_backgrounds'> {
 export interface Theme extends Appearance { saved_profiles: Profile[]; recent_presets: Preset[]; app_icon_asset_id: string | null }
 declare global {
   interface Window {
+    reimbursePaint(settings: Appearance, dark: boolean, cache: boolean): void
     reimburseDarkMode(settings: Pick<Appearance, 'mode' | 'dark_start' | 'dark_end'>, systemDark: boolean, now?: Date): boolean
   }
 }
 const defaults: Theme = {
-  preset: 'warm-craft', mode: 'system', dark_start: '22:00', dark_end: '07:00', custom_accent: '#175C4A', clean_office_mode: false,
+  preset: 'warm-craft', mode: 'system', dark_start: '22:00', dark_end: '07:00', custom_accent: '#7AB3A6', clean_office_mode: false,
   preset_backgrounds: Object.fromEntries(Object.keys(presets).map(p => [p, {
-    source: ['warm-craft','custom','slate-mist','graphite-gray'].includes(p) ? 'none' : 'builtin', slot: 'sidebar', asset_id: null, opacity: .15, blur: 0,
+    source: ['warm-craft','classic-cobalt','custom','slate-mist','graphite-gray'].includes(p) ? 'none' : 'builtin', slot: 'sidebar', asset_id: null, opacity: .15, blur: 0,
   }])) as Record<Preset, BackgroundConfig>,
   recent_presets: ['warm-craft', 'anon-sakura', 'tomori-mist', 'custom'], app_icon_asset_id: null, saved_profiles: [],
 }
 const media = matchMedia('(prefers-color-scheme: dark)')
-function luminance(rgb: number[]) {
-  const [r, g, b] = rgb.map(c => c / 255).map(c => c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4)
-  return .2126 * r + .7152 * g + .0722 * b
-}
-function customPalette(hex: string, dark: boolean) {
-  const channel = (i: number) => parseInt(hex.slice(i, i + 2), 16)
-  const mix = (a: number[], b: number[], t: number) => a.map((v, i) => Math.round(v * (1 - t) + b[i] * t))
-  const format = (rgb: number[]) => '#' + rgb.map(v => v.toString(16).padStart(2, '0')).join('')
-  const target = dark ? [238, 238, 230] : [32, 38, 34]
-  const ink = dark ? [13, 30, 24] : [255, 255, 255]
-  const source = mix([channel(1), channel(3), channel(5)], [124, 128, 122], .14)
-  let rgb = source
-  // Also leave contrast headroom for accent text on tinted buttons and cards.
-  for (let n = 1; n <= 20; n++) {
-    const lum = luminance(rgb)
-    if (dark ? lum >= .35 : lum <= .15) break
-    rgb = mix(source, target, n / 20)
-  }
-  return { color: format(rgb), hover: format(mix(rgb, target, .18)), fg: format(ink) }
-}
-function paint(theme: Theme, dark: boolean) {
-  const preset = theme.preset
-  const light = customPalette(theme.custom_accent, false)
-  const night = customPalette(theme.custom_accent, true)
-  const root = document.documentElement
-  root.dataset.mode = dark ? 'dark' : 'light'
-  root.dataset.preset = preset
-  for (const [key, value] of Object.entries(dark ? night : light)) root.style.setProperty('--custom-' + key, value)
-  const {mode, dark_start, dark_end} = theme
-  try { localStorage.setItem('reimburse.appearance', JSON.stringify({ preset, mode, dark_start, dark_end, light, dark: night })) } catch { }
-}
 function useAppearanceState() {
   const [theme, setTheme] = useState(defaults)
   const [ready, setReady] = useState(false)
@@ -124,7 +94,12 @@ function useAppearanceState() {
       if (!active) return
       current.current = persisted.current = value
       setTheme(value); setSavedIcon(value.app_icon_asset_id); setReady(true); setError('')
-    }).catch(e => { if (active) setError(errorText(e)) })
+    }).catch(e => {
+      if (active) {
+        delete document.documentElement.dataset.awaitTheme
+        setError(errorText(e))
+      }
+    })
     return () => { active = false }
   }, [attempt])
   useEffect(() => {
@@ -146,7 +121,7 @@ function useAppearanceState() {
     return () => { active = false }
   }, [savedIcon, attempt])
   const dark = ready ? window.reimburseDarkMode(theme, systemDark) : document.documentElement.dataset.mode === 'dark'
-  useLayoutEffect(() => { if (ready) paint(theme, dark) }, [theme, dark, ready])
+  useLayoutEffect(() => { if (ready) window.reimbursePaint(theme, dark, true) }, [theme, dark, ready])
   const update = useCallback((changes: Partial<Theme> | ((previous: Theme) => Partial<Theme>)) => {
     if (!ready) return
     const previous = current.current

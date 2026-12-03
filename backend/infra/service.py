@@ -34,6 +34,7 @@ from backend.core.parsers.pdf_parser import parse_pdf
 from backend.core.product_names import extended_name, needs_product_name
 from backend.core.matcher import candidates, completeness, content_hash, invoice_index, matches
 from backend.core.models import (
+    BatchDelete,
     Category,
     ExpenseAttachment,
     ExpenseFields,
@@ -47,7 +48,7 @@ from backend.core.models import (
     SourceFile,
 )
 
-from backend.core.bundler import denied, draft_title, expense_draft_title, lock_evidence, reconcile_expense, duplicate_payment_warnings
+from backend.core.bundler import denied, draft_title, expense_draft_title, lock_evidence, order_numbers, reconcile_expense, duplicate_payment_warnings
 from . import bundles
 from .bundles import StateConflict
 from .backup import active_workspace
@@ -64,6 +65,7 @@ from .worker import WritebackError
 _CAPTURE_ID = TypeAdapter(CaptureId)
 _DEVICE_NAME = TypeAdapter(DeviceName)
 _MISSING_TITLE_PNG = "HEIC/HEIF 材料补识别商品名需要 PNG 副本，请到手机采集页补传识别 PNG"
+_ORIENTATION_RETAINED = "新方向未能识别出有效内容，已保留原识别结果"
 
 
 def _utc_now() -> str:
@@ -278,7 +280,9 @@ class Service:
     def _with_direction(merged, detected, previous):
         previous_angle = previous.rotation if previous else 0
         version = previous.rotation_version if previous else 0
+        automatic = previous.auto_rotation if previous else 0
         return merged.model_copy(update={"rotation": detected.rotation, "rotation_source": detected.rotation_source,
+                                         "auto_rotation": detected.rotation if detected.rotation_source == "auto" else automatic,
                                          "rotation_version": version + int(detected.rotation != previous_angle)})
 
 
@@ -385,7 +389,8 @@ class Service:
                 raise StateConflict("受保护事项的材料无法修改方向")
             if mime not in RASTER_TYPES.values() or info.reason:
                 raise ValueError(info.reason or "此材料格式不支持旋转")
-            angle = change.rotation if change.mode == "manual" else 0
+            automatic = record.rotation if record.rotation_source == "auto" else record.auto_rotation
+            angle = change.rotation if change.mode == "manual" else automatic
             if info.needs_upright(angle) or mime in ("image/tiff", "image/bmp"):
                 if self.store.upright_hash(digest, info.exif, angle):
                     self._check_image_codec(data)
@@ -396,21 +401,54 @@ class Service:
                 current = self._editable_material(db, digest)
                 self.check_direction(current, change.expected_rotation_version)
                 record = current.model_copy(update={"rotation": angle, "rotation_source": change.mode,
+                                                    "auto_rotation": automatic,
                                                     "rotation_version": current.rotation_version + 1})
                 db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (record.model_dump_json(), digest))
-                now = _utc_now()
-                companions = db.execute("""SELECT DISTINCT ocr_copy_hash FROM recognition_jobs WHERE sha256=?
-                                           AND status='queued' AND ocr_copy_hash IS NOT NULL""", (digest,)).fetchall()
-                db.execute("UPDATE recognition_jobs SET status='done',updated_at=? WHERE sha256=? AND status='queued'",
-                           (now, digest))
-                job_id = db.execute("""INSERT INTO recognition_jobs(sha256,orientation_version,status,created_at,updated_at)
-                                      VALUES (?,?,'queued',?,?)""", (digest, record.rotation_version, now, now)).lastrowid
-            for (companion,) in companions:
-                self._cleanup_ocr_staging(companion)
-            status = self._orientation_status(record, info, mime, False)
-        if self._wake:
-            self._wake()
-        return {**status, "job_id": job_id}
+            return self._orientation_status(record, info, mime, False)
+
+    @staticmethod
+    def _loses_direction_evidence(current, candidate):
+        if current.status != "parsed" or current.role == "other":
+            return False
+        orders = order_numbers(current)
+        return (not candidate.preserves_evidence(current)
+                or bool(orders and order_numbers(candidate) != orders)
+                or (current.valid_paid_amount is not None and candidate.valid_paid_amount != current.valid_paid_amount))
+
+    def _apply_orientation_read(self, db, current, candidate):
+        if current.manually_verified:
+            raise StateConflict("材料已人工核定")
+        if (candidate.status != "parsed" or candidate.role == "other" or candidate.role_review_required
+                or (current.manual_role and current.role != candidate.role) or self._loses_direction_evidence(current, candidate)):
+            return _ORIENTATION_RETAINED
+        merged = merge_background_parse(current, candidate)
+        record = merged.model_copy(update={"rotation": current.rotation, "rotation_version": current.rotation_version,
+                                           "rotation_source": current.rotation_source, "auto_rotation": current.auto_rotation})
+        if record != current:
+            self._save_source(db, record)
+        return "已按当前方向重新识别"
+
+    def reprocess_orientation(self, digest, change):
+        record, data, info, mime, locked = self.file_image(digest, change.expected_rotation_version)
+        if locked or record.manually_verified:
+            raise StateConflict("材料已核定或所属事项已封板")
+        if mime not in RASTER_TYPES.values() or info.reason:
+            raise ValueError(info.reason or "此材料格式不支持旋转")
+        state = record.model_copy(update={"rotation": change.rotation, "rotation_source": "manual"})
+        candidate = inspect_source(data, record.original_name, digest, self.store, self.ocr, record.format, orientation=state)
+        with self._review_lock(digest), self.db.transaction(write=True) as db:
+            current = self._editable_material(db, digest)
+            if current != record:
+                raise StateConflict("材料已更新，请刷新后重试")
+            if db.execute("SELECT 1 FROM recognition_jobs WHERE sha256=? AND status IN ('queued','running')",
+                          (digest,)).fetchone():
+                raise StateConflict("材料正在识别中，请稍后重试")
+            notice = self._apply_orientation_read(db, current, candidate)
+            now = _utc_now()
+            db.execute("""INSERT INTO recognition_jobs(sha256,orientation_version,status,attempts,error,created_at,updated_at)
+                          VALUES (?,?,'done',1,?,?,?)""",
+                       (digest, current.rotation_version, notice if notice == _ORIENTATION_RETAINED else None, now, now))
+            return {"notice": notice}
 
     def set_role(self, digest: str, role: Role):
         with self._review_lock(digest), self._copy_change() as db:
@@ -523,11 +561,33 @@ class Service:
             return expense(db, item_id)
 
     def delete(self, item_id: str):
-        with self._copy_change() as db:
+        with self._progress_transaction([item_id]) as db:
             bundles.editable(db, item_id)
-            if not db.execute("DELETE FROM expenses WHERE id=?", (item_id,)).rowcount:
-                raise MissingRecord("报销事项不存在")
-            self._recalculate_all(db)
+            self._delete_expenses(db, [item_id])
+        self._collect_copies()
+
+    def _delete_expenses(self, db, ids):
+        owners = json.dumps(ids)
+        # A duplicate auto capture can be queued with an owner or still awaiting its first link.
+        db.execute("""WITH selected(id) AS (SELECT value FROM json_each(?))
+                      UPDATE captures SET auto_handled=1 WHERE group_mode='auto' AND auto_handled=0 AND
+                      (expense_id IN selected OR (expense_id IS NULL AND sha256 IN
+                       (SELECT sha256 FROM attachments WHERE expense_id IN selected
+                        EXCEPT SELECT sha256 FROM attachments WHERE expense_id NOT IN selected)))""", (owners,))
+        db.execute("DELETE FROM expenses WHERE id IN (SELECT value FROM json_each(?))", (owners,))
+        self._recalculate_all(db)
+
+    def batch_delete(self, change: BatchDelete):
+        ids = [entry.id for entry in change.items]
+        if len(set(ids)) != len(ids):
+            raise ValueError("所选事项重复")
+        with self._progress_transaction(ids) as db:
+            for expected in change.items:
+                item = self._expected_expense(db, expected)
+                if item.sealed and not change.allow_protected:
+                    raise StateConflict("包含受保护事项，请重新确认删除")
+            self._delete_expenses(db, ids)
+        self._collect_copies()
 
     def delete_file(self, digest: str):
         with self._review_lock(digest):
@@ -784,6 +844,17 @@ class Service:
                 self._recalculate_all(db)
             return {"sealed": sealed}
 
+    @staticmethod
+    def _expected_expense(db, expected):
+        try:
+            item = expense(db, expected.id)
+        except MissingRecord as exc:
+            raise StateConflict("所选事项已不存在，请刷新后重试") from exc
+        if (item.progress != expected.expected_progress or item.state_version != expected.expected_state_version
+                or item.amount_version != expected.expected_amount_version):
+            raise StateConflict("事项进度或金额已变更，请刷新后重试")
+        return item
+
     def change_progress(self, change: ProgressChange):
         ids = [entry.id for entry in change.items]
         if len(set(ids)) != len(ids):
@@ -792,13 +863,7 @@ class Service:
         with self._progress_transaction(ids) as db:
             now = _utc_now()
             for expected in change.items:
-                try:
-                    item = expense(db, expected.id)
-                except MissingRecord as exc:
-                    raise StateConflict("所选事项已不存在，请刷新后重试") from exc
-                if (item.progress != expected.expected_progress or item.state_version != expected.expected_state_version
-                        or item.amount_version != expected.expected_amount_version):
-                    raise StateConflict("事项进度或金额已变更，请刷新后重试")
+                item = self._expected_expense(db, expected)
 
                 amount = item.submitted_amount_cents
                 submitted = item.submitted_at
@@ -1543,21 +1608,35 @@ class Service:
                 # Complete the job and retire its staging image even when progress changed during OCR.
                 current = source(db, digest) if claimed else None
                 editable = current and current.rotation_version == src.rotation_version and not self._material_sealed(db, digest)
-                if editable and job["local_repair"]:
+                finish_capture = claimed and job["orientation_version"] is None and not job["title_only"] and not job["local_repair"]
+                if job["orientation_version"] is not None:
+                    # Jobs queued by older releases also use the non-destructive writeback.
+                    if editable and current == src and not current.manually_verified and parsed is not None:
+                        message = self._apply_orientation_read(db, current, parsed)
+                        if message == _ORIENTATION_RETAINED:
+                            db.execute("UPDATE recognition_jobs SET error=? WHERE id=?", (message, job_id))
+                elif editable and job["local_repair"]:
                     if parsed is not None and parsed != src and current == src:
                         self._save_source(db, parsed)
                 elif editable and parsed is not None and job["title_only"]:
                     self._save_product_name(db, src, parsed)
-                elif editable and parsed is not None:
+                elif editable and parsed is not None and not current.manually_verified:
                     if before_text is not None and not self._text_review_open(db, src):
                         parsed = before_text
                     if notice:
                         if not ocr_copy_hash:
                             parsed = retain_on_fallback(src, parsed)
                         parsed = parsed.model_copy(update={"text_llm_notice": notice})
-                    self._save_source(db, self._with_direction(merge_background_parse(current, parsed), latest, current))
-                if claimed and not job["title_only"] and not job["local_repair"] and not db.execute("SELECT 1 FROM recognition_jobs WHERE sha256=? AND status='queued'",
-                                              (digest,)).fetchone():
+                    # An ordinary job can still be queued when the user saves a direction.
+                    if src.rotation_version and not job["text_role_check"] and self._loses_direction_evidence(current, parsed):
+                        db.execute("UPDATE recognition_jobs SET error=? WHERE id=?", (_ORIENTATION_RETAINED, job_id))
+                        # New captures still need their receipt linked to the retained material.
+                        finish_capture = db.execute("""SELECT 1 FROM captures WHERE sha256=? AND group_mode='auto'
+                                                       AND auto_handled=0 LIMIT 1""", (digest,)).fetchone() is not None
+                    else:
+                        self._save_source(db, self._with_direction(merge_background_parse(current, parsed), latest, current))
+                if finish_capture and not db.execute("SELECT 1 FROM recognition_jobs WHERE sha256=? AND status='queued'",
+                                                     (digest,)).fetchone():
                     self._finish_auto(db, digest)
         except Exception as exc:
             raise WritebackError(job_id, attempt, ocr_copy_hash, exc) from exc

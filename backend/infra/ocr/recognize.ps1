@@ -1,6 +1,6 @@
 param([string]$ImagePath, [switch]$FromStdin, [switch]$Layout, [int]$ScalePercent = 100,
       [ValidateSet(0,90,180,270)][int]$Rotation = 0, [ValidateRange(0,8)][int]$Exif = 0,
-      [switch]$Probe, [switch]$EncodePng, [switch]$CheckImage)
+      [switch]$Probe, [switch]$Thumbnail, [switch]$EncodePng, [switch]$CheckImage)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -95,7 +95,7 @@ try {
     $angles = if ($Probe) { 90,180,270 } else { $Rotation }
     foreach ($angle in $angles) {
         if ($Probe) { [Console]::WriteLine("ANGLE $angle") }
-        $ratio = if ($Probe) { [Math]::Min(1, [Math]::Min($limit,1600) / [Math]::Max($rawWidth,$rawHeight)) }
+        $ratio = if ($Probe -or $Thumbnail) { [Math]::Min(1, [Math]::Min($limit,1600) / [Math]::Max($rawWidth,$rawHeight)) }
                  else { $ScalePercent / 100 }
         $sw = [Math]::Max(1,[int]($rawWidth*$ratio))
         $sh = [Math]::Max(1,[int]($rawHeight*$ratio))

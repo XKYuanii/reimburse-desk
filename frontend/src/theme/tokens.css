@@ -88,10 +88,27 @@
   --border-hairline:#3B3E41; --ink-primary:#ECEDEC; --ink-secondary:#BCBFC1; --ink-muted:#93989B;
   --accent:#B3B9BE; --accent-hover:#C4C9CC; --accent-fg:#1A1D20; --accent-soft:#383C40; --accent-ink:#C4C9CC;
 }
+:root[data-await-theme] #root { visibility:hidden; }
+:where(:root[data-preset=classic-cobalt], [data-choice=classic-cobalt]) {
+  --preset-art:none; --surface-titlebar:#E6ECF6; --surface-sidebar:#EEF3FB; --surface-canvas:#F7FAFF; --surface-card:#FFFFFF; --surface-subtle:#F0F4FA;
+  --border-hairline:#D8E1EF; --ink-primary:#182538; --ink-secondary:#435772; --ink-muted:#526784;
+  --accent:#245BC4; --accent-hover:#1E4DAA; --accent-fg:#FFFFFF; --accent-soft:#E7EFFF; --accent-ink:#1E4598;
+}
+:where(:root[data-preset=classic-cobalt][data-mode=dark], :root[data-mode=dark] [data-choice=classic-cobalt]) {
+  --preset-art:none; --surface-titlebar:#141B28; --surface-sidebar:#182030; --surface-canvas:#171F2D; --surface-card:#202B3B; --surface-subtle:#1C2535;
+  --border-hairline:#34445C; --ink-primary:#ECF1FA; --ink-secondary:#BECBE0; --ink-muted:#A3B2CA;
+  --accent:#82AEFF; --accent-hover:#96BCFF; --accent-fg:#101C33; --accent-soft:#223654; --accent-ink:#A5C5FF;
+}
 :where(:root[data-preset=custom], [data-choice=custom]) {
-  --accent:var(--custom-color,#175C4A); --accent-fg:var(--custom-fg,#FFFFFF); --accent-hover:var(--custom-hover,#124A3B);
-  --accent-soft:color-mix(in srgb,var(--accent) 12%,var(--surface-card)); --accent-ink:var(--accent);
+  --accent:var(--custom-color,#7AB3A6); --accent-fg:var(--custom-fg,#000000); --accent-hover:var(--custom-hover,#70A297);
+  --accent-ink:var(--custom-ink,#365F55); --accent-soft:var(--custom-soft,#EDF5F3);
+  --surface-titlebar:var(--custom-titlebar,#EAEEEC); --surface-sidebar:var(--custom-sidebar,#EBEFEE);
+  --surface-card:var(--custom-card,#FFFFFF); --surface-canvas:var(--custom-canvas,#F7F9F8); --surface-subtle:var(--custom-subtle,#F0F2F1);
+  --border-hairline:var(--custom-border,#D0D7D5); --ink-muted:#596562;
 }
 :where(:root[data-preset=custom][data-mode=dark], :root[data-mode=dark] [data-choice=custom]) {
-  --accent:var(--custom-color,#44B591); --accent-fg:var(--custom-fg,#0D1E18); --accent-hover:var(--custom-hover,#52C7A2);
+  --accent-ink:var(--custom-ink,#7AB3A6); --accent-soft:var(--custom-soft,#303D3B);
+  --surface-titlebar:var(--custom-titlebar,#1A1C1D); --surface-sidebar:var(--custom-sidebar,#1F2324);
+  --surface-card:var(--custom-card,#25272A); --surface-canvas:var(--custom-canvas,#222427); --surface-subtle:var(--custom-subtle,#272B2D);
+  --border-hairline:var(--custom-border,#48504F); --ink-muted:#A3AFAB;
 }

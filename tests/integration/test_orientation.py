@@ -13,7 +13,7 @@ import zlib
 import pytest
 from openpyxl import load_workbook
 
-from backend.core.models import AutoOrientation, InvoiceRecord, ManualOrientation
+from backend.core.models import AutoOrientation, InvoiceRecord, ManualOrientation, OrientationRequest
 from backend.core.orientation import MULTIFRAME, image_info
 from backend.infra.backup import create_backup, restore_backup
 from backend.infra.bundles import StateConflict
@@ -159,6 +159,30 @@ class AngleOCR:
         self.calls.append("probe")
         return {angle: self.probes.get(angle, "") for angle in (90, 180, 270)}
 
+    def probe_upside_down(self, path, exif):
+        self.calls.append("thumbnail180")
+        return self.probes.get(180, "")
+
+
+UPRIGHT = "付款成功\n支付金额 70.00\n支付时间 2026-11-25\n商户订单号 QA123456"
+INVERTED = "\n".join(reversed(UPRIGHT.splitlines()))
+
+
+@pytest.mark.parametrize("baseline,thumb,full,expected,reads", [
+    (INVERTED, UPRIGHT, UPRIGHT, 180, [0, "thumbnail180", 180]),
+    (INVERTED, INVERTED, UPRIGHT, 0, [0, "thumbnail180"]),
+    (INVERTED, UPRIGHT.replace("70.00", "71.00"), UPRIGHT, 0, [0, "thumbnail180"]),
+    (INVERTED, UPRIGHT, UPRIGHT.replace("QA123456", "QA654321"), 0, [0, "thumbnail180", 180]),
+    (INVERTED.replace("付款成功", "账单详情"), UPRIGHT, UPRIGHT, 0, [0]),
+    (UPRIGHT, UPRIGHT, UPRIGHT, 0, [0]),
+])
+def test_strong_payment_layout_requires_agreement(tmp_path, baseline, thumb, full, expected, reads):
+    data = png()
+    ocr = AngleOCR({0: baseline, 180: full}, {180: thumb})
+    record = inspect_source(data, "receipt.png", sha256(data).hexdigest(), FileStore(tmp_path), ocr, "png")
+    assert record.rotation == expected and record.valid_paid_amount == 7000
+    assert ocr.calls == [(1, angle) if isinstance(angle, int) else angle for angle in reads]
+
 
 @pytest.mark.parametrize("texts,probes,angle,calls", [
     ({0: STRONG}, {}, 0, [0]),
@@ -259,7 +283,7 @@ def test_preview_export_backup_and_orientation_api(server, tmp_path):
         service.export()
 
 
-def test_manual_rotation_cancels_inflight_vision_then_only_runs_local(tmp_path, monkeypatch):
+def test_save_direction_blocks_inflight_writeback_without_queuing_ocr(tmp_path, monkeypatch):
     ready, resume = Event(), Event()
     ocr = AngleOCR({0: RECEIPT})
     service = Service(tmp_path, ocr, None, llm_transport=lambda *_: pytest.fail("unexpected upload"))
@@ -287,18 +311,20 @@ def test_manual_rotation_cancels_inflight_vision_then_only_runs_local(tmp_path, 
     with service.db.transaction() as db:
         current = source(db, digest)
         assert (current.role, current.rotation_source, current.rotation_version) == ("other", "manual", 1)
-        assert db.execute("SELECT count(*) FROM recognition_jobs WHERE status='queued'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM recognition_jobs WHERE status='queued'").fetchone()[0] == 0
     invoice = InvoiceRecord(invoice_no="12345678901234567890", amount_cents=9876)
     service.verify_invoice(digest, invoice)
     ocr.calls.clear()
-    assert service.process_next_job() and not service.process_next_job()
+    assert not service.process_next_job()
+    with pytest.raises(StateConflict, match="核定"):
+        service.reprocess_orientation(digest, OrientationRequest(rotation=90, expected_rotation_version=1))
     with service.db.transaction() as db:
         assert source(db, digest).invoice == invoice
-        assert source(db, digest).manually_verified and ocr.calls == [(1, 0)]
+        assert source(db, digest).manually_verified and not ocr.calls
 
 
 @native
-def test_vision_receives_normalized_pixels_and_reset_auto_replaces_queued_job(tmp_path):
+def test_direction_save_and_local_reread_never_send_vision(tmp_path):
     raw = png(exif=2)
     captured = []
     def send(request, timeout):
@@ -316,18 +342,105 @@ def test_vision_receives_normalized_pixels_and_reset_auto_replaces_queued_job(tm
     assert service.process_next_job()
     assert captured == [native_png(png([r[::-1] for r in ROWS]))]
     service.set_orientation(digest, ManualOrientation(rotation=180, expected_rotation_version=0))
-    assert service.process_next_job() and len(captured) == 1  # unreadable manual angle, vision consent enabled
+    assert not service.process_next_job() and len(captured) == 1
+    with service.db.transaction() as db:
+        before = source(db, digest)
+    assert "已保留" in service.reprocess_orientation(digest, OrientationRequest(rotation=180, expected_rotation_version=1))["notice"]
+    with service.db.transaction() as db:
+        assert source(db, digest) == before
     manual = service.set_orientation(digest, ManualOrientation(rotation=90, expected_rotation_version=1))
     ocr.probes = {270: STRONG}
     service.set_orientation(digest, AutoOrientation(mode="auto", expected_rotation_version=2))
     with pytest.raises(StateConflict):
         service.check_upright(digest, manual["copy_hash"], manual["rotation_version"])
-    assert service.process_next_job() and not service.process_next_job()
+    assert not service.process_next_job()
     with service.db.transaction() as db:
         saved = source(db, digest)
-        assert (saved.rotation, saved.rotation_source, saved.rotation_version) == (270, "auto", 4)
-        assert saved.valid_paid_amount == 7000
+        assert (saved.rotation, saved.rotation_source, saved.rotation_version) == (0, "auto", 3)
+        assert saved.amount_cents == before.amount_cents
     assert len(captured) == 1 and service.store.original(digest) == raw
+
+
+def test_explicit_unsaved_direction_reread_and_version_guard(server):
+    ocr = AngleOCR({90: STRONG})
+    with server(start_worker=False, ocr=ocr) as api:
+        path = "/api/files/" + api.add("sample.png", png())
+        result = api.request("POST", path+"/reprocess-orientation", body={"rotation":90, "expected_rotation_version":0})
+        assert result.status == 200 and "已按当前方向" in result.json()["notice"]
+        record = api.request("GET", path).json()
+        assert record["paid_amount_cents"] == 7000 and (record["rotation"], record["rotation_version"]) == (0, 0)
+        for text in ("", STRONG.replace("70.00", "71.00"), "订单详情\n实付金额 70.00"):
+            ocr.texts[180] = text
+            reply = api.request("POST", path+"/reprocess-orientation", body={"rotation":180, "expected_rotation_version":0})
+            assert reply.status == 200 and "已保留" in reply.json()["notice"]
+            assert api.request("GET", path).json() == record
+        assert api.request("POST", path+"/reprocess-orientation", body={"rotation":90, "expected_rotation_version":1}).status == 409
+
+
+def test_direction_trial_keeps_ready_expense_and_shared_lock(server, xml):
+    ocr = AngleOCR({0: STRONG})
+    with server(start_worker=False, ocr=ocr) as api:
+        item = api.expense("纸张", 7000)
+        api.attach(item, api.add("payment.png", png()))
+        ocr.texts[0] = "订单详情\n实付金额 70.00\n商品名称 合成纸张"
+        digest = api.add("order.png", png([[15]]))
+        api.attach(item, digest)
+        api.attach(item, api.add("invoice.xml", xml()))
+        original = api.request("GET", item+"?accounting=true").json()
+        assert original["status"]["light"] == "green"
+        endpoint = "/api/files/"+digest+"/reprocess-orientation"
+        change = {"rotation":90, "expected_rotation_version":0}
+        assert "已保留" in api.request("POST", endpoint, body=change).json()["notice"]
+        assert api.request("GET", item+"?accounting=true").json() == original
+        shared = api.expense("其他事项", 0)
+        api.attach(shared, digest)
+        assert api.request("PUT", shared+"/seal", body={"sealed":True}).status == 200
+        assert api.request("POST", endpoint, body=change).status == 409
+
+
+def test_save_retains_existing_queue_and_restores_last_detected_angle(tmp_path, monkeypatch):
+    ocr = AngleOCR({180: STRONG}, {180: STRONG})
+    service = Service(tmp_path, ocr, None)
+    service.initialize()
+    record, _ = service.import_file(png(), "sample.png")
+    assert record.rotation == 180
+    with service.db.transaction(write=True) as db:
+        db.execute("""INSERT INTO recognition_jobs(sha256,status,created_at,updated_at)
+                      VALUES (?,'queued','before','before')""", (record.sha256,))
+        pending = tuple(db.execute("SELECT * FROM recognition_jobs").fetchone())
+    monkeypatch.setattr(service, "_wake", lambda: pytest.fail("saving woke the OCR worker"))
+    monkeypatch.setattr(service, "_check_image_codec", lambda _: None)
+    monkeypatch.setattr(service.store, "upright_png", lambda *_: None)
+    ocr.calls.clear()
+    service.set_orientation(record.sha256, ManualOrientation(rotation=90, expected_rotation_version=1))
+    reset = service.set_orientation(record.sha256, AutoOrientation(mode="auto", expected_rotation_version=2))
+    assert reset["rotation"] == 180 and not ocr.calls
+    with service.db.transaction() as db:
+        assert [tuple(row) for row in db.execute("SELECT * FROM recognition_jobs")] == [pending]
+        before_read = source(db, record.sha256)
+    ocr.texts.clear()
+    assert service.process_next_job()
+    with service.db.transaction() as db:
+        assert source(db, record.sha256) == before_read
+        assert "已保留" in db.execute("SELECT error FROM recognition_jobs").fetchone()[0]
+
+
+def test_old_direction_job_preserves_parsed_order_and_skips_reconciliation(tmp_path, monkeypatch):
+    ocr = AngleOCR({0: "订单详情\n商品名称 合成纸张\n实付金额 70.00\n订单编号 QA123456"})
+    service = Service(tmp_path, ocr, None)
+    service.initialize()
+    before, _ = service.import_file(png(), "order.png")
+    assert before.role == "detail" and before.status == "parsed"
+    ocr.texts.clear()
+    with service.db.transaction(write=True) as db:
+        db.execute("""INSERT INTO recognition_jobs(sha256,orientation_version,status,created_at,updated_at)
+                      VALUES (?,0,'queued','old','old')""", (before.sha256,))
+    monkeypatch.setattr(service, "_save_source", lambda *_: pytest.fail("unexpected financial writeback"))
+    monkeypatch.setattr(service, "_finish_auto", lambda *_: pytest.fail("unexpected regrouping"))
+    assert service.process_next_job()
+    with service.db.transaction() as db:
+        assert source(db, before.sha256) == before
+        assert "已保留" in db.execute("SELECT error FROM recognition_jobs").fetchone()[0]
 
 
 def test_missing_codec_preserves_original_and_aborts_corrected_export(server, monkeypatch):

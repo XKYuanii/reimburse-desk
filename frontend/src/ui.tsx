@@ -18,9 +18,13 @@ function releasePreview(url: string) {
   if (url) window.setTimeout(()=>URL.revokeObjectURL(url), 1500)
 }
 
-export function OriginalPreview({ file, label, refresh, locked = false, thumbnail = false, inline = false }: {
+interface PreviewProps {
   file: SourceFile; label: string; refresh: () => Promise<void>; locked?: boolean; thumbnail?: boolean; inline?: boolean
-}) {
+}
+export function OriginalPreview(props: PreviewProps) {
+  return <FilePreview key={props.file.sha256} {...props}/>
+}
+function FilePreview({ file, label, refresh, locked = false, thumbnail = false, inline = false }: PreviewProps) {
   const path = '/files/' + file.sha256
   const [open,setOpen] = useState(false)
   const [direction,setDirection] = useState<Orientation|null>(null)
@@ -31,6 +35,8 @@ export function OriginalPreview({ file, label, refresh, locked = false, thumbnai
   const [busy,setBusy] = useState(false)
   const [remoteOriginal,setRemoteOriginal] = useState('')
   const version = Math.max(file.rotation_version ?? 0,direction?.rotation_version ?? 0)
+  const [view,setView] = useState({version, angle:0})
+  const angle = view.version === version ? view.angle : 0
   const load = thumbnail || inline || open
   const pdf = file.format.toLowerCase()==='pdf'
   useEffect(()=>{
@@ -71,13 +77,25 @@ export function OriginalPreview({ file, label, refresh, locked = false, thumbnai
     void fetchPreview()
     return ()=>{abort.abort();releasePreview(url)}
   },[path,load,retry,version,refresh])
-  async function rotate(delta: number | 'auto') {
-    if (!direction || busy) return
+  function turn(delta:number) {
+    setView(previous => ({version, angle:((previous.version === version ? previous.angle : 0) + delta + 360) % 360}))
+    setNotice('')
+  }
+  async function applyDirection(action:'save' | 'auto' | 'recognize') {
+    if (!direction || busy || direction.rotation_version !== version) return
     setBusy(true);setNotice('')
     try {
-      const change = delta==='auto' ? {mode:'auto'} : {rotation:(direction.rotation+delta+360)%360}
-      const response = await mutate(path+'/orientation','PUT',{...change,expected_rotation_version:direction.rotation_version})
-      setDirection(await response.json())
+      const change = action === 'auto' ? {mode:'auto'} : {rotation:(direction.rotation+angle)%360}
+      const body = {...change, expected_rotation_version:version}
+      if (action === 'recognize') {
+        const response = await mutate(path+'/reprocess-orientation','POST',body)
+        setNotice((await response.json()).notice)
+      } else {
+        const response = await mutate(path+'/orientation','PUT',body)
+        const saved:Orientation = await response.json()
+        setDirection(saved)
+        setView({version:saved.rotation_version,angle:0})
+      }
       await refresh()
       window.dispatchEvent(new Event('workspace-sync'))
     } catch(e) {
@@ -87,24 +105,27 @@ export function OriginalPreview({ file, label, refresh, locked = false, thumbnai
   }
   const preview = (expanded:boolean) => asset?.version!==version ? <small>{error || '正在读取原件…'}</small> :
     asset.pdf ? <iframe tabIndex={expanded ? 0 : -1} title={label} src={asset.url+'#toolbar=0&navpanes=0&view='+(expanded?'FitH':'Fit')}/> :
-    <img src={asset.url} alt={label}/>
+    <img src={asset.url} alt={label} className={expanded && angle%180 ? 'quarter-turn' : undefined}
+      style={expanded ? {transform:'rotate('+angle+'deg)'} : undefined}/>
   const copy = !!(asset?.hash || direction?.needs_upright_copy || direction?.has_upright_copy)
   const protectedFile = locked || direction?.locked
   const originalUrl = open && localWorkspace() ? '/api'+path+'/original' : remoteOriginal
   return <><button type="button" className={inline?'inline-original':thumbnail?'thumb-button':'text-button'} aria-label={label}
-    onClick={()=>{setOpen(true);setNotice('')}}>{inline || thumbnail ? preview(false) : label}
+    onClick={()=>{setView({version,angle:0});setOpen(true);setNotice('')}}>{inline || thumbnail ? preview(false) : label}
     {inline && <span className="expand-original"><Icon name="expand" size={13}/>放大</span>}</button>
     {open && <Modal wide title={label} busy={busy} onClose={()=>{setOpen(false);setDirection(null)}}><div className="original-lightbox">
       {error ? <p className="error">{error} <button className="text-button" onClick={()=>setRetry(n=>n+1)}>重试</button></p> : preview(true)}
     </div><div className="modal-foot original-foot"><div className="preview-controls">
-      {direction?.supports_rotation && <fieldset disabled={busy || protectedFile || direction.rotation_version!==version}>
-        <button className="btn secondary" onClick={()=>void rotate(-90)}>向左旋转</button>
-        <button className="btn secondary" onClick={()=>void rotate(90)}>向右旋转</button>
-        {(direction.rotation_source==='manual' || direction.rotation!==0) && <button className="text-button" onClick={()=>void rotate('auto')}>恢复自动方向</button>}
+      {direction?.supports_rotation && <fieldset disabled={busy || direction.rotation_version!==version || asset?.version!==version}>
+        <button className="btn secondary" onClick={()=>turn(-90)}>向左旋转</button>
+        <button className="btn secondary" onClick={()=>turn(90)}>向右旋转</button>
+        {!protectedFile && angle!==0 && <button className="btn secondary" onClick={()=>void applyDirection('save')}>保存当前方向</button>}
+        {!protectedFile && !angle && direction.rotation_source==='manual' && <button className="text-button" onClick={()=>void applyDirection('auto')}>恢复自动方向</button>}
+        {!protectedFile && !file.manually_verified && <button className="text-button" onClick={()=>void applyDirection('recognize')}>按当前方向重新识别</button>}
       </fieldset>}
       {direction?.supports_rotation && protectedFile && <small>关联事项受保护，无法修改方向</small>}
       {direction?.rotation_reason && <small>{direction.rotation_reason}</small>}
-      {notice && <small role="alert" className="error">{notice}</small>}
+      {notice && <small role="status">{notice}</small>}
     </div>{copy && asset?.version===version && asset.hash &&
       <OpenPreviewFile url={asset.url} label="单独打开" className="btn secondary" open={()=>openUprightFile(file.sha256,asset.hash!,version)}/>}
       {originalUrl && (pdf || direction || notice || error || asset?.hash) && <OpenPreviewFile url={originalUrl} label={copy?'打开原始文件':'单独打开原件'}

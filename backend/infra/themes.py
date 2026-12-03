@@ -18,7 +18,7 @@ MAX_ICON_PNG = 2 * 1024 * 1024
 ASSET_ID = re.compile(r"[a-f0-9]{64}")
 
 
-Preset = Literal["warm-craft", "custom", "slate-mist", "graphite-gray", "tomori-mist", "anon-sakura", "rana-matcha", "soyo-amber", "taki-indigo"]
+Preset = Literal["warm-craft", "classic-cobalt", "custom", "slate-mist", "graphite-gray", "tomori-mist", "anon-sakura", "rana-matcha", "soyo-amber", "taki-indigo"]
 DEFAULT_RECENTS = ("warm-craft", "anon-sakura", "tomori-mist", "custom")
 Mode = Literal["light", "dark", "system", "schedule"]
 ClockTime = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
@@ -40,7 +40,7 @@ class BackgroundConfig(Model):
 
 
 def default_backgrounds():
-    return {preset: BackgroundConfig(source="none" if preset in ("warm-craft", "custom", "slate-mist", "graphite-gray") else "builtin")
+    return {preset: BackgroundConfig(source="none" if preset in ("warm-craft", "classic-cobalt", "custom", "slate-mist", "graphite-gray") else "builtin")
             for preset in get_args(Preset)}
 
 
@@ -50,7 +50,7 @@ class Appearance(Model):
     mode: Mode = "system"
     dark_start: ClockTime = "22:00"
     dark_end: ClockTime = "07:00"
-    custom_accent: Annotated[str, Field(pattern=r"^#[0-9A-Fa-f]{6}$")] = "#175C4A"
+    custom_accent: Annotated[str, Field(pattern=r"^#[0-9A-Fa-f]{6}$")] = "#7AB3A6"
     clean_office_mode: bool = False
     preset_backgrounds: dict[Preset, BackgroundConfig] = Field(default_factory=default_backgrounds)
 

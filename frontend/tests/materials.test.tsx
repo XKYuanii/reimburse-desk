@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ImportPanel, InvoiceReview, Library, ProductNameAction, uploadClipboardFiles, type useImport } from '../src/materials'
-import { byProgress, readyForSubmission, Summary } from '../src/Board'
+import { Board, byProgress, readyForSubmission, Summary } from '../src/Board'
+import { progressOptions } from '../src/components/ExpenseMenu'
 import { ReviewPane } from '../src/components/ReviewPane'
 import { friendlyMessage, readRoute, type Expense, type JobStatus, type SourceFile } from '../src/api'
 import { CaptureView } from '../src/CaptureView'
@@ -126,6 +127,40 @@ test('progress, readiness and frozen amounts are independent', () => {
   const html=renderToStaticMarkup(<Summary items={rows}/>)
   assert.match(html,/5\.50/);assert.match(html,/已知申报额 ¥2\.50/)
 })
+test('badge menu permits only direct transitions and requires a choice for legacy sealed items', () => {
+  const transitions = [
+    ['unsubmitted', false, ['submitted', 'reimbursed']],
+    ['submitted', false, ['unsubmitted', 'reimbursed']],
+    ['reimbursed', false, ['submitted']],
+    ['unsubmitted', true, ['unsubmitted', 'submitted', 'reimbursed']],
+  ] as const
+  for (const [progress, legacy_sealed, allowed] of transitions) {
+    const options = progressOptions({progress, legacy_sealed} as Expense)
+    assert.deepEqual(options.filter(o => !o.disabled).map(o => o.target), allowed)
+    assert.deepEqual(options.filter(o => o.checked).map(o => o.target), legacy_sealed ? [] : [progress])
+    if (progress === 'reimbursed') assert.match(options.find(o => o.target === 'unsubmitted')!.hint!, /先撤销到账/)
+  }
+})
+
+test('board and review expose the badge while selection controls batch deletion', () => {
+  const item = {id:'paid', title:'已到账样本', category:'general', progress:'reimbursed', sealed:true,
+    attachments:[], submitted_amount_cents:100, status:{light:'red', missing:[], conflicts:[]}} as unknown as Expense
+  const noop = () => {}, refresh = async () => {}
+  const review = <ReviewPane items={[item]} item={item} files={[]} detail={false} titleJobs={idleTitles}
+    onDelete={noop} manage={noop} edit={noop} refresh={refresh}/>
+  for (const ids of [[], [item.id]]) {
+    const html = renderToStaticMarkup(<Board items={[item]} files={[]} ids={ids} suggestions={[]} review={review}
+      current={item.id} onCurrent={noop} onDelete={noop} setSelected={noop} onExport={refresh} notify={noop} refresh={refresh}/>)
+    assert.equal((html.match(/aria-haspopup="menu"/g) ?? []).length, 2)
+    const pane = html.slice(html.indexOf('<aside class="review-pane'))
+    assert.doesNotMatch(pane, /<select/)
+    assert.match(pane, /<button class="btn secondary danger">删除<\/button>/)
+    const footer = html.slice(html.indexOf('class="table-foot"'), html.indexOf('</section>'))
+    assert.equal(footer.includes('删除所选'), ids.length > 0)
+    assert.equal(footer.includes('progress-control'), ids.length > 0)
+  }
+})
+
 test('shared protected materials keep preview and disable editing', () => {
   const f={sha256:'x',original_name:'scan.png',role:'invoice',format:'png',status:'parsed'} as SourceFile
   const owners=['unsubmitted','submitted'].map((progress,i)=>({id:String(i),title:'事项'+i,progress,sealed:!!i,attachments:[{sha256:'x'}]})) as Expense[]

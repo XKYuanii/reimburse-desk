@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import { ProgressControl } from './ProgressControl'
+import { ProgressBadge } from './ExpenseMenu'
 import { canPreview, confirmedClaim, displayClaim, money, roleNames, type Expense, type SourceFile } from '../api'
 import { needsProductName, ProductNameAction, type ProductNameJobs, RoleSelect } from '../materials'
-import { Icon, OriginalPreview, Status, WorkspaceEmpty } from '../ui'
+import { Icon, OriginalPreview, WorkspaceEmpty } from '../ui'
 
 const general = ['payment','detail','invoice'] as const
 const transport = ['invoice','itinerary','payment'] as const
@@ -20,15 +20,15 @@ export function ReviewPane({ item, items, detail, files, edit, manage, refresh, 
   const protectedFiles = new Set(items.filter(i=>i.sealed).flatMap(i=>i.attachments.map(a=>a.sha256)))
   const linked = files.filter(f => item?.attachments.some(a => a.sha256 === f.sha256))
   return <aside className="review-pane card" aria-label="原件核对"><div className="review-bar"><div className="heading-icon"><Icon name="panel" size={17} /><h2>原件核对</h2></div><div className="review-tools"><small>{linked.length} 份材料</small>
-      {item && !detail && <ProgressControl items={[item]} refresh={refresh}/>}</div></div>
-    {item ? <div className="review-body">{!detail && <div className="review-heading"><Status item={item} /><h3>{item.title}</h3><div className="review-amount"><span>申报金额</span><strong className="amount">{money(displayClaim(item))}</strong></div></div>}
+      </div></div>
+    {item ? <div className="review-body">{!detail && <div className="review-heading"><ProgressBadge item={item} /><h3>{item.title}</h3><div className="review-amount"><span>申报金额</span><strong className="amount">{money(displayClaim(item))}</strong></div></div>}
       <div className="evidence-grid">{(item.category === 'transport' ? transport : general).map(role =>
         <EvidenceSlot key={role} role={role} files={linked} refresh={refresh} protectedFiles={protectedFiles} optional={item.category === 'transport' && role === 'payment'} />)}</div>
       <div className="excel-preview"><h3><Icon name="list" size={16} />报销清单.xlsx <small>导出预览</small></h3><table><thead><tr><th>项目</th><th>申报金额</th></tr></thead>
         <tbody><tr><td>{item.excel_project || item.title}{confirmedClaim(item) === null ? '（待核对）' : ''}</td><td className="amount">{money(confirmedClaim(item))}</td></tr></tbody>
         <tfoot><tr><th>申报合计</th><td className="amount">{money(confirmedClaim(item) ?? 0)}</td></tr></tfoot></table></div>
       <div className="review-actions"><button className="btn secondary" onClick={manage}><Icon name="link" size={14} />事项与材料</button><button className="btn secondary" disabled={item.sealed} onClick={edit}><Icon name="check" size={14} />核对金额</button>{!detail &&
-        <button className="btn secondary danger" disabled={item.sealed} onClick={()=>onDelete(item)}>删除</button>}</div>
+        <button className="btn secondary danger" onClick={()=>onDelete(item)}>删除</button>}</div>
       {!!linked.length && <details className="review-roles"><summary>材料角色与商品名</summary>{linked.map(f => <div key={f.sha256}><strong>{f.original_name}</strong><fieldset disabled={protectedFiles.has(f.sha256)}><RoleSelect file={f} refresh={refresh} />
         {needsProductName(f) && <ProductNameAction file={f} locked={protectedFiles.has(f.sha256)} jobs={titleJobs} />}</fieldset></div>)}</details>}</div> :
       <WorkspaceEmpty className="review-empty" icon="panel" description="选择报销事项后核对原件" />}</aside>

@@ -134,6 +134,24 @@ def _direction_score(text, result, *, candidate=False):
     return min(4, len(labels)) + 2 * min(fields, 3) + 3 * (amount is not None) + int(readable >= .25)
 
 
+def _payment_layout(text):
+    # LocalOCR rows are sorted by vertical word-box centres. Recognize only the
+    # success receipt with a distinct title, amount, time and order reference.
+    lines = list(_lines(text))
+    positions = []
+    for pattern in (r"(?:付款成功|支付成功)$", r"(?:支付金额|付款金额|实付金额)", r"(?:支付时间|付款时间)", r"(?:商户订单号|交易单号)"):
+        matches = [i for i, line in enumerate(lines) if re.match(pattern, line)]
+        if len(matches) != 1:
+            return 0
+        positions.append(matches[0])
+    title, amount, time, order = positions
+    if title < amount < min(time, order):
+        return 1
+    if title > amount > max(time, order):
+        return -1
+    return 0
+
+
 def _inspect_raster(ocr, path, info, state, collect):
     oriented = getattr(ocr, "oriented_layout", None)
     read = getattr(ocr, "recognize_layout", ocr.recognize)
@@ -146,6 +164,26 @@ def _inspect_raster(ocr, path, info, state, collect):
     baseline = _direction_score(text, result)
     probe = getattr(ocr, "probe_orientations", None)
     clear_payment = result.role == "payment" and result.status == "parsed" and result.paid_amount_cents is not None
+    half_turn = getattr(ocr, "probe_upside_down", None)
+    if (half_turn and oriented and clear_payment and result.event_date and result.order_no
+            and not any(f.get("field") == "payment_exception" for f in result.extracted_facts)
+            and state.rotation_source == "auto" and not rotation
+            and not info.reason and _payment_layout(text) == -1):
+        def confirmed_upright(candidate, previous):
+            parsed = _image_parse(candidate)
+            if (_payment_layout(candidate) == 1 and parsed.preserves_evidence(previous)
+                    and _direction_score(candidate, parsed, candidate=True) >= max(7, baseline)):
+                return parsed
+            return None
+        try:
+            thumbnail_result = confirmed_upright(half_turn(path, info.exif), result)
+            if thumbnail_result is not None:
+                candidate = full(180)
+                final_result = confirmed_upright(candidate, thumbnail_result)
+                if final_result is not None:
+                    text, result, rotation = candidate, final_result, 180
+        except RuntimeError:
+            pass
     if (probe and oriented and state.rotation_source == "auto" and not rotation and not info.reason
             and baseline < 7 and not clear_payment
             and not any(f.get("field") == "payment_exception" for f in result.extracted_facts)):

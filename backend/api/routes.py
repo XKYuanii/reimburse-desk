@@ -15,8 +15,8 @@ from tempfile import TemporaryDirectory
 
 from backend.core.capture import DeviceName, GroupMode
 from backend.core.matcher import invoice_index
-from backend.core.models import (AutoOrientation, Category, Cents, Digest, ExpenseAttachment, ExpenseFields,
-                                 ManualOrientation, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title)
+from backend.core.models import (AutoOrientation, BatchDelete, Category, Cents, Digest, ExpenseAttachment, ExpenseFields,
+                                 ManualOrientation, OrientationRequest, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title)
 from backend.infra.db import source, sources
 from backend.infra import clipboard
 from backend.core.itinerary import check_font_license
@@ -361,6 +361,11 @@ def set_orientation(digest: Digest, body: ManualOrientation | AutoOrientation, a
     return app.set_orientation(digest, body)
 
 
+@router.post("/files/{digest}/reprocess-orientation")
+def reprocess_orientation(digest: Digest, body: OrientationRequest, app: AppService):
+    return app.reprocess_orientation(digest, body)
+
+
 @router.head("/files/{digest}/upright", status_code=204)
 def check_upright(digest: Digest, copy_hash: Digest, rotation_version: int, request: Request, app: AppService):
     require_local(request)
@@ -396,6 +401,12 @@ def update_expense(item_id: str, body: ExpensePatch, app: AppService):
 @router.delete("/expenses/{item_id}", status_code=204)
 def delete_expense(item_id: str, app: AppService):
     app.delete(item_id)
+    return Response(status_code=204)
+
+
+@router.post("/expenses/batch-delete", status_code=204)
+def batch_delete(body: BatchDelete, app: AppService):
+    app.batch_delete(body)
     return Response(status_code=204)
 
 
