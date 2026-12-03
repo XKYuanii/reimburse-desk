@@ -3,6 +3,9 @@ import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ImportPanel, InvoiceReview, Library, ProductNameAction, uploadClipboardFiles, type useImport } from '../src/materials'
 import { Board, byProgress, readyForSubmission, Summary } from '../src/Board'
+import { partitionSuggestions } from '../src/materials'
+import { mergeSuggestions } from '../src/components/BundleSuggestions'
+import type { BundleSuggestion, Transaction } from '../src/api'
 import { progressOptions } from '../src/components/ExpenseMenu'
 import { ReviewPane } from '../src/components/ReviewPane'
 import { friendlyMessage, readRoute, type Expense, type JobStatus, type SourceFile } from '../src/api'
@@ -58,6 +61,29 @@ function materialReceipt(jobStatus: JobStatus, status: SourceFile['status']) {
     retry: async () => {}, clear: () => {}, forget: () => {}, nativePaste: async () => '', upload: async () => ''}
   return renderToStaticMarkup(<ImportPanel batch={batch} files={[file]} refresh={async () => {}} />)
 }
+
+test('batch cards precede receipts and include historical members only once', () => {
+  const parts = ['historical','batch-pay','combined-invoice'].map((h,i)=>({
+    id:h,expense_id:h,source_hashes:[h],title:['支付一','支付二','合开发票'][i],date:'2026-01-01',
+    merchant:null,roles:[i===2?'invoice':'payment'],paid_cents:i===2?null:3495,
+    original_paid_cents:i===2?null:3495,invoice_cents:i===2?7000:null
+  } as Transaction))
+  const card:BundleSuggestion = {id:'group',kind:'multi_order',left:parts[0],right:parts[1],members:parts,
+    left_transactions:[],right_transactions:[],evidence:['同一商户'],missing:[],paid_cents:6990,invoice_cents:7000,delta_cents:10}
+  const f = {sha256:'batch-pay', original_name:'synthetic.png', role:'payment', format:'png',status:'parsed'} as SourceFile
+  const batch = {progress:'',receipts:[{id:'capture',digest:f.sha256,name:f.original_name,jobStatus:'done'}]} as ReturnType<typeof useImport>
+  const {batchCards,otherCards}=partitionSuggestions(batch.receipts,[card])
+  const duplicate: BundleSuggestion = {...card, id:'ai', kind:'multi_invoice', source:'llm', members:[...parts].reverse()}
+  const distinct: BundleSuggestion = {...duplicate, members:parts.slice(1)}
+  assert.deepEqual(mergeSuggestions([card], [duplicate, distinct, distinct]), [distinct, card])
+  assert.deepEqual(batchCards,[card]); assert.deepEqual(otherCards,[])
+  const html=renderToStaticMarkup(<ImportPanel files={[f]} batch={batch} cards={batchCards} refresh={async()=>{}}/>)
+  assert.ok(html.indexOf('一票多单合报') < html.indexOf('synthetic.png'))
+  assert.match(html,/待确认归集建议 1 条/); assert.match(html,/实付合计 ¥69.90/); assert.match(html,/差额 ¥0.10/)
+  assert.equal(html.match(/确认归集<\/button>/g)?.length,1)
+  const onlyLibrary={...batch,receipts:[{record:f,name:f.original_name}]}
+  assert.match(renderToStaticMarkup(<ImportPanel files={[f]} batch={onlyLibrary} refresh={async()=>{}}/>),/仅入材料库/)
+})
 
 test('only eligible legacy materials offer title-only recognition', () => {
   const material = {sha256: 'old', original_name: 'scan.pdf', format: 'pdf', role: 'detail', status: 'parsed'} as SourceFile

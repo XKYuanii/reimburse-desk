@@ -6,7 +6,7 @@ from pathlib import Path
 from backend.core.bundler import draft_title
 from backend.core.models import ExpenseItem, SourceFile
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 _TEXT_LLM_CACHE = """
 CREATE TABLE IF NOT EXISTS text_llm_cache (
     text_sha256 TEXT NOT NULL, prompt_version TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL,
@@ -65,6 +65,19 @@ CREATE TABLE IF NOT EXISTS bundle_rejections (
     left_sha TEXT NOT NULL REFERENCES sources(sha256),
     right_sha TEXT NOT NULL REFERENCES sources(sha256),
     decision TEXT NOT NULL, PRIMARY KEY(left_sha, right_sha), CHECK(left_sha < right_sha)
+);
+CREATE TABLE IF NOT EXISTS bundle_group_rejections (group_key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS bundle_group_members_rejected (
+    group_key TEXT NOT NULL REFERENCES bundle_group_rejections(group_key) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL, PRIMARY KEY(group_key,sha256)
+);
+CREATE TABLE IF NOT EXISTS bundle_coverage (
+    payment_sha TEXT NOT NULL REFERENCES sources(sha256) ON DELETE CASCADE,
+    invoice_sha TEXT NOT NULL REFERENCES sources(sha256) ON DELETE CASCADE,
+    PRIMARY KEY(payment_sha, invoice_sha)
+);
+CREATE TABLE IF NOT EXISTS auto_bundle_members (
+    sha256 TEXT PRIMARY KEY REFERENCES sources(sha256) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS devices (
     device_id TEXT PRIMARY KEY,
@@ -223,7 +236,7 @@ class Database:
                              OR OLD.submitted_amount_cents IS NOT NEW.submitted_amount_cents
                            BEGIN UPDATE expenses SET amount_version=amount_version+1 WHERE id=NEW.id; END""")
                 for table in ("sources", "recognition_jobs", "attachments", "expenses", "captures",
-                              "transactions", "bundle_rejections", "payout_reconciliations"):
+                              "transactions", "bundle_rejections", "bundle_group_rejections", "payout_reconciliations"):
                     for event in ("INSERT", "UPDATE", "DELETE"):
                         db.execute(f"""CREATE TRIGGER IF NOT EXISTS revision_{table}_{event} AFTER {event} ON {table}
                                        BEGIN UPDATE workspace_revision SET revision=revision+1 WHERE id=1; END""")

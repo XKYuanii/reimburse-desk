@@ -220,6 +220,8 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
 }) {
   const [enabledDraft, setEnabled] = useState<boolean>()
   const enabled = enabledDraft ?? saved.enabled
+  const [assistDraft, setAssist] = useState<boolean>()
+  const assist = assistDraft ?? saved.bundle_assist_enabled
   const [expanded, setExpanded] = useState(false)
   const [busy, setBusy] = useState<'save' | 'test' | null>(null)
   const [feedback, setFeedback] = useState<Feedback>(null)
@@ -229,7 +231,7 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
   const secret = useRef<HTMLInputElement>(null)
   const [formEndpoint, setFormEndpoint] = useState(saved.base_url)
   if (formEndpoint !== saved.base_url) {
-    setFormEndpoint(saved.base_url); setEnabled(undefined); setDirty(false); setClearKey(false)
+    setFormEndpoint(saved.base_url); setEnabled(undefined); setAssist(undefined); setDirty(false); setClearKey(false)
   }
 
   async function submit(mode: 'save' | 'test') {
@@ -241,7 +243,7 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
       return
     }
     const fields = new FormData(form.current)
-    const options = { enabled, base_url: String(fields.get('base_url')).trim(), model: String(fields.get('model')).trim(),
+    const options = { enabled, bundle_assist_enabled: assist, base_url: String(fields.get('base_url')).trim(), model: String(fields.get('model')).trim(),
       timeout_seconds: Number(fields.get('timeout_seconds')), max_input_chars: Number(fields.get('max_input_chars')),
       monthly_max_calls: Number(fields.get('monthly_max_calls')) }
     if (mode === 'test' && (!options.base_url || !options.model)) {
@@ -259,7 +261,7 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
         const reply = (await patch({ text_llm: draft })).text_llm
         onSaved(reply)
         if (secret.current) secret.current.value = ''
-        setEnabled(undefined); setDirty(false); setClearKey(false)
+        setEnabled(undefined); setAssist(undefined); setDirty(false); setClearKey(false)
         setFeedback({ ok: true, message: '字段整理设置已保存' })
       }
     } catch (e) { setFeedback({ ok: false, message: describe(e) }) }
@@ -279,6 +281,8 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
       <fieldset className="settings-fields" disabled={!!busy}>
         <Toggle label="启用字段整理" hint="默认关闭 · 仅缺关键字段时按需触发" checked={enabled}
           change={value => { setEnabled(value); if (value) setExpanded(true) }} />
+        <Toggle label="大模型辅助归集" hint="仅在点击分析时发送脱敏摘要，归集建议需手动确认。" checked={assist}
+          disabled={!enabled} change={setAssist} />
         <p className="field-hint">模型 {saved.model || '未配置'} · 本月 {saved.usage.calls} / {saved.monthly_max_calls} 次</p>
         <FeedbackLine result={feedback} />
         <button type="button" className="disclosure" aria-expanded={expanded} aria-controls="text-model-options"

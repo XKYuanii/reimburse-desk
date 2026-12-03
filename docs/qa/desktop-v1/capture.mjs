@@ -137,6 +137,10 @@ function receipt(kind,title,price,index) {
   return canvas.toDataURL('image/jpeg',.90).split(',')[1]
 }
 const records=[['会议资料装订',12800],['市内调研交通费',8650],['档案收纳用品',24500],['实验耗材采购',48600],['项目文献印刷',16800]]
+const bundleRows=[
+  ['装订','payment',1300],['装订','payment',1700],['装订','invoice',3000],
+  ['墨盒','payment',3000],['墨盒','payment',3000],['墨盒','payment',990],['墨盒','detail',7000],['墨盒','invoice',7000],
+]
 const fixture = String.raw`
 import asyncio, io, json, os, socket, sys, threading
 from pathlib import Path
@@ -146,7 +150,12 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, Num
 from backend.main import create_app
 from backend.core.models import ExpenseFields, ExpenseAttachment, SourceFile, InvoiceRecord
 root = Path(os.environ["REIMBURSE_DATA"])
-app = create_app(root, listen_lan=False, start_worker=False)
+def model_reply(request, timeout):
+    rows = json.loads(json.loads(request.data)["messages"][1]["content"])
+    ids = [r["id"] for r in rows if "墨盒" in r["products"]]
+    return json.dumps({"choices":[{"message":{"content":json.dumps({"groups":[
+        {"kind":"multi_invoice", "ids":ids, "reason":"invoice_total"}]})}}]}).encode()
+app = create_app(root, listen_lan=False, start_worker=False, llm_transport=model_reply)
 service = app.state.service
 service.initialize()
 service.lan_addresses = lambda: ['192.0.2.8']
@@ -184,6 +193,27 @@ def seed():
             with service.db.transaction(write=True) as db:
                 db.execute("INSERT INTO sources VALUES (?, ?, ?)",(digest,role,record.model_dump_json()))
             service.attach(ExpenseAttachment(expense_id=item.id,sha256=digest))
+def seed_bundles():
+    rows = json.loads((root.parent / "bundles.json").read_text(encoding="utf8"))
+    for i,(title,role,cents) in enumerate(rows):
+        day = "2026-11-12"
+        item = service.create(ExpenseFields(title=title, claim_amount_cents=cents, expense_date=day))
+        image = (root.parent / f"bundle-{i}.jpg").read_bytes()
+        data = pdf_image(image) if role == "invoice" else image
+        digest = service.store.put(service.store.originals,data)
+        merchant = ("示例办公采购" if title == "装订" else
+                    "示例耗材销售" if role == "invoice" else "示例耗材店")
+        ext = "pdf" if role == "invoice" else "jpg"
+        f = SourceFile(sha256=digest, original_name=f"{title}-{i}.{ext}", role=role, format=ext, status="parsed",
+                       item_title=title, merchant=merchant, amount_cents=cents, event_date=day,
+                       order_no=f"QA-BUNDLE-{i:04d}" if role=="payment" else None,
+                       invoice=InvoiceRecord(invoice_no=f"{i+100:020d}",amount_cents=cents,issue_date=day) if role=="invoice" else None,
+                       paid_amount_cents=cents if role=="payment" else None)
+        with service.db.transaction(write=True) as db:
+            db.execute("INSERT INTO sources VALUES (?,?,?)",(digest,role,f.model_dump_json()))
+        service.attach(ExpenseAttachment(expense_id=item.id,sha256=digest))
+        if i == 2:
+            (root.parent/"装订发票.pdf").write_bytes(data)
 sock=socket.socket()
 sock.bind(("127.0.0.1",0))
 server=uvicorn.Server(uvicorn.Config(app,log_level="error",access_log=False,proxy_headers=False,timeout_graceful_shutdown=5))
@@ -191,6 +221,8 @@ def stop():
     for command in sys.stdin:
         if command.strip() == "seed":
             seed()
+        elif command.strip() == "bundles":
+            seed_bundles()
         elif command.strip() == "lan-on":
             app.state.listen_lan = True
         elif command.strip() in ("missing-title", "finish-without-title", "finish-title"):
@@ -261,6 +293,11 @@ async function capture() {
   }
   await cdp('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:scratch});await cdp('Page.enable');await cdp('Runtime.enable');await cdp('Log.enable')
   await writeFile(join(scratch,'records.json'),JSON.stringify(records))
+  await writeFile(join(scratch,'bundles.json'),JSON.stringify(bundleRows))
+  for(const [index,[title,role,cents]] of bundleRows.entries()){
+    const data=await evaluate('('+receipt.toString()+')('+[role,title,cents,index+100].map(x=>JSON.stringify(x)).join(',')+')')
+    await writeFile(join(scratch,'bundle-'+index+'.jpg'),Buffer.from(data,'base64'))
+  }
   for(const [index,[title,cents]] of records.entries()){
     for(const role of ['payment','detail','invoice','itinerary']){
       const data=await evaluate('('+receipt.toString()+')('+[role,title,cents,index].map(x=>JSON.stringify(x)).join(',')+')')
@@ -598,7 +635,6 @@ async function capture() {
   async function longBoardLayout() {
     await seedLongList()
     await go('board','document.querySelectorAll(".board-rows tbody tr").length===29')
-    if (await evaluate('!!document.querySelector(".bundle-card[open]")')) await click('.bundle-card summary')
     await wait('document.querySelector(".workspace").dataset.layout==="fit"')
     await equalEdges('board long list',boardCards)
     assert.ok(await evaluate('document.querySelector(".board-rows").scrollHeight>document.querySelector(".board-rows").clientHeight'))
@@ -674,15 +710,18 @@ async function capture() {
     return
   }
   await go('board','document.querySelector(".inline-original img")?.naturalWidth && document.querySelector(".inline-original iframe")')
-  await wait('document.querySelector(".bundle-card[open] .bundle-compare")')
+  await wait('document.querySelector(".bundle-card .bundle-compare")')
   await afterLayout()
   await boardSpace('1240x800 expanded suggestion','flow')
   await equalEdges('board expanded suggestion',boardCards)
   if (!layoutOnly) await shot('board-suggestion.png',1240,800)
-  await click('.bundle-card summary')
-  await wait('document.querySelector(".bundle-card:not([open])") && document.querySelector(".workspace").dataset.layout==="fit"')
+  while(await evaluate('!!document.querySelector(".bundle-card")')) {
+    await clickText('.bundle-card button','不是同一组')
+    await wait('!document.querySelector(".bundle-card button:disabled.btn")')
+  }
+  await wait('document.querySelector(".workspace").dataset.layout==="fit"')
   await afterLayout()
-  await boardSpace('1240x800 collapsed suggestion','fit')
+  await boardSpace('1240x800 processed suggestions','fit')
   await sidebarEdge('.board-list')
   await equalEdges('board populated',boardCards)
   if (!layoutOnly) {
@@ -795,10 +834,9 @@ async function capture() {
   await wait("document.querySelectorAll('.expense-table tbody tr').length===1 && document.querySelector('.table-foot > .text-button:last-child')?.disabled")
   await click('.expense-table tbody input')
   await boardToolbar()
-  if(await evaluate("!!document.querySelector('.bundle-card[open]')")) await click('.bundle-card summary')
   await shot('board-submitted.png',1240,800)
   await click('.evidence-slot[data-role=payment] .inline-original')
-  await wait("document.querySelector('.preview-controls fieldset:enabled') && document.querySelector('.preview-controls')?.textContent.includes('受保护')")
+  await wait("document.querySelector('.preview-controls fieldset:enabled') && document.querySelector('.preview-status')?.textContent.includes('受保护')")
   await clickText('.preview-controls button','向左旋转')
   assert.deepEqual(await evaluate("[...document.querySelectorAll('.preview-controls button')].map(b=>b.textContent)"),['向左旋转','向右旋转'])
   await click('dialog .modal-head button')
@@ -998,7 +1036,7 @@ async function capture() {
   await shot('settings-export-directory.png',1240,800)
   await go('materials?file='+received.sha256,'document.querySelector(".library-row .actions .text-button")')
   await click('.library-row .actions .text-button')
-  await click('dialog .original-foot > button')
+  await click('dialog .preview-open button')
   assert.equal(await evaluate('window.qaOpened'),received.sha256)
   await click('dialog .modal-head button')
   const imageFile=(await localApi('/files')).find(f=>f.original_name===records[0][0]+'－订单详情.jpg')
@@ -1036,10 +1074,27 @@ async function capture() {
       inside(d.querySelector('img').getBoundingClientRect(),light) &&
       [...d.querySelectorAll('.original-foot button')].every(e=>inside(e.getBoundingClientRect(),box))
   })()`)
-  await openImage()
+  // Hold only the cold image read to observe the actual loading frame.
+  await evaluate(`window.qaFetch=window.fetch;window.fetch=async(...args)=>{
+    if(String(args[0]).includes('/preview?')) await new Promise(r=>window.releaseCold=r)
+    return window.qaFetch(...args)
+  }`)
+  await click('.library-row .actions > .text-button')
+  await wait("window.releaseCold && document.querySelector('dialog .modal-head select') && !document.querySelector('dialog img')")
+  await evaluate(`window.previewBoxes=()=>['dialog[open]','.modal-head','.original-lightbox','.original-foot'].flatMap(s=>{
+    const {x,y,width,height}=document.querySelector(s).getBoundingClientRect();return [x,y,width,height]})
+    window.coldBoxes=previewBoxes();window.previewShift=0;window.samplePreview=true;
+    function sample(){if(!window.samplePreview)return;previewBoxes().forEach((v,i)=>{
+      window.previewShift=Math.max(window.previewShift,Math.abs(v-coldBoxes[i]))});requestAnimationFrame(sample)}sample()`)
+  await shot('original-cold-role.png',1240,800)
+  await evaluate('window.fetch=window.qaFetch;window.releaseCold()')
+  await wait("document.querySelector('.preview-controls fieldset:enabled') && document.querySelector('dialog img')?.naturalWidth>0")
   await rotate('向左旋转')
   assert.ok(await fits())
   await rotate('向右旋转')
+  await afterLayout()
+  assert.equal(await evaluate('window.samplePreview=false;window.previewShift'),0)
+  console.log('lightbox cold open and rotation: title, viewport and footer displacement=0px')
   assert.equal(await evaluate("document.querySelector('dialog img').style.transform"),'rotate(0deg)')
   await rotate('向右旋转')
   await click('dialog .modal-head button')
@@ -1051,19 +1106,19 @@ async function capture() {
   assert.ok(await fits())
   await shot('original-rotation.png',1240,800)
   await rotate('保存当前方向')
-  await wait("document.querySelectorAll('dialog .original-foot > button').length===2 && document.querySelector('dialog img')?.naturalWidth===1266")
+  await wait("document.querySelectorAll('dialog .preview-open button').length===2 && document.querySelector('dialog img')?.naturalWidth===1266")
   const changed=await orientation(), saved=await originals()
   assert.equal(changed.rotation_version,initial.rotation_version+1)
   assert.equal(changed.rotation,(initial.rotation+90)%360)
   assert.deepEqual(writes,[['PUT','/api'+filePath+'/orientation']]);assert.equal(jobCount(),jobsBefore)
   const evidence=({rotation,rotation_source,rotation_version,auto_rotation,...rest})=>rest
   assert.deepEqual(evidence(saved),evidence(imageFile))
-  await click('dialog .original-foot > .btn')
+  await click('dialog .preview-open .btn')
   assert.deepEqual(await evaluate('window.qaUpright'),{digest:imageFile.sha256,copyHash:changed.copy_hash,rotationVersion:changed.rotation_version})
-  await click('dialog .original-foot > button:last-child')
+  await click('dialog .preview-open button:last-child')
   assert.equal(await evaluate('window.qaOpened'),imageFile.sha256)
   await rotate('按当前方向重新识别')
-  await wait("document.querySelector('.preview-controls [role=status]')?.textContent.includes('已保留原识别结果')",800)
+  await wait("document.querySelector('.preview-status')?.textContent.includes('已保留原识别结果')",800)
   assert.deepEqual(writes,[['PUT','/api'+filePath+'/orientation'],['POST','/api'+filePath+'/reprocess-orientation']])
   assert.equal(jobCount(),jobsBefore+1)
   assert.deepEqual(await originals(),saved)
@@ -1073,7 +1128,7 @@ async function capture() {
   assert.ok(await fits())
   await shot('original-recognition-retained.png',1240,800)
   await rotate('恢复自动方向')
-  await wait("document.querySelector('dialog img')?.naturalWidth===600 && document.querySelectorAll('.preview-controls button').length===3")
+  await wait("document.querySelector('dialog img')?.naturalWidth===600 && document.querySelectorAll('.preview-controls fieldset button').length===3")
   await click('dialog .modal-head button')
   socket.removeEventListener('message',observeWrites)
   console.log('rotation: preview writes/jobs=0/0; save PUT/jobs=1/0; explicit local reread retained parsed evidence, readiness and amount version')
@@ -1145,7 +1200,6 @@ async function capture() {
   const waitState=(i,status)=>wait(q(row(i)+' .badge')+'?.textContent==='+JSON.stringify(status)+' && !document.querySelector("dialog[open],.expense-menu")')
   await change('[aria-label="搜索事项"]',prefix)
   await wait('document.querySelectorAll(".expense-table tbody tr").length===3')
-  if(await evaluate("!!document.querySelector('.bundle-card[open]')")) await click('.bundle-card summary')
   await click(row(paper)+' .item-name a')
   await wait('document.querySelector(".review-heading h3")?.textContent==='+JSON.stringify(paper.title))
   await click(row(paper)+' input');await click(row(ink)+' input')
@@ -1229,6 +1283,41 @@ async function capture() {
   const focusedTitle=await evaluate('document.querySelector(".review-heading h3").textContent')
   assert.ok(remaining.some(i=>i.title===focusedTitle))
   console.log('expense menus: row/review one-step progress, sidebar/row context, keyboard/edge dismissal, scoped export/delete and protected batch verified')
+  server.stdin.write('bundles\n')
+  await wait("fetch('/api/files').then(r=>r.json()).then(fs=>fs.some(f=>f.original_name==='墨盒-7.pdf'))")
+  await go('board','document.querySelector(".dropzone")')
+  assert.equal(await evaluate('!!document.querySelector(".bundle-analyze")'),false)
+  const {root:uploadDoc}=await cdp('DOM.getDocument')
+  const {nodeId:uploadInput}=await cdp('DOM.querySelector',{nodeId:uploadDoc.nodeId,selector:'.import-section input[type=file]'})
+  await cdp('DOM.setFileInputFiles',{nodeId:uploadInput,files:[join(scratch,'装订发票.pdf')]})
+  await wait("document.querySelector('.results .bundle-group') && document.querySelector('.batch-bundles')?.textContent.includes('待确认归集建议')")
+  assert.ok(await evaluate(`(()=>{const r=document.querySelector('.batch-bundles').getBoundingClientRect();
+    return r.top>=0 && r.bottom<=innerHeight && r.bottom<=document.querySelector('.results .material-row').getBoundingClientRect().top})()`))
+  await shot('import-batch-suggestions.png',1240,800)
+  await clickText('.results .bundle-card button','不是同一组')
+  await wait("!document.querySelector('.results .bundle-group')")
+  await clickText('.results button','收起结果')
+  const textCard='section[aria-labelledby=text-model-title]'
+  await go('settings?tab=models','document.querySelector("#text-model-title")')
+  await click(textCard+' .toggle-row input')
+  await click(textCard+' .toggle-row:nth-of-type(2) input')
+  await change('#text-model-options [name=base_url]','https://text.example.com/v1')
+  await change('#text-model-options [name=model]','synthetic-text')
+  await clickText(textCard+' button','保存纯文本设置')
+  await wait("document.querySelector('[aria-labelledby=text-model-title] .setting-feedback.success')")
+  await clickText(textCard+' button','收起连接配置')
+  await shot('settings-bundle-assist.png',1240,800)
+  await go('board','document.querySelector(".bundle-analyze button")')
+  await click('.bundle-analyze button')
+  await wait("document.querySelector('.bundle-source')?.textContent==='大模型辅助建议'")
+  assert.match(await evaluate('document.querySelector(".bundle-proof").textContent'),/69\.90.*70\.00.*0\.10/)
+  await evaluate('document.querySelector(".bundle-card").scrollIntoView({block:"center"})')
+  await shot('board-llm-suggestion.png',1240,800)
+  await clickText('.bundle-card button','确认归集')
+  await wait("!document.querySelector('.bundle-source') && document.querySelector('.toast')?.textContent.includes('已确认归集')")
+  const assisted=(await localApi('/expenses')).find(i=>i.transactions.length===3 && i.confirmed_amount_cents===6990)
+  assert.equal(assisted?.status.light,'green')
+  console.log('bundle assist: opted in, validated multi-member card, confirmed 69.90 / 70.00, green')
   const {code}=await localApi('/devices/'+device.device.device_id+'/pairing-code',{method:'POST'})
   await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
   await cdp('Page.navigate',{url:'http://capture.test:'+backendPort+'/capture?code='+encodeURIComponent(code)})

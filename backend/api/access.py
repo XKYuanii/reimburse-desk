@@ -48,6 +48,7 @@ class WorkspaceAccess:
         admin = not exchange and (path.startswith("/api/devices/") or path in {"/api/devices", "/api/captures/process"})
         admin |= path in {"/api/settings", "/api/clipboard/paste", "/api/sync-state"} or path.startswith(("/api/settings/", "/api/backup/"))
         admin |= path == "/api/theme" or path.startswith("/api/theme/")
+        admin |= path in {"/api/bundle/suggestions/assist-state", "/api/bundle/suggestions/llm-analyze"}
         capture = path == "/api/capture"
         reprocess = bool(re.fullmatch(r"/api/files/[a-f0-9]{64}/reprocess", path))
         verify = path == "/api/backup/verify" and scope["method"] == "POST"

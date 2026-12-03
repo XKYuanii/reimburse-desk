@@ -104,17 +104,23 @@ def default_draft_title(received_at_iso: str, hint: str | None = None) -> str:
     return f"手机采集 {stamp}"
 
 
-def merge_background_parse(current: SourceFile, parsed: SourceFile) -> SourceFile:
+def merge_background_parse(current: SourceFile, parsed: SourceFile, *, first_capture: bool = False) -> SourceFile:
     """Merge async parse results into current SourceFile without clobbering manual review."""
     if current.manually_verified:
         return current
+    if (current.manual_role and parsed.role != current.role
+            and (parsed.vision_candidate or (current.role_version and not first_capture))):
+        return current.model_copy(update={"vision_candidate": parsed.vision_candidate, "llm_error": parsed.llm_error,
+                                          "ocr_error": parsed.ocr_error})
     semantics = {key: getattr(parsed, key) for key in (
         "merchant", "item_title", "order_no", "remarks", "paid_amount_cents",
-        "list_amount_cents", "discount_amount_cents", "extracted_facts",
+        "list_amount_cents", "discount_amount_cents", "extracted_facts", "paid_at", "ordered_at",
+        "paid_at_precision", "ordered_at_precision",
     ) if getattr(parsed, key) is not None and getattr(parsed, key) != []}
     semantics["paid_amount_cents"] = parsed.paid_amount_cents
     semantics["extracted_facts"] = parsed.extracted_facts
     semantics["text_llm_notice"] = parsed.text_llm_notice
+    semantics["vision_candidate"] = parsed.vision_candidate
     if parsed.llm_error:
         keep_role = current.manual_role or current.role != "other"
         role = current.role if keep_role else parsed.role

@@ -8,6 +8,7 @@ export const categoryNames = { general: '一般报销', transport: '交通费' }
 export type Category = keyof typeof categoryNames
 export interface TextModelSettings {
   enabled: boolean
+  bundle_assist_enabled: boolean
   base_url: string
   model: string
   timeout_seconds: number
@@ -85,6 +86,8 @@ export interface SourceFile extends Pick<Orientation, 'rotation' | 'rotation_ver
   discount_amount_cents: number | null
   manually_verified: boolean
   role_review_required: boolean
+  role_version?: number
+  vision_candidate?: {role: Role; amount_cents: number|null; event_date: string|null; conflicts: string[]} | null
   role_source?: 'filename' | 'llm' | null
   ocr_error: string | null
   llm_error?: string | null
@@ -109,6 +112,7 @@ export interface Attachment {
   derived: Copy | null
 }
 export interface Transaction {
+  auto_bound_hashes?: string[]
   id: string
   expense_id: string
   source_hashes: string[]
@@ -121,9 +125,14 @@ export interface Transaction {
   invoice_cents: number | null
 }
 export interface BundleSuggestion {
-  id: string; kind: 'bind' | 'combine'; left: Transaction; right: Transaction
+  id: string; kind: 'bind' | 'combine' | 'trip' | 'multi_order' | 'multi_invoice'
+  source?: 'llm'
+  left: Transaction; right: Transaction; members: Transaction[]
   left_transactions: Transaction[]; right_transactions: Transaction[]
+  evidence: string[]; missing: string[]; paid_cents?: number | null; invoice_cents?: number | null; delta_cents?: number
+  rows?: {date: string; amount_cents: number; transaction_id: string}[]
 }
+export interface BundleAssistState { available: boolean; suggestions: BundleSuggestion[] }
 export type PayoutScope = 'submitted' | 'unreimbursed' | 'selected'
 export interface PayoutItem {
   id:string; title:string; expense_date:string|null; progress:Progress; amount_cents:number|null

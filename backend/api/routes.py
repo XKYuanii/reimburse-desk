@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from backend.core.capture import DeviceName, GroupMode
 from backend.core.matcher import invoice_index
 from backend.core.models import (AutoOrientation, BatchDelete, Category, Cents, Digest, ExpenseAttachment, ExpenseFields,
-                                 ManualOrientation, OrientationRequest, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title)
+                                 ManualOrientation, OrientationRequest, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title, Version)
 from backend.infra.db import source, sources
 from backend.infra import clipboard
 from backend.core.itinerary import check_font_license
@@ -223,11 +223,22 @@ def _import_clipboard(app, group_mode):
     return {"receipts": receipts, "errors": errors, "message": clipboard.EMPTY if not items else ""}
 
 
+@management.get("/bundle/suggestions/assist-state")
+def assist_state(app: AppService):
+    return app.assist_state()
+
+
+@management.post("/bundle/suggestions/llm-analyze")
+def analyze_bundles(app: AppService):
+    return app.analyze_bundles()
+
+
 router.include_router(management)
 
 
 class RoleChange(Model):
     role: Role
+    expected_role_version: Version | None = None
 
 
 class ExpensePatch(Model):
@@ -307,7 +318,7 @@ def delete_file(digest: Digest, app: AppService):
 
 @router.patch("/files/{digest}/role")
 def change_role(digest: Digest, body: RoleChange, app: AppService):
-    return app.set_role(digest, body.role)
+    return app.set_role(digest, body.role, body.expected_role_version)
 
 
 @router.patch("/files/{digest}/invoice")
@@ -454,7 +465,8 @@ class SealRequest(Model):
 
 
 @router.get("/bundle/suggestions")
-def suggestions(app: AppService):
+def suggestions(app: AppService, response: Response):
+    response.headers["Cache-Control"] = "no-store"
     return app.suggestions()
 
 

@@ -86,6 +86,7 @@ class LLMSettings(ModelEndpoint):
 
 
 class TextLLMSettings(ModelEndpoint):
+    bundle_assist_enabled: bool = False
     monthly_max_calls: int = Field(default=200, ge=0, le=100000)
     max_input_chars: int = Field(default=4000, ge=1, le=32000)
 

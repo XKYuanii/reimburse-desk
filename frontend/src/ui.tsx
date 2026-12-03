@@ -1,4 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { RoleSelect } from './components/RoleSelect'
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError, errorText, get, mutate, progressNames, request, type Expense, type Orientation, type SourceFile } from './api'
 
 import { isDesktop, localWorkspace, openOriginalFile, openUprightFile } from './desktop/bridge'
@@ -21,62 +22,109 @@ function releasePreview(url: string) {
 interface PreviewProps {
   file: SourceFile; label: string; refresh: () => Promise<void>; locked?: boolean; thumbnail?: boolean; inline?: boolean
 }
-export function OriginalPreview(props: PreviewProps) {
-  return <FilePreview key={props.file.sha256} {...props}/>
+interface PreviewAsset { blob: Blob; url: string; pdf: boolean; hash: string|null; version: number }
+type SelectedPreview = {digest: string; label: string; seed: PreviewAsset|null; locked: boolean}
+const PreviewContext = createContext<((selected: SelectedPreview) => void)|null>(null)
+
+export function PreviewProvider({ files, items, refresh, children }: {
+  files: SourceFile[]; items: Expense[]; refresh: () => Promise<void>; children: ReactNode
+}) {
+  const [selected,setSelected] = useState<SelectedPreview|null>(null)
+  const file = selected && files.find(f=>f.sha256 === selected.digest)
+  return <PreviewContext.Provider value={setSelected}>{children}
+    {selected && file && <PreviewDialog key={file.sha256} file={file} label={selected.label}
+      seed={selected.seed} refresh={refresh} close={()=>setSelected(null)}
+      locked={selected.locked || items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===file.sha256))}/>}
+  </PreviewContext.Provider>
 }
-function FilePreview({ file, label, refresh, locked = false, thumbnail = false, inline = false }: PreviewProps) {
-  const path = '/files/' + file.sha256
-  const [open,setOpen] = useState(false)
-  const [direction,setDirection] = useState<Orientation|null>(null)
-  const [asset,setAsset] = useState<{url:string;pdf:boolean;hash:string|null;version:number}|null>(null)
+
+function usePreviewAsset(path: string, version: number, load: boolean, retry: number,
+                         refresh: PreviewProps['refresh'], seed: PreviewAsset|null = null) {
+  const [asset,setAsset] = useState<PreviewAsset|null>(null)
   const [error,setError] = useState('')
+  useEffect(()=>{
+    if (!load) return
+    const abort = new AbortController()
+    let pendingUrl = ''
+    setError('')
+    async function fetchAsset() {
+      try {
+        const cached = !retry && seed?.version===version ? seed : null
+        const response = cached ? null : await request(path+'/preview?rotation_version='+version,{signal:abort.signal})
+        const blob = cached?.blob ?? await response!.blob()
+        if (abort.signal.aborted) return
+        pendingUrl = URL.createObjectURL(blob)
+        const pdf = blob.type==='application/pdf'
+        if (!pdf) {
+          const img = new Image()
+          img.src = pendingUrl
+          await img.decode()
+        }
+        if (abort.signal.aborted) return
+        setAsset({blob,url:pendingUrl,pdf,hash:cached?.hash ?? response?.headers.get('X-Upright-SHA256') ?? null,version})
+        pendingUrl = ''
+      } catch(e) {
+        if (!abort.signal.aborted) {
+          setError(errorText(e))
+          if (e instanceof ApiError && e.status===409) await refresh()
+        }
+      } finally { releasePreview(pendingUrl) }
+    }
+    void fetchAsset()
+    return ()=>abort.abort()
+  },[path,version,load,retry,refresh,seed])
+  useEffect(()=>()=>releasePreview(asset?.url ?? ''),[asset])
+  return {asset:asset ?? seed,error}
+}
+
+function previewContent(asset: PreviewAsset|null, label: string, expanded: boolean, angle = 0) {
+  if (!asset) return <small role="status">正在读取原件…</small>
+  return asset.pdf ? <iframe tabIndex={expanded ? 0 : -1} title={label} src={asset.url+'#toolbar=0&navpanes=0&view='+(expanded?'FitH':'Fit')}/> :
+    <img src={asset.url} alt={label} className={expanded && angle%180 ? 'quarter-turn' : undefined}
+      style={expanded ? {transform:'rotate('+angle+'deg)'} : undefined}/>
+}
+
+export function OriginalPreview(props: PreviewProps) {
+  return <PreviewTrigger key={props.file.sha256} {...props}/>
+}
+
+function PreviewTrigger({ file, label, refresh, locked=false, thumbnail=false, inline=false }: PreviewProps) {
+  const select = useContext(PreviewContext)
+  const {asset,error} = usePreviewAsset('/files/'+file.sha256,file.rotation_version ?? 0,thumbnail || inline,0,refresh)
+  return <button type="button" className={inline?'inline-original':thumbnail?'thumb-button':'text-button'} aria-label={label}
+    onClick={()=>select?.({digest:file.sha256,label,seed:asset,locked})}>{inline || thumbnail ? error || previewContent(asset,label,false) : label}
+    {inline && <span className="expand-original"><Icon name="expand" size={13}/>放大</span>}</button>
+}
+
+function PreviewDialog({ file, label, refresh, locked, seed, close }: PreviewProps & {seed: PreviewAsset|null; close: ()=>void}) {
+  const path = '/files/' + file.sha256
+  const [direction,setDirection] = useState<Orientation|null>(null)
   const [notice,setNotice] = useState('')
   const [retry,setRetry] = useState(0)
   const [busy,setBusy] = useState(false)
   const [remoteOriginal,setRemoteOriginal] = useState('')
   const version = Math.max(file.rotation_version ?? 0,direction?.rotation_version ?? 0)
-  const [view,setView] = useState({version, angle:0})
-  const angle = view.version === version ? view.angle : 0
-  const load = thumbnail || inline || open
+  const {asset,error} = usePreviewAsset(path,version,true,retry,refresh,seed)
+  const [view,setView] = useState({version,angle:0})
+  const angle = view.version === asset?.version ? view.angle : 0
   const pdf = file.format.toLowerCase()==='pdf'
   useEffect(()=>{
-    if (!open || pdf) return
+    if (pdf) return
     const controller = new AbortController()
     get<Orientation>(path+'/orientation',controller.signal).then(value=>{
       if (!controller.signal.aborted) setDirection(value)
     }).catch(e=>{if(!controller.signal.aborted)setNotice(errorText(e))})
     return ()=>controller.abort()
-  },[path,open,pdf,file.rotation_version,locked,retry])
+  },[path,pdf,file.rotation_version,locked,retry])
   useEffect(()=>{
-    if (!open || isDesktop() || localWorkspace()) return
+    if (isDesktop() || localWorkspace()) return
     const controller = new AbortController()
     let url = ''
     request(path+'/original',{signal:controller.signal}).then(r=>r.blob()).then(blob=>{
       if (!controller.signal.aborted) { url=URL.createObjectURL(blob);setRemoteOriginal(url) }
     }).catch(e=>{if (!controller.signal.aborted)setNotice(errorText(e))})
     return ()=>{controller.abort();releasePreview(url);setRemoteOriginal('')}
-  },[path,open])
-  useEffect(() => {
-    if (!load) {setAsset(null);setError('');return}
-    const abort = new AbortController()
-    let url = ''
-    setAsset(null);setError('')
-    async function fetchPreview() {
-      try {
-        const r = await request(path+'/preview?rotation_version='+version,{signal:abort.signal})
-        const blob = await r.blob()
-        if (abort.signal.aborted) return
-        url = URL.createObjectURL(blob)
-        setAsset({url,pdf:blob.type==='application/pdf',hash:r.headers.get('X-Upright-SHA256'),version})
-      } catch(e) {
-        if (abort.signal.aborted) return
-        setError(errorText(e))
-        if(e instanceof ApiError && e.status===409) await refresh()
-      }
-    }
-    void fetchPreview()
-    return ()=>{abort.abort();releasePreview(url)}
-  },[path,load,retry,version,refresh])
+  },[path])
   function turn(delta:number) {
     setView(previous => ({version, angle:((previous.version === version ? previous.angle : 0) + delta + 360) % 360}))
     setNotice('')
@@ -94,7 +142,7 @@ function FilePreview({ file, label, refresh, locked = false, thumbnail = false, 
         const response = await mutate(path+'/orientation','PUT',body)
         const saved:Orientation = await response.json()
         setDirection(saved)
-        setView({version:saved.rotation_version,angle:0})
+        if (saved.rotation_version===version) setView({version,angle:0})
       }
       await refresh()
       window.dispatchEvent(new Event('workspace-sync'))
@@ -103,33 +151,38 @@ function FilePreview({ file, label, refresh, locked = false, thumbnail = false, 
       if(e instanceof ApiError && e.status===409) {setRetry(n=>n+1);await refresh()}
     } finally {setBusy(false)}
   }
-  const preview = (expanded:boolean) => asset?.version!==version ? <small>{error || '正在读取原件…'}</small> :
-    asset.pdf ? <iframe tabIndex={expanded ? 0 : -1} title={label} src={asset.url+'#toolbar=0&navpanes=0&view='+(expanded?'FitH':'Fit')}/> :
-    <img src={asset.url} alt={label} className={expanded && angle%180 ? 'quarter-turn' : undefined}
-      style={expanded ? {transform:'rotate('+angle+'deg)'} : undefined}/>
   const copy = !!(asset?.hash || direction?.needs_upright_copy || direction?.has_upright_copy)
-  const protectedFile = locked || direction?.locked
-  const originalUrl = open && localWorkspace() ? '/api'+path+'/original' : remoteOriginal
-  return <><button type="button" className={inline?'inline-original':thumbnail?'thumb-button':'text-button'} aria-label={label}
-    onClick={()=>{setView({version,angle:0});setOpen(true);setNotice('')}}>{inline || thumbnail ? preview(false) : label}
-    {inline && <span className="expand-original"><Icon name="expand" size={13}/>放大</span>}</button>
-    {open && <Modal wide title={label} busy={busy} onClose={()=>{setOpen(false);setDirection(null)}}><div className="original-lightbox">
-      {error ? <p className="error">{error} <button className="text-button" onClick={()=>setRetry(n=>n+1)}>重试</button></p> : preview(true)}
-    </div><div className="modal-foot original-foot"><div className="preview-controls">
-      {direction?.supports_rotation && <fieldset disabled={busy || direction.rotation_version!==version || asset?.version!==version}>
+  const protectedFile = !!(locked || direction?.locked)
+  const originalUrl = localWorkspace() ? '/api'+path+'/original' : remoteOriginal
+  const ready = !busy && direction?.supports_rotation && direction.rotation_version===version && asset?.version===version
+  async function repair() {
+    setBusy(true)
+    try {
+      const response = await mutate(path+'/reprocess?local_repair=true','POST')
+      const job = await response.json()
+      setNotice(job.job_status==='done' ? '已完成本地重读' : '已排入本地重读')
+      await refresh()
+    } catch(e) {setNotice(errorText(e))} finally {setBusy(false)}
+  }
+  return <Modal wide title={label} busy={busy} onClose={close}
+    header={<><h2 title={label}>{label}</h2><RoleSelect file={file} refresh={refresh} locked={busy || protectedFile}/></>}>
+    <div className="original-lightbox">{error ? <p className="error">{error} <button className="text-button" onClick={()=>setRetry(n=>n+1)}>重试</button></p>
+      : previewContent(asset,label,true,angle)}</div>
+    <div className="modal-foot original-foot"><div className="preview-controls">
+      {!pdf && <fieldset disabled={!ready}>
         <button className="btn secondary" onClick={()=>turn(-90)}>向左旋转</button>
         <button className="btn secondary" onClick={()=>turn(90)}>向右旋转</button>
         {!protectedFile && angle!==0 && <button className="btn secondary" onClick={()=>void applyDirection('save')}>保存当前方向</button>}
-        {!protectedFile && !angle && direction.rotation_source==='manual' && <button className="text-button" onClick={()=>void applyDirection('auto')}>恢复自动方向</button>}
+        {!protectedFile && !angle && (direction?.rotation_source ?? file.rotation_source)==='manual' && <button className="text-button" onClick={()=>void applyDirection('auto')}>恢复自动方向</button>}
         {!protectedFile && !file.manually_verified && <button className="text-button" onClick={()=>void applyDirection('recognize')}>按当前方向重新识别</button>}
       </fieldset>}
-      {direction?.supports_rotation && protectedFile && <small>关联事项受保护，无法修改方向</small>}
-      {direction?.rotation_reason && <small>{direction.rotation_reason}</small>}
-      {notice && <small role="status">{notice}</small>}
-    </div>{copy && asset?.version===version && asset.hash &&
-      <OpenPreviewFile url={asset.url} label="单独打开" className="btn secondary" open={()=>openUprightFile(file.sha256,asset.hash!,version)}/>}
-      {originalUrl && (pdf || direction || notice || error || asset?.hash) && <OpenPreviewFile url={originalUrl} label={copy?'打开原始文件':'单独打开原件'}
-        className={copy?'text-button':'btn secondary'} open={()=>openOriginalFile(file.sha256)}/>}</div></Modal>}</>
+      {localWorkspace() && !protectedFile && <button disabled={busy} className="text-button" onClick={()=>void repair()}>本地重读</button>}
+    </div><div className="preview-open">
+      {copy && asset?.version===version && asset.hash && <OpenPreviewFile url={asset.url} label="单独打开" className="btn secondary" open={()=>openUprightFile(file.sha256,asset.hash!,version)}/>}
+      {originalUrl ? <OpenPreviewFile url={originalUrl} label={copy?'打开原始文件':'单独打开原件'} className={copy?'text-button':'btn secondary'} open={()=>openOriginalFile(file.sha256)}/> :
+        <button disabled className="btn secondary">单独打开原件</button>}
+    </div><small className="preview-status" role="status">{notice || direction?.rotation_reason || (protectedFile?'关联事项受保护':'')}</small></div>
+  </Modal>
 }
 
 const paths = {

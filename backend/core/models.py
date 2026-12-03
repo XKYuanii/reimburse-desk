@@ -46,6 +46,16 @@ class InvoiceRecord(Model):
 
 # Width folding is deliberately narrower than NFKC, which also folds U+202F.
 MONEY_WIDTHS = str.maketrans("０１２３４５６７８９，．", "0123456789,.")
+PAYMENT_BLOCKERS = frozenset({"交易方向或状态不符合已支付支出", "非人民币交易", "金额单位非货币", "支付金额证据冲突"})
+
+
+class VisionCandidate(Model):
+    role: Role
+    amount_cents: Cents | None
+    event_date: date | None
+    invoice: InvoiceRecord | None = None
+    conflicts: list[str]
+    weak_role: bool = False
 
 
 class ParseResult(Model):
@@ -59,10 +69,15 @@ class ParseResult(Model):
     role_source: Literal["filename", "llm"] | None = None
     ocr_error: str | None = None
     llm_error: str | None = None
+    vision_candidate: VisionCandidate | None = None
     text_llm_notice: str | None = None
     invoice: InvoiceRecord | None = None
     amount_cents: Cents | None = None
     event_date: date | None = None
+    paid_at: str | None = None
+    ordered_at: str | None = None
+    paid_at_precision: Literal["minute", "second"] | None = None
+    ordered_at_precision: Literal["minute", "second"] | None = None
     provider: str | None = None
     merchant: str | None = None
     item_title: str | None = None
@@ -78,7 +93,8 @@ class ParseResult(Model):
         if self.status != "parsed" or self.role != previous.role or self.role_review_required:
             return False
         for key in ("amount_cents", "paid_amount_cents", "list_amount_cents", "discount_amount_cents",
-                    "order_no", "event_date", "provider", "merchant", "item_title"):
+                    "order_no", "event_date", "provider", "merchant", "item_title",
+                    "paid_at", "paid_at_precision", "ordered_at", "ordered_at_precision"):
             value = getattr(previous, key)
             if value is not None and getattr(self, key) != value:
                 return False
@@ -90,10 +106,13 @@ class ParseResult(Model):
             return {str(f.get("value")) for f in record.extracted_facts if f.get("field") == field}
         return (facts(self, "payment_exception") == facts(previous, "payment_exception")
                 and facts(self, "multiple_order_numbers") == facts(previous, "multiple_order_numbers")
-                and all(facts(previous, key) <= facts(self, key) for key in ("order_no", "category")))
+                and all(facts(previous, key) <= facts(self, key) for key in
+                        ("order_no", "category", "trip_row", "trip_rows_verified", "statement_row", "invoice_order_refs")))
 
 
 class SourceFile(ParseResult):
+    role_version: Version = 0
+    local_repair_version: Version = 0
     auto_rotation: Rotation = 0
     sha256: Digest
     original_name: str

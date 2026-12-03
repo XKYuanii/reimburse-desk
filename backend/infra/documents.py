@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 
 from backend.core.capture import is_heif_container
-from backend.core.models import ParseResult, SourceFile
+from backend.core.models import PAYMENT_BLOCKERS, ParseResult, SourceFile, VisionCandidate
 from backend.core.ocr_text import _lines
 from backend.core.orientation import MULTIFRAME, image_info
 from backend.core.parsers.ofd_parser import parse_ofd
@@ -104,10 +104,10 @@ def _ocr_pdf_pages(reader, indices, store, ocr, companion):
     return {page: "\n".join(rows) for page, rows in parts.items() if all(row.strip() for row in rows)}
 
 
-def _image_parse(text):
+def _image_parse(text, requested_role=None):
     result = parse_text(text)
-    if result.role not in ("invoice", "itinerary"):
-        screenshot = parse_screenshot(text)
+    if result.role not in ("invoice", "itinerary") or (requested_role == "detail" and not result.invoice):
+        screenshot = parse_screenshot(text, requested_role=requested_role)
         if screenshot.status in ("parsed", "limited"):
             result = screenshot
     return result
@@ -152,7 +152,7 @@ def _payment_layout(text):
     return 0
 
 
-def _inspect_raster(ocr, path, info, state, collect):
+def _inspect_raster(ocr, path, info, state, collect, requested_role=None):
     oriented = getattr(ocr, "oriented_layout", None)
     read = getattr(ocr, "recognize_layout", ocr.recognize)
     def full(angle):
@@ -200,6 +200,8 @@ def _inspect_raster(ocr, path, info, state, collect):
             pass  # Keep the original read when optional probes exceed native limits.
     if collect:
         collect(text)
+    if requested_role and result.role != requested_role:
+        result = _image_parse(text, requested_role)
     reread = getattr(ocr, "payment_rereads", None)
     if reread and missing_debit(result):
         try:
@@ -221,6 +223,7 @@ def inspect_source(
     ocr_image_path: Path | None = None,
     collect_ocr=None,
     orientation=None,
+    requested_role=None,
 ) -> SourceFile:
     name = PureWindowsPath(name).name or "未命名"
     if fmt == "pdf":
@@ -231,7 +234,8 @@ def inspect_source(
             if collect_ocr and len(recovered) == len(reader.pages):
                 collect_ocr("\n".join(recovered[i] for i in sorted(recovered)))
             return recovered
-        result = parse_pdf(data, ocr_pages=read_pages, ocr_unrecognized=ocr_image_path is not None)
+        result = parse_pdf(data, ocr_pages=read_pages, ocr_unrecognized=ocr_image_path is not None,
+                           requested_role=requested_role)
     elif fmt in PARSERS:
         result = PARSERS[fmt](data)
     elif ocr_image_path is not None or fmt in OCR_FORMATS:
@@ -240,8 +244,8 @@ def inspect_source(
         def inspect_image(path):
             if info.needs_upright(state.rotation) and not hasattr(ocr, "oriented_layout"):
                 png = LocalOCR.encode_png(data, info.exif, state.rotation)
-                return _with_image(png, ".png", store, lambda p: _inspect_raster(ocr, p, info, state, collect_ocr))
-            return _inspect_raster(ocr, path, info, state, collect_ocr)
+                return _with_image(png, ".png", store, lambda p: _inspect_raster(ocr, p, info, state, collect_ocr, requested_role))
+            return _inspect_raster(ocr, path, info, state, collect_ocr, requested_role)
         try:
             if info.reason == MULTIFRAME:
                 raise RuntimeError(info.reason)
@@ -251,7 +255,7 @@ def inspect_source(
                 if companion_info.reason == MULTIFRAME:
                     raise RuntimeError(companion_info.reason)
                 fixed = state.model_copy(update={"rotation_source": "manual"})
-                result = _inspect_raster(ocr, ocr_image_path, companion_info, fixed, collect_ocr)
+                result = _inspect_raster(ocr, ocr_image_path, companion_info, fixed, collect_ocr, requested_role)
             else:
                 target = store.path(store.originals, digest)
                 result = (inspect_image(target) if target.exists() else _with_image(data, "." + fmt, store, inspect_image))
@@ -283,6 +287,15 @@ def vision_allowed(local, previous, config):
     if local.role_review_required and not previous.manual_role:
         return all(allowed.values())
     return all(allowed.get(role, False) for role in roles) if roles else all(allowed.values())
+
+
+def _vision_fields(base, updates):
+    facts = list(base.extracted_facts)
+    for key in ("amount_cents", "event_date"):
+        value = updates.get(key)
+        if value is not None and value != getattr(base, key):
+            facts.append(dict(field=key, value=value.isoformat() if key == "event_date" else value, source="vision"))
+    return base.model_copy(update={**updates, "extracted_facts": facts})
 
 
 def enhance_image(local, previous, data, companion, config, send, read_upright=None):
@@ -318,13 +331,38 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
         return local
     try:
         result = llm_vision.recognize(config, image, mime, send)
-        known_roles = {local.role} - {"other"}
-        if previous.manual_role:
-            known_roles.add(previous.role)
-        if ((known_roles and known_roles != {result.role})
-                or (local.amount_cents is not None and result.amount_cents != local.amount_cents)
-                or (local.event_date and result.event_date and result.event_date != local.event_date)):
-            raise llm_vision.VisionError("大模型结果与本地材料不一致，请人工核对")
+        conflicts = []
+        authoritative = previous.manual_role or previous.valid_paid_amount is not None or previous.invoice is not None
+        role = previous.role if authoritative else local.role
+        if role not in ("other", result.role) or (previous.manual_role and role != result.role):
+            conflicts.append("role")
+        known_amount = previous.valid_paid_amount if previous.valid_paid_amount is not None else local.amount_cents
+        if known_amount is not None and known_amount != result.amount_cents:
+            conflicts.append("amount")
+        known_invoice = previous.invoice or local.invoice
+        if known_invoice and (not result.invoice or result.invoice.invoice_no != known_invoice.invoice_no
+                              or result.invoice.amount_cents != known_invoice.amount_cents):
+            conflicts.append("invoice")
+        if local.event_date and result.event_date and result.event_date != local.event_date:
+            conflicts.append("date")
+        if PAYMENT_BLOCKERS.intersection(previous.payment_exceptions + local.payment_exceptions):
+            conflicts.append("payment")
+        if conflicts:
+            evidence = next((f.get("snippet") for f in local.extracted_facts if f.get("field") == "role"), "")
+            weak_role = (conflicts == ["role"] and not authoritative and not known_invoice
+                         and known_amount is None and evidence not in ("账单详情", "支付凭证", "付款记录", "订单详情"))
+            candidate = VisionCandidate(role=result.role, amount_cents=result.amount_cents,
+                                        event_date=result.event_date, invoice=result.invoice, conflicts=conflicts, weak_role=weak_role)
+            updates = {"vision_candidate": candidate, "role_review_required": local.role_review_required or weak_role}
+            if role == result.role and "payment" not in conflicts and "invoice" not in conflicts:
+                if local.event_date is None:
+                    updates["event_date"] = result.event_date
+                if known_amount is None:
+                    updates["amount_cents"] = result.amount_cents
+            if not weak_role:
+                updates["llm_error"] = "识别依据存在冲突，请核对原件"
+            base = previous if previous.valid_paid_amount is not None or previous.invoice else local
+            return _vision_fields(base, updates)
         # Keep nested InvoiceRecord typed when copying into the stored model.
         updates = {name: getattr(result, name) for name in result.model_fields_set
                    if name not in {"provider", "rotation", "rotation_source", "rotation_version"}}
@@ -335,7 +373,7 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
             if result.status == "parsed":
                 updates["status"] = "parsed"
         updates["event_date"] = local.event_date or result.event_date
-        return local.model_copy(update=updates)
+        return _vision_fields(local, updates)
     except llm_vision.VisionCancelled:
         return local
     except llm_vision.VisionError as exc:

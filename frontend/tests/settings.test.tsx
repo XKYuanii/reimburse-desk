@@ -77,7 +77,10 @@ async function run() {
   await waitFor(() => !!document.querySelector('#vision-options'), 'Load model settings')
 
   for (const m of models) {
+    const assist = m.name === 'text' ? input(m.card + ' .toggle-row:nth-of-type(2) input') : null
+    if (assist) check(!assist.checked && assist.disabled, 'Default assist gate')
     flushSync(() => input(m.card + ' [role=switch]').click())
+    if (assist) flushSync(() => assist.click())
     fill(m.options + ' [type=url]', 'https://' + m.name + '.example.com/v1/')
     fill(m.options + ' [placeholder="服务商提供的模型名"]', m.name)
     fill(m.options + ' [type=password]', 'test-only-' + m.name)
@@ -102,6 +105,7 @@ async function run() {
     check(input(m.options + ' [type=url]').value === url, 'Restore canonical endpoint: ' + m.name)
     check(input(m.options + ' [placeholder="服务商提供的模型名"]').value === m.name, 'Restore model: ' + m.name)
     check(input(m.card + ' [role=switch]').checked, 'Restore enabled: ' + m.name)
+    if (m.name === 'text') check(input(m.card + ' .toggle-row:nth-of-type(2) input').checked, 'Restore bundle assist')
     check(input(m.options + ' [type=password]').placeholder === '输入新密钥以替换', 'Restore configured key: ' + m.name)
     button(m.test, m.card)
     await waitFor(() => document.querySelector(m.card + ' [role=status]')?.textContent === '已连接到模型服务' &&

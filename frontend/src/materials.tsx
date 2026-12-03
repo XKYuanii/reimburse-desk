@@ -1,3 +1,6 @@
+import { RoleSelect } from './components/RoleSelect'
+import { BundleSuggestions, suggestionMembers } from './components/BundleSuggestions'
+import type { BundleSuggestion } from './api'
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react'
 import { canPreview, progressNames, deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
 import { formProblem, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
@@ -119,22 +122,6 @@ export function useImport(refresh: Refresh, reader: RefObject<((signal: AbortSig
   return { receipts, progress, upload, nativePaste, retry, forget, clear: () => setReceipts([]) }
 }
 
-export function RoleSelect({ file, refresh }: { file: SourceFile; refresh: Refresh }) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  async function change(role: Role) {
-    setBusy(true)
-    setError('')
-    try {
-      await mutate('/files/' + file.sha256 + '/role', 'PATCH', { role })
-      await refresh()
-    } catch (e) { setError(errorText(e)) } finally { setBusy(false) }
-  }
-  return <div className="role-controls"><select aria-label={file.original_name + '的业务角色'} value={file.role} disabled={busy}
-    onChange={e => void change(e.target.value as Role)}>
-    {Object.entries(roleNames).map(([value, name]) => <option value={value} key={value}>{name}</option>)}
-  </select>{file.role_review_required && <button className="btn secondary" disabled={busy} onClick={() => void change(file.role)}>确认角色</button>}{error && <p className="error" role="alert">{error}</p>}</div>
-}
 export function InvoiceReview({ file, refresh }: { file: SourceFile; refresh: Refresh }) {
   const [open, setOpen] = useState(false)
   if (file.role !== 'invoice' && file.role !== 'other') return null
@@ -181,9 +168,10 @@ function InvoiceForm({ file, refresh, close }: { file: SourceFile; refresh: Refr
 }
 
 export function RecognitionNotes({ file }: { file: SourceFile }) {
-  if (!file.ocr_error && !file.llm_error && !file.text_llm_notice) return null
+  if (!file.ocr_error && !file.llm_error && !file.text_llm_notice && !file.vision_candidate) return null
   return <div className="recognition-notes">
     {file.ocr_error && <p><b>本地识别</b>{friendlyMessage(file.ocr_error, '本地识别未完成，请核对原件')}</p>}
+    {file.vision_candidate && <p><b>模型建议</b>{roleNames[file.vision_candidate.role]} · {money(file.vision_candidate.amount_cents)} {file.vision_candidate.event_date}，请核对原件</p>}
     {file.llm_error && <p><b>智能增强</b>{friendlyMessage(file.llm_error, '增强识别暂不可用，请核对本地结果')}</p>}
     {file.text_llm_notice && <p><b>已保留本地结果</b>{friendlyMessage(file.text_llm_notice, '请核对材料信息')}</p>}
   </div>
@@ -223,7 +211,7 @@ function LinkedProgress({owners}: {owners:Expense[]}) {
 export function FileInfo({ file, recognizing = false, owners }: { file: SourceFile; recognizing?: boolean; owners?:Expense[] }) {
   return <div className="file-info"><span className="file-tile"><Icon name="file" /></span>
     <div><strong>{file.item_title?.trim() || (recognizing ? file.original_name : roleNames[file.role])}</strong><small>{recognizing ? '正在识别中…' : <>{roleNames[file.role]} · {file.format.toUpperCase()} · {file.manually_verified && file.role === 'invoice' ? '已人工核定' : parseNames[file.status]}
-      {file.role_review_required && (file.role_source === 'llm' ? ' · 角色由 AI 识别建议，请核对'
+      {file.role_review_required && (file.vision_candidate ? ' · 材料角色待核对' : file.role_source === 'llm' ? ' · 角色由 AI 识别建议，请核对'
         : file.role_source === 'filename' ? ' · 角色由文件名推测，待确认' : ' · 材料角色待核对')}
       {file.invoice && <> · 票号 <span className="number">{file.invoice.invoice_no}</span></>}</>}</small>
       {file.order_no && <small>订单号 <span className="number">{file.order_no}</span></small>}
@@ -231,11 +219,27 @@ export function FileInfo({ file, recognizing = false, owners }: { file: SourceFi
       {owners && <LinkedProgress owners={owners}/>}<RecognitionNotes file={file} /></div>
   </div>
 }
-export function ImportPanel({ batch, files, refresh, pick, items=[] }: { items?:Expense[];
+export function partitionSuggestions(receipts: Receipt[], cards: BundleSuggestion[]) {
+  const hashes = new Set(receipts.map(row=>row.digest || row.record?.sha256).filter(Boolean))
+  const batchCards: BundleSuggestion[] = [], otherCards: BundleSuggestion[] = []
+  for (const card of cards) {
+    const hit = suggestionMembers(card).some(t=>t.source_hashes.some(h=>hashes.has(h)))
+    if (hit) batchCards.push(card)
+    else otherCards.push(card)
+  }
+  return {batchCards, otherCards}
+}
+
+export function ImportPanel({ batch, files, refresh, pick, items=[], cards=[], notify }: {
+  items?:Expense[]; cards?: BundleSuggestion[]; notify?: (message: string)=>void;
   pick?: () => void; batch: ReturnType<typeof useImport>; files: SourceFile[]; refresh: Refresh
 }) {
   const input = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
+  const pending = !!batch.progress || batch.receipts.some(r=>r.jobStatus === 'queued' || r.jobStatus === 'running')
+  const autoHashes = new Set(batch.receipts.filter(r=>r.id && !r.duplicate).map(r=>r.digest))
+  const autoCount = items.filter(item=>item.transactions?.some(t=>t.source_hashes.length > 1 &&
+    t.auto_bound_hashes?.some(h=>autoHashes.has(h)))).length
   return <section className="import-section" aria-label="批量导入材料">
     <input ref={input} type="file" hidden multiple accept=".pdf,.ofd,.xml,image/*,.heic,.heif,.tif,.tiff"
       onChange={e => { void batch.upload(Array.from(e.target.files || [])); e.target.value = '' }} />
@@ -252,6 +256,14 @@ export function ImportPanel({ batch, files, refresh, pick, items=[] }: { items?:
     {batch.receipts.length > 0 && <div className="card results">
       <div className="section-head"><h3>本次导入 <span className="count">{batch.receipts.length}</span></h3>
         <button className="text-button" disabled={!!batch.progress} onClick={batch.clear}>收起结果</button></div>
+      <div className="batch-bundles" role="status">
+        {pending && <span>识别中…</span>}
+        {autoCount > 0 && <span>已自动归集 {autoCount} 项</span>}
+        {cards.length > 0 ? <span>待确认归集建议 {cards.length} 条</span> :
+          !pending && <span>{batch.receipts.some(r=>r.id) ? '暂无待确认建议' :
+            batch.receipts.some(r=>r.record) ? '仅入材料库' : '导入未完成'}</span>}
+      </div>
+      <BundleSuggestions cards={cards} files={files} refresh={refresh} notify={notify}/>
       {batch.receipts.map((receipt, i) => {
         const file = files.find(f => f.sha256 === (receipt.digest || receipt.record?.sha256)) || receipt.record
         const locked = items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===file?.sha256))

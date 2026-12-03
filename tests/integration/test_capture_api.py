@@ -245,6 +245,33 @@ def test_slow_worker_allows_receipts_and_manual_writes(server, number):
         assert replay.status == 200 and replay.json() == first.json() | {"deduplicated": True}
 
 
+def test_role_change_during_first_ocr_retains_capture_companion(server):
+    started, release = Event(), Event()
+    png = long_png()
+
+    class BlockingOCR:
+        def recognize(self, path):
+            assert path.read_bytes() == png
+            started.set()
+            assert release.wait(5)
+            return "支付成功\n实付金额 70.00"
+
+    with server(ocr=BlockingOCR()) as api:
+        reply = capture(api, "in-flight", b"\0\0\0\x18ftypmif1\0\0\0\0heicmif1",
+                        name="原件.heic", companion=png, token=pair(api)["token"])
+        assert reply.status == 201
+        path = "/api/files/" + reply.json()["sha256"]
+        try:
+            assert started.wait(3)
+            assert api.request("PATCH", path + "/role", body={"role": "other"}).status == 200
+        finally:
+            release.set()
+        wait_done(api, "in-flight")
+        saved = api.request("GET", path).json()
+        assert saved["manual_role"] and saved["role_version"] == 1
+        assert (saved["role"], saved["status"], saved["amount_cents"]) == ("other", "parsed", 7000)
+
+
 def test_original_write_failure_can_retry_without_orphaned_job(server, tmp_path, monkeypatch):
     from backend.infra.filestore import FileStore
 
@@ -635,11 +662,11 @@ def test_worker_recovers_online_after_writeback_lock(server, monkeypatch):
     save = Service._save_source
     recover = Service.fail_writeback
     failures = []
-    def fail_first_write(db, record):
+    def fail_first_write(*args, **kwargs):
         if not failures:
             failures.append("write")
             raise sqlite3.OperationalError("write locked")
-        return save(db, record)
+        return save(*args, **kwargs)
     def fail_first_recovery(service, failure):
         if failures == ["write"]:
             failures.append("recovery")

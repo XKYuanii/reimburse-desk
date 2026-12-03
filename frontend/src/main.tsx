@@ -5,12 +5,14 @@ import { expenseSnapshot, progressRequest, mutate, type SyncState, ApiError, aut
 import { Inbox, type PollReader } from './Inbox'
 import { useWorkspaceLayout } from './useWorkspaceLayout'
 import { Board, Summary } from './Board'
+import { mergeSuggestions } from './components/BundleSuggestions'
+import type { BundleAssistState } from './api'
 import { CaptureView, PairingCard } from './CaptureView'
 import { ExpenseDetail } from './ExpenseDetail'
 import { ExpenseForm } from './ExpenseForm'
 import { SettingsView } from './SettingsView'
-import { ImportPanel, Library, uploadClipboardFiles, useImport } from './materials'
-import { Icon, Modal } from './ui'
+import { ImportPanel, Library, partitionSuggestions, uploadClipboardFiles, useImport } from './materials'
+import { Icon, Modal, PreviewProvider } from './ui'
 import { isDesktop, localWorkspace, onWindowVisible, openDataDir, pickImportFiles, revealPathInExplorer } from './desktop/bridge'
 import { ThemeProvider,presets,useAppearance,type Appearance } from './theme/appearance'
 import { TitleBar, Sidebar, SkinLayer } from './components/DesktopShell'
@@ -34,6 +36,7 @@ function App() {
   const [token, setToken] = useState(deviceToken)
   const [items, setItems] = useState<Expense[]>([])
   const [suggestions, setSuggestions] = useState<BundleSuggestion[]>([])
+  const [assist, setAssist] = useState<BundleAssistState>({available:false, suggestions:[]})
   const [files, setFiles] = useState<SourceFile[]>([])
   const [connection, setConnection] = useState<'connecting' | 'online' | 'pairing' | 'offline'>('connecting')
   const loaded = connection === 'online'
@@ -66,9 +69,13 @@ function App() {
       if (version !== revision.current) return
     }
     try {
-      const [expenses, library, pending] = await Promise.all([
-        get<Expense[]>('/expenses',signal), get<SourceFile[]>('/files',signal), get<BundleSuggestion[]>('/bundle/suggestions',signal)])
-      if (!signal?.aborted && revision.current === version) { setItems(expenses); setFiles(library); setSuggestions(pending); setConnection('online'); setLoadError('') }
+      const [expenses, library, pending, state] = await Promise.all([
+        get<Expense[]>('/expenses',signal), get<SourceFile[]>('/files',signal), get<BundleSuggestion[]>('/bundle/suggestions',signal),
+        localWorkspace() ? get<BundleAssistState>('/bundle/suggestions/assist-state',signal).catch(()=>null) : null])
+      if (!signal?.aborted && revision.current === version) {
+        setItems(expenses); setFiles(library); setSuggestions(pending); setAssist(state ?? {available:false, suggestions:[]})
+        setConnection('online'); setLoadError('')
+      }
     } catch (e) {
       if (signal) throw e
       if (revision.current !== version) return
@@ -83,6 +90,16 @@ function App() {
   const managed = localWorkspace() && route !== 'capture'
   const inbox = route === 'inbox'
   const batch = useImport(refresh, receiptReader, managed)
+  const {batchCards, otherCards} = partitionSuggestions(batch.receipts, suggestions)
+  const mergedCards = mergeSuggestions(suggestions, assist.suggestions)
+  const boardCards = mergedCards.filter(card=>card.source === 'llm' || otherCards.includes(card))
+  async function analyze() {
+    const result: {suggestions: BundleSuggestion[]; notice: string} =
+      await (await mutate('/bundle/suggestions/llm-analyze','POST')).json()
+    await refresh()
+    if (result.notice) return result.notice
+    return mergeSuggestions(suggestions, result.suggestions).length === suggestions.length ? '分析结果已包含在本地建议中' : ''
+  }
   const [recognizing,setRecognizing] = useState<ReadonlySet<string>>(new Set())
   const pendingTitles = useRef(new Map<string, 'sending' | 'queued'>())
   const [titleDigests,setTitleDigests] = useState<ReadonlySet<string>>(new Set())
@@ -363,7 +380,7 @@ function App() {
     if (detail) document.getElementById('linked-materials')?.scrollIntoView({block:'start'})
     else location.hash='expense/'+item.id
   }}/>
-  return <ExpenseMenus refresh={refresh} notify={notify} onExport={doExport} onDelete={askDelete}><div className={'app-shell'+(capture?' capture-shell':'')}>
+  return <PreviewProvider files={files} items={items} refresh={refresh}><ExpenseMenus refresh={refresh} notify={notify} onExport={doExport} onDelete={askDelete}><div className={'app-shell'+(capture?' capture-shell':'')}>
     <TitleBar search={()=>setCommand(true)} notify={notify}/>
     <Sidebar route={route} items={items} count={files.length} connection={connection} notify={notify}/>
     {!capture && <nav className="mobile-nav" aria-label="手机导航"><a href="#board">报销单</a><a href="#materials">材料库</a><a href={localWorkspace() ? '#inbox' : '#capture'}>手机快传</a><a href="#settings">设置</a></nav>}
@@ -382,9 +399,10 @@ function App() {
         inbox ? <Inbox reader={inboxReader}/> : detail ? item ? <div className="detail-workbench"><div className="detail-main"><ExpenseDetail items={items} recognizing={recognizing} onDelete={askDelete} key={item.id} item={item} files={files} refresh={refresh} notify={notify} edit={()=>setForm(item)} onExport={doExport}/></div>{review}</div> :
           <div className="card empty-state"><h2>找不到此报销事项</h2><a className="text-button" href="#board">返回报销单</a></div> :
           <>{board && <Summary items={items}/>}
-            <ImportPanel items={items} files={files} refresh={refresh} batch={batch} pick={()=>void chooseFiles()}/>
+            <ImportPanel items={items} files={files} refresh={refresh} batch={batch} cards={batchCards} notify={notify} pick={()=>void chooseFiles()}/>
             {library ? <Library titleJobs={titleJobs} recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/> :
-              <Board onDelete={askDelete} review={wide && review} suggestions={suggestions} refresh={refresh} items={items} files={files} notify={notify}
+              <Board onDelete={askDelete} review={wide && review} suggestions={boardCards} analyze={assist.available ? analyze : undefined}
+                refresh={refresh} items={items} files={files} notify={notify}
                 ids={selectedIds} setSelected={setSelected} inspect={wide?setFocus:undefined} current={item?.id} onCurrent={setFocus} onExport={doExport}/>}</>}
       </main>
     </div>
@@ -403,7 +421,7 @@ function App() {
     {expired && <Modal title="当前工作区连接已失效" busy onClose={() => {}}>
       <p>{staleWorkspaceMessage}</p><button className="btn primary" onClick={() => location.reload()}>刷新窗口</button>
     </Modal>}
-  </div></ExpenseMenus>
+  </div></ExpenseMenus></PreviewProvider>
 }
 
 createRoot(document.getElementById('root')!).render(<ThemeProvider><App /></ThemeProvider>)

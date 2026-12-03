@@ -1,5 +1,6 @@
 import re
 from collections.abc import Callable, Iterable
+from datetime import date
 from io import BytesIO
 
 from pypdf import PdfReader
@@ -75,6 +76,9 @@ def _pdf_items(text):
         length = 0
         for j in range(i, len(lines)):
             row = lines[j]
+            header = re.search(r"项\s*目\s*名\s*称", row)
+            if header and (row.strip() == header[0] or re.search(r"规格型号|税率|数\s*量", row[header.end():])):
+                row = row[:header.start()]
             if not row.strip():
                 break
             left = len(row) - len(row.lstrip())
@@ -110,14 +114,26 @@ def _pdf_items(text):
 
 def _invoice_orders(result, orders, *, ambiguous=False):
     if len(orders) > 1 or ambiguous:
-        facts = [f for f in result.extracted_facts if f["field"] not in ("order_no", "multiple_order_numbers")]
+        references = set(orders)
+        for f in result.extracted_facts:
+            if f["field"] == "invoice_order_refs":
+                references.update(f["value"])
+        facts = [f for f in result.extracted_facts if f["field"] not in ("order_no", "multiple_order_numbers", "invoice_order_refs")]
         facts.append(dict(field="multiple_order_numbers", value=True, source="pdf"))
+        if references:
+            facts.append(dict(field="invoice_order_refs", value=sorted(references), source="pdf"))
         return result.model_copy(update={"order_no": None, "extracted_facts": facts})
     return result.model_copy(update={"order_no": next(iter(orders), None)})
 
 
 def _page_orders(text):
-    return labeled_orders(re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", text))
+    text = re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", text)
+    orders = labeled_orders(text)
+    token = r"[A-Za-z0-9][A-Za-z0-9-]{5,63}"
+    for group in re.finditer(r"(?:订单编号|订单号码?)\s*[:：]?\s*(" + token +
+                             r"(?:[ \t]*[,，、;；][ \t]*" + token + r")+)(?![A-Za-z0-9-])", text):
+        orders.update(re.findall(token, group[1]))
+    return orders
 
 
 def _pdf_fields(text):
@@ -195,18 +211,90 @@ def combine_pdf_pages(results: list[ParseResult]) -> ParseResult:
                 return order
         if not all(b.invoice == bills[0].invoice for b in bills):
             return ParseResult(role="invoice")
-        return _invoice_orders(bills[0], {b.order_no for b in bills if b.order_no},
+        references = {v for b in bills for f in b.extracted_facts if f["field"] == "invoice_order_refs" for v in f["value"]}
+        return _invoice_orders(bills[0], references | {b.order_no for b in bills if b.order_no},
                                ambiguous=any(f["field"] == "multiple_order_numbers" for b in bills for f in b.extracted_facts))
     return payments[0] if payments else next((r for r in results if r.role != "other"), ParseResult())
 
 
+def _trip_date(stamp, period):
+    year, month, day = stamp
+    start, end = period
+    if year:
+        years = [int(year)]
+    elif start and end and 0 <= end.year - start.year <= 1:
+        years = range(start.year, end.year + 1)
+    else:
+        return None
+    dates = []
+    for y in years:
+        try:
+            candidate = date(y, int(month), int(day))
+        except ValueError:
+            continue
+        if not (start and end) or start <= candidate <= end:
+            dates.append(candidate.isoformat())
+    return dates[0] if len(dates) == 1 else None
+
+
+def _trip_table(result, pages, complete):
+    period_pattern = r"(20\d\d[-/.年]\d{1,2}[-/.月]\d{1,2})日?"
+    periods, counts, totals = set(), set(), set()
+    rows = []
+    provider = None
+    header_columns = None
+    for page, text in pages:
+        for line in text.splitlines():
+            compact = re.sub(r"\s+", "", line)
+            if heading := re.search(r"(滴滴|曹操|高德|美团)[\w·—-]{0,10}行程(?:报销)?单", compact):
+                provider = heading[1]
+            if carrier := re.fullmatch(r"(?:承运方|出行服务商)[:：]([\u4e00-\u9fffA-Za-z]{2,40})", compact):
+                provider = carrier[1]
+            if period := re.search(r"行程(?:起止日期|期间|日期)[:：]?" + period_pattern + r"(?:至|到|~|—)" + period_pattern, compact):
+                periods.add((read_date(period[1]), read_date(period[2])))
+            if count := re.search(r"共(\d+)笔行程", compact):
+                counts.add(int(count[1]))
+            if total := re.search(r"(?:合计|总金额)[:：]?[￥¥]?(\d+(?:\.\d{1,2})?)元", compact):
+                totals.add(parse_cents(total[1]))
+            if "序号" in compact and "金额" in compact and ("上车时间" in compact or "日期" in compact):
+                header_columns = [m.start() for m in re.finditer(r"\S+(?: \S+)*", line)]
+                money_column = line.index("金")
+                continue
+            if re.match(r"小计|合计|备注[:：]|页码[:：]", compact):
+                header_columns = None
+            if not header_columns or not (seq := re.match(r"\s*(\d{1,4})\s+", line)):
+                continue
+            stamp = re.search(r"(?<!\d)(?:(20\d\d)[-/])?(\d{1,2})[-/](\d{1,2})(?=\s|$)", line)
+            if not stamp:
+                continue
+            cells = [m[0] for m in re.finditer(r"(?<!\S)[￥¥]?\d+(?:\.\d{1,2})?(?!\S)", line)
+                     if min(header_columns, key=lambda column: abs(column-m.start())) == money_column]
+            if len(cells) == 1:
+                rows.append((page, int(seq[1]), stamp.groups(), parse_cents(cells[0].lstrip("￥¥")), provider))
+    if not rows:
+        return result
+    period = next(iter(periods)) if len(periods) == 1 else (None, None)
+    facts = []
+    for page, seq, stamp, cents, carrier in rows:
+        facts.append(dict(field="trip_row", source="pdf", page=page, row=seq, value=dict(
+            date=_trip_date(stamp, period), amount_cents=cents, provider=carrier)))
+    total = sum(f["value"]["amount_cents"] for f in facts)
+    verified = (complete and counts == {len(rows)} and totals == {total} and result.amount_cents in (None,total)
+                and sorted(f["row"] for f in facts) == list(range(1,len(rows)+1))
+                and all(f["value"]["date"] for f in facts))
+    facts.append(dict(field="trip_rows_verified", value=bool(verified), source="pdf"))
+    return result.model_copy(update={"amount_cents": total if verified else result.amount_cents,
+                                     "extracted_facts": result.extracted_facts + facts})
+
+
 def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], str] | None = None,
-                    ocr_indices: set[int] | None = None, ocr_error: str = "") -> ParseResult | None:
+                    ocr_indices: set[int] | None = None, ocr_error: str = "", requested_role=None) -> ParseResult | None:
     """Classify pages in document order. Return None if every page lacks text."""
     results = []
     has_text = False
     missing = []
     page_count = 0
+    trip_pages = []
     for index, text in enumerate(page_texts):
         page_count = index + 1
         if not text.strip():
@@ -216,7 +304,11 @@ def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], s
         follows_order = bool(results and results[0].role == "detail")
         result = parse_text(text, follows_order=follows_order)
         from_ocr = ocr_indices is not None and index in ocr_indices
-        if layout_text is not None and not from_ocr and (result.role == "invoice" or ("发票" in text and re.search(_TOTAL, text, re.I))):
+        if result.role == "itinerary" or trip_pages:
+            trip_pages.append((index+1, layout_text(index) if layout_text and not from_ocr else text))
+        invoice_projection = result.role == "invoice" or ("发票" in text and
+            (re.search(_TOTAL, text, re.I) or re.search(r"发票号码\s*[:：]?\s*\d{20}(?!\d)", text)))
+        if layout_text is not None and not from_ocr and invoice_projection:
             # Layout can reunite labels with values and put an order title above its billing footer.
             positioned = layout_text(index)
             layout = parse_text(positioned, follows_order=follows_order)
@@ -224,19 +316,29 @@ def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], s
                 results.append(ParseResult(role="invoice"))
                 continue
             if layout.invoice and result.invoice:
-                supplemental = {key: getattr(result, key) for key in ("item_title", "merchant", "remarks")
+                supplemental = {key: getattr(result, key) for key in ("merchant", "remarks")
                            if not getattr(layout, key) and getattr(result, key)}
-                if layout.item_title and result.item_title:
-                    longer = extended_name(layout.item_title, [result.item_title])
-                    if longer != layout.item_title:
-                        supplemental["item_title"] = longer
                 layout = layout.model_copy(update={**supplemental, "extracted_facts": layout.extracted_facts + [
                     fact for fact in result.extracted_facts if fact["field"] in supplemental]})
             if layout.invoice or layout.role == "detail":
                 result = layout
             if result.invoice:
+                natural = _pdf_fields(text)["extracted_facts"]
+                plain_titles = [f for f in natural if f["field"] == "item_title"]
+                titles = [f for f in result.extracted_facts if f["field"] == "item_title"]
+                by_title = {f["value"]: f for f in plain_titles}
+                clean = []
+                for fact in titles:
+                    longer = extended_name(fact["value"], by_title)
+                    clean.append(by_title.get(longer, fact))
+                represented = {f["value"] for f in clean}
+                clean.extend(f for f in plain_titles if f["value"] not in represented and
+                             extended_name(f["value"], represented) == f["value"])
+                if clean:
+                    result = result.model_copy(update={"item_title": clean[0]["value"], "extracted_facts":
+                        [f for f in result.extracted_facts if f["field"] != "item_title"] + clean})
                 result = _invoice_orders(result, _page_orders(text) | _page_orders(positioned))
-        semantic = parse_screenshot(text)
+        semantic = parse_screenshot(text, requested_role=requested_role)
         if (result.role not in ("invoice", "itinerary") and semantic.status == "parsed"
                 and (semantic.role in ("payment", result.role) or result.role == "other")):
             amount = semantic.amount_cents
@@ -252,6 +354,8 @@ def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], s
     if not has_text and not ocr_indices:
         return None
     result = combine_pdf_pages(results)
+    if result.role == "itinerary":
+        result = _trip_table(result, trip_pages, not missing)
     if missing:
         pages = "、".join(map(str, missing))
         warning = f"原 PDF 共 {page_count} 页，第 {pages} 页识别未完整覆盖，请人工核对"
@@ -264,7 +368,7 @@ def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], s
 
 def parse_pdf(data: bytes, *, image_only: Callable[[PdfReader], ParseResult] | None = None,
               ocr_pages: Callable[[PdfReader, set[int]], dict[int, str]] | None = None,
-              ocr_unrecognized: bool = False) -> ParseResult:
+              ocr_unrecognized: bool = False, requested_role=None) -> ParseResult:
     try:
         reader = PdfReader(BytesIO(data))
         if reader.is_encrypted:
@@ -278,7 +382,7 @@ def parse_pdf(data: bytes, *, image_only: Callable[[PdfReader], ParseResult] | N
 
         missing = {i for i, text in enumerate(texts) if not text.strip()}
         if not missing or not ocr_pages:
-            result = parse_pdf_pages(texts, layout_text=layout)
+            result = parse_pdf_pages(texts, layout_text=layout, requested_role=requested_role)
             if result is not None and not (ocr_unrecognized and result.role == "other" and result.status == "unrecognized"):
                 return result
             if not ocr_pages:
@@ -293,6 +397,7 @@ def parse_pdf(data: bytes, *, image_only: Callable[[PdfReader], ParseResult] | N
             error = f"PDF 图像识别失败：{exc}"
         for i in missing:
             texts[i] = recovered.get(i, "")
-        return parse_pdf_pages(texts, layout_text=layout, ocr_indices=missing, ocr_error=error) or ParseResult()
+        return parse_pdf_pages(texts, layout_text=layout, ocr_indices=missing, ocr_error=error,
+                               requested_role=requested_role) or ParseResult()
     except Exception:
         return ParseResult(status="invalid")

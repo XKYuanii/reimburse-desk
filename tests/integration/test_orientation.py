@@ -34,6 +34,90 @@ STRONG = payment(7000, "QA123456").decode()
 WINRT_ROWS = "付 款 成 功\n支 付 金 额 70.00\n支 付 时 间 2026-11-25\n商 户 订 单 号 QA 123456"
 
 
+def test_role_change_repairs_locally_and_reconciles_pending_capture(tmp_path, monkeypatch):
+    ocr = AngleOCR({0:"账单详情\n-12.35"})
+    service = Service(tmp_path, ocr, None)
+    service.initialize()
+    receipt, _ = service.capture_file(png(), "review.png", "role-repair", device_id=None, group_mode="auto")
+    assert service.process_next_job()
+    assert service.items()[0]["confirmed_amount_cents"] == 1235
+    def no_upload(*args):
+        pytest.fail("role review attempted external recognition")
+    monkeypatch.setattr(service, "_enhance_image", no_upload)
+    monkeypatch.setattr(service, "_enhance_text", no_upload)
+    ocr.texts[0] = "交易成功\n订单信息\n申请售后\n实付款 ¥16 明细"
+    r = service.set_role(receipt.sha256, "detail", 0)
+    assert r.manual_role and r.paid_amount_cents is None
+    assert service.items()[0]["confirmed_amount_cents"] is None
+    with pytest.raises(StateConflict):
+        service.set_role(r.sha256, "payment", 0)
+    assert service.process_next_job()
+    with service.db.transaction() as db:
+        saved = source(db,r.sha256)
+        assert saved.amount_cents == 1600 and saved.role == "detail" and saved.valid_paid_amount is None
+    assert service.items()[0]["claim_amount_cents"] == 1600
+
+
+def test_vision_keeps_weak_role_candidate_and_honors_negative_payment(monkeypatch):
+    from backend.core.models import SourceFile, ParseResult
+    from backend.infra.documents import enhance_image
+    from backend.infra.settings import LLMSettings
+    local = SourceFile(sha256="b"*64, original_name="example.png", format="png", role="payment",
+                       role_source="filename", role_review_required=True)
+    config = LLMSettings(enabled=True,base_url="https://example.test",model="example",send_payment_images=True,
+                         send_detail_images=True,send_invoice_images=True)
+    model = ParseResult(role="detail",status="parsed",amount_cents=1640)
+    monkeypatch.setattr(llm_vision,"recognize",lambda *args:model)
+    result = enhance_image(local,local,png(),None,config,None)
+    assert result.vision_candidate.role == "detail" and result.vision_candidate.amount_cents == 1640
+    assert not result.llm_error and result.role_review_required and result.valid_paid_amount is None
+    local = local.model_copy(update={"manual_role":True,"extracted_facts":[
+        dict(field="payment_exception",value="交易方向或状态不符合已支付支出")]})
+    result = enhance_image(local,local,png(),None,config,None)
+    assert result.llm_error and result.role=="payment" and result.amount_cents is None
+    assert set(result.vision_candidate.conflicts)=={"role","payment"}
+
+
+def test_role_reread_discards_stale_writeback(tmp_path, monkeypatch):
+    ocr = AngleOCR({0:"订单详情\n实付款 ¥16 明细"})
+    service = Service(tmp_path, ocr, None)
+    service.initialize()
+    record, _ = service.import_file(png(), "sample.png")
+    service.set_role(record.sha256, "detail")
+    started, resume = Event(), Event()
+    original = ocr.oriented_layout
+    def delayed(*args):
+        started.set()
+        assert resume.wait(4)
+        return original(*args)
+    monkeypatch.setattr(ocr, "oriented_layout", delayed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(service.process_next_job)
+        try:
+            assert started.wait(4)
+            service.set_role(record.sha256, "other")
+        finally:
+            resume.set()
+        assert job.result()
+    assert service.process_next_job()
+    with service.db.transaction() as db:
+        current = source(db, record.sha256)
+        assert current.role == "other" and current.role_version == 2 and current.amount_cents is None
+
+
+def test_local_role_read_preserves_verified_invoice(tmp_path, number):
+    service = Service(tmp_path, AngleOCR({0:"账单详情\n-15.20"}), None)
+    service.initialize()
+    record, _ = service.import_file(png(), "sample.png")
+    invoice = InvoiceRecord(invoice_no=number, amount_cents=1200)
+    service.verify_invoice(record.sha256, invoice)
+    service.set_role(record.sha256, "invoice")
+    assert service.process_next_job()
+    with service.db.transaction() as db:
+        saved = source(db,record.sha256)
+        assert saved.invoice == invoice and saved.manually_verified and saved.amount_cents == 1200
+
+
 def ifd(exif=1, next_page=0):
     return b"II*\0" + struct.pack("<IHHHIII", 8, 1, 274, 3, 1, exif, next_page)
 

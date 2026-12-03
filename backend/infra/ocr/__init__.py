@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Protocol
@@ -85,19 +86,39 @@ class LocalOCR:
             if covered and all(not any("\u4e00" <= c <= "\u9fff" and c != "一" for c in word[4]) for word in covered):
                 words.difference_update(covered)
                 words.add((x, y, w, h, value))
-        ordered = sorted((y + h / 2, x, h, value) for x, y, _, h, value in words)
+        def receipt_row(row):
+            cells = sorted(row)
+            text = " ".join(v for _, _, _, v in cells)
+            # A Chinese recognizer may miss the decimal glyph between adjacent
+            # price boxes. Only repair the value in an explicit settlement cell.
+            if not re.search(r"实付[款价]", "".join(text.split())):
+                return text
+            for i in range(2, len(cells)):
+                x, _, h, fraction = cells[i]
+                left, width, height, whole = cells[i-1]
+                if (cells[i-2][3] in ("¥", "￥") and re.fullmatch(r"\d{1,8}", whole)
+                        and re.fullmatch(r"\d{1,2}", fraction)):
+                    if min(h,height)*0.15 <= x-left-width <= min(h,height)*0.55:
+                        cells[i-1] = (left, width, height, whole + "." + fraction)
+                        cells[i] = (x, 0, h, "")
+                    else:
+                        # Preserve the uncertain boundary for text-only parsers.
+                        cells[i] = (x, 0, h, "| " + fraction)
+            return " ".join(v for _, _, _, v in cells if v)
+
+        ordered = sorted((y + h / 2, x, w, h, value) for x, y, w, h, value in words)
         rows = []
         row = []
         center = height = 0
-        for mid, x, h, value in ordered:
+        for mid, x, w, h, value in ordered:
             if row and abs(mid - center) > max(3, min(height, h) * 0.56):
-                rows.append(" ".join(v for _, v in sorted(row)))
+                rows.append(receipt_row(row))
                 row = []
             if not row:
                 center, height = mid, h
-            row.append((x, value))
+            row.append((x, w, h, value))
         if row:
-            rows.append(" ".join(v for _, v in sorted(row)))
+            rows.append(receipt_row(row))
         return "\n".join(rows)
 
     @staticmethod

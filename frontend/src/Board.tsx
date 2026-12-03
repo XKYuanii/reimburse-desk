@@ -1,8 +1,9 @@
 import { useLayoutEffect, useState, type ReactNode } from 'react'
 import { PayoutReconcileModal } from './components/PayoutReconcileModal'
+import { BundleSuggestions } from './components/BundleSuggestions'
 import { ProgressBadge, useExpenseContextMenu } from './components/ExpenseMenu'
 import { ProgressControl } from './components/ProgressControl'
-import { confirmedClaim, displayClaim, progressNames, amountLabel, mutate, roleNames, type BundleSuggestion, type Transaction, type SourceFile, categoryNames, errorText, issues, money, yuan, type Expense } from './api'
+import { confirmedClaim, displayClaim, progressNames, amountLabel, mutate, type BundleSuggestion, type SourceFile, categoryNames, errorText, issues, money, yuan, type Expense } from './api'
 import { Icon, ListCheck, PaperArt, WorkspaceEmpty } from './ui'
 
 export function Summary({ items }: { items: Expense[] }) {
@@ -23,15 +24,7 @@ export function Summary({ items }: { items: Expense[] }) {
   </section>
 }
 
-function Evidence({ tx, files }: { tx: Transaction; files: SourceFile[] }) {
-  const detail = files.find(f => tx.source_hashes.includes(f.sha256) && f.amount_cents !== null)
-  return <div className="bundle-evidence"><small>{tx.roles.map(r => roleNames[r]).join(' / ')} · {tx.date || '日期未知'}</small>
-    <b>{tx.title}</b>{tx.merchant && <span>{tx.merchant}</span>}
-    <div>{tx.paid_cents !== null && <strong>本笔计入实付 {money(tx.paid_cents)}</strong>}
-      {tx.original_paid_cents !== tx.paid_cents && <span>原凭证实付 {money(tx.original_paid_cents)}</span>}
-      {tx.invoice_cents !== null && <strong>票面 {money(tx.invoice_cents)}</strong>}
-      {tx.paid_cents === null && tx.invoice_cents === null && detail && <strong>明细 {money(detail.amount_cents)}</strong>}</div></div>
-}
+
 
 export function byProgress(items:Expense[], progress:string) {
   return items.filter(i=>progress==='all' || (progress==='legacy' ? i.legacy_sealed : i.progress===progress))
@@ -39,7 +32,8 @@ export function byProgress(items:Expense[], progress:string) {
 export function readyForSubmission(items:Expense[]) {
   return items.filter(i=>i.progress==='unsubmitted' && !i.sealed && i.status.light==='green')
 }
-export function Board({ review, items, files, ids, setSelected, notify, suggestions, refresh, inspect, current, onCurrent, onExport, onDelete }: {
+export function Board({ review, items, files, ids, setSelected, notify, suggestions, analyze, refresh, inspect, current, onCurrent, onExport, onDelete }: {
+  analyze?: () => Promise<string>
   onDelete:(items:Expense[])=>void; review: ReactNode; ids: string[]; setSelected: (ids: string[]) => void
   onCurrent: (id: string) => void
   current?: string; inspect?: (id:string)=>void; onExport:(ids:string[])=>Promise<void>
@@ -48,8 +42,15 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
   const selectedItems = items.filter(i=>ids.includes(i.id))
   const [payout,setPayout] = useState(false)
   const [acting, setActing] = useState(false)
-  const [expanded,setExpanded] = useState(true)
-  const [page, setPage] = useState(0)
+  const [analyzing, setAnalyzing] = useState(false)
+  async function analyzeOnce() {
+    if (!analyze || analyzing) return
+    setAnalyzing(true)
+    try { const notice = await analyze(); if (notice) notify(notice) }
+    catch (e) { notify(errorText(e)); await refresh() }
+    finally { setAnalyzing(false) }
+  }
+
   const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
   const [exporting, setExporting] = useState(false)
@@ -85,19 +86,9 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
     try { await mutate(path, 'POST', body); await refresh(); notify(message) }
     catch (e) { setError(errorText(e)); await refresh() } finally { setActing(false) }
   }
-  const index = Math.min(page, suggestions.length - 1)
-  const card = suggestions[index]
-  return <>{card && <details className="card bundle-card" open={expanded} onToggle={e=>setExpanded(e.currentTarget.open)}><summary>智能归集建议 <small>{suggestions.length}</small></summary>
-    <div className="section-head"><h3>核对交易</h3><div className="actions">
-      <button className="icon-button pager" disabled={index <= 0} aria-label="上一条建议" onClick={() => setPage(index - 1)}><Icon name="back" /></button>
-      <small>{index + 1} / {suggestions.length}</small>
-      <button className="icon-button pager" disabled={index + 1 >= suggestions.length} aria-label="下一条建议" onClick={() => setPage(index + 1)}><Icon name="chevron" /></button></div></div>
-    <div className="bundle-compare">{(card.kind === 'combine'
-      ? [card.left_transactions, card.right_transactions] : [[card.left], [card.right]]).map(side =>
-      <div key={side[0].id}>{side.map(tx => <Evidence key={tx.id} tx={tx} files={files} />)}</div>)}</div>
-    <div className="bundle-foot"><span>{card.kind === 'combine' ? '同日消费，可保留各笔交易并合报' : '疑似同一笔消费，请核对凭证'}</span>
-      <div className="actions"><button className="btn secondary" disabled={acting} onClick={() => void change('/bundle/suggestions/' + card.id + '/reject', '已永久忽略该关联')}>不是同一笔</button>
-      <button className="btn primary" disabled={acting} onClick={() => void change('/bundle/suggestions/' + card.id + '/confirm', '已确认归集')}>{card.kind === 'combine' ? '确认合报' : '确认合并'}</button></div></div></details>}
+  return <>{analyze && <div className="bundle-analyze"><button className="btn secondary" disabled={analyzing}
+    onClick={()=>void analyzeOnce()}><Icon name="spark" size={15}/>{analyzing ? '正在分析…' : '大模型分析未归集事项'}</button></div>}
+    <BundleSuggestions cards={suggestions} files={files} refresh={refresh} notify={notify}/>
     <div className="workbench"><section className="card board-list">
     <div className="section-head"><div className="heading-icon"><Icon name="list" size={19} /><h2>报销事项</h2></div>
       <div className="actions">{ids.length > 1 && <button className="btn secondary" disabled={acting || items.some(i => ids.includes(i.id) && i.sealed)}

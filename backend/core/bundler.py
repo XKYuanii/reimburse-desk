@@ -8,7 +8,9 @@ import json
 import re
 import unicodedata
 
-from .matcher import invoice_index
+from bisect import bisect_left, bisect_right
+from .matcher import (amount, in_invoice_window, invoice_index, merchant_overlap, product_overlap,
+                      reference_pair, same_merchant, trip_matches, trip_invoice, trip_rows)
 from .models import ExpenseItem, SourceFile
 from .product_names import extended_name
 
@@ -133,54 +135,213 @@ def denied(left, right, rejections):
     return bool(rejections) and any(tuple(sorted(pair)) in rejections for pair in product(left, right))
 
 
+def by_role(t, role):
+    return [f for f in t.files if f.role == role]
+
+
+def pair_evidence(left, right):
+    comparable = [(x, y, delta) for x, y in product(left.files, right.files)
+                  if (delta := reference_pair(x, y)) is not None]
+    if not comparable:
+        return None
+    if any(by_role(t, "invoice") and by_role(other, "payment") for t, other in ((left, right), (right, left))):
+        if not any({x.role, y.role} == {"invoice", "payment"} for x, y, _ in comparable):
+            return None
+    # A supporting page can corroborate the seller even if the payment has only a product title.
+    cross = list(product(left.files, right.files))
+    merchant = any(merchant_overlap(x.merchant, y.merchant) for x, y in cross)
+    title = any(product_overlap(x, y) for x, y in cross)
+    minute = any(x.paid_at and y.paid_at and x.paid_at_precision and y.paid_at_precision
+                 and x.paid_at[:16] == y.paid_at[:16] for x, y in cross)
+    invoice = any(f.role == "invoice" for f in (*left.files, *right.files))
+    delta = min(d for _, _, d in comparable)
+    # When a payment is known, its actual debit governs the decision.
+    paid_deltas = [d for x, y, d in comparable if "payment" in (x.role, y.role)]
+    if paid_deltas:
+        delta = min(paid_deltas)
+    evidence = ["整数分同额" if not delta else "实付在优惠容差内"]
+    evidence += [label for hit, label in ((merchant, "商户相符"), (title, "特征品名重叠"), (minute, "付款时间同一分钟")) if hit]
+    missing = []
+    if not title:
+        missing.append("缺少特征品名交叉佐证")
+    if not merchant and (invoice or not minute):
+        missing.append("缺少销方或店铺交叉佐证")
+    return dict(delta_cents=delta, evidence=evidence, missing=missing,
+                verified=not delta and not missing and not any(f.role == "itinerary" for f in (*left.files, *right.files)))
+
+
 def relation(left, right, rejections, *, sealed=False):
-    """Only 'strong' permits an unattended bind. 'combine' keeps both transactions."""
     if sealed or denied(left.hashes, right.hashes, rejections):
         return None
     if left.keys & right.keys:
         return "strong"
+    if any(f.status != "parsed" or f.role_review_required or f.role == "other" for f in (*left.files, *right.files)):
+        return None
     a, b = left.files, right.files
-    comparable = [(x, y, abs((x.event_date - y.event_date).days)) for x, y in product(a, b)
-                  if x.event_date and y.event_date and x.status == y.status == "parsed"
-                  and not x.role_review_required and not y.role_review_required]
-    independent = any(all(any(f.role == role for f in group) for group in (a, b))
-                      for role in ("payment", "invoice", "itinerary"))
-    distinct_orders = all(any(k == "order" for k, _ in tx.keys) for tx in (left, right))
-    if independent or distinct_orders:
-        return "combine" if left.expense_id != right.expense_id and any(d == 0 for _, _, d in comparable) else None
-    for x, y, days in comparable:
-        if days > 3 or x.role == y.role:
-            continue
-        p, ref = (x, y) if x.role == "payment" else (y, x)
-        if p.role == "payment":
-            if p.valid_paid_amount is None or ref.amount_cents is None:
-                continue
-            delta = ref.amount_cents - p.valid_paid_amount
-            if 0 <= delta <= min(100, ref.amount_cents // 20):
-                return "bind"
-        elif x.amount_cents is not None and x.amount_cents == y.amount_cents:
-            return "bind"
-    return None
+    roles = {f.role for f in a} & {f.role for f in b}
+    if roles or all(any(k == "order" for k, _ in t.keys) for t in (left, right)):
+        if "payment" not in roles or left.expense_id == right.expense_id:
+            return None
+        for x, y in product(by_role(left, "payment"), by_role(right, "payment")):
+            if (x.event_date and y.event_date and x.valid_paid_amount is not None and y.valid_paid_amount is not None
+                    and (x.event_date == y.event_date or product_overlap(x, y))
+                    and (not x.merchant or not y.merchant or merchant_overlap(x.merchant, y.merchant)
+                         or product_overlap(x, y))):
+                return "combine"
+        return None
+    return "bind" if pair_evidence(left, right) else None
 
 
 def candidate_pairs(groups, strong_only=False):
-    """Index shared identifiers and nearby dates. Unrelated histories need no pairwise scan."""
-    identifiers, days = defaultdict(set), defaultdict(set)
+    identifiers, days, amounts = defaultdict(set), defaultdict(set), defaultdict(set)
     by_id = {t.id: t for t in groups}
     for t in groups:
         for key in t.keys:
             identifiers[key].add(t.id)
         if not strong_only:
             for f in t.files:
-                if f.event_date:
-                    days[f.event_date.toordinal()].add(t.id)
-    pairs = {pair for ids in identifiers.values() for pair in combinations(sorted(ids), 2)}
-    for day, ids in days.items():
-        near = set().union(*(days.get(day + delta, set()) for delta in range(4)))
-        for a, b in product(ids, near):
-            if a != b:
-                pairs.add(tuple(sorted((a, b))))
+                if f.event_date and f.role == "payment":
+                    days[f.event_date].add(t.id)
+                if (cents := amount(f)) is not None:
+                    amounts[cents].add(t.id)
+    pairs = {pair for ids in (*identifiers.values(), *days.values()) for pair in combinations(sorted(ids), 2)}
+    values = sorted(amounts)
+    for face, ids in amounts.items():
+        for paid in values[bisect_left(values, face - min(100, face // 20)):bisect_right(values, face)]:
+            pairs.update(tuple(sorted((a, b))) for a, b in product(ids, amounts[paid]) if a != b)
     return ((by_id[a], by_id[b]) for a, b in sorted(pairs))
+
+
+def _payment_parts(t):
+    payments = by_role(t, "payment")
+    # Multiple screenshots of one debit can have different merchant/order aliases.
+    if len(list(payment_groups(payments))) != 1 or t.allocations:
+        return None
+    paid, warnings = transaction_payment(t.files, {})
+    if not paid or warnings:
+        return None
+    return next((f for f in payments if f.valid_paid_amount == paid), None)
+
+
+def _subsets(payments, face):
+    """Find candidate subsets using the remaining total to prune impossible branches."""
+    ordered = sorted(payments, key=lambda pair: (-pair[1].valid_paid_amount, pair[0].id))
+    low = face - min(500, face // 20)
+    remaining = [0] * (len(ordered) + 1)
+    for i in reversed(range(len(ordered))):
+        remaining[i] = remaining[i + 1] + ordered[i][1].valid_paid_amount
+    if remaining[0] < low:
+        return
+    # For ordinary invoice amounts a suffix bitset rules out unreachable totals in one lookup.
+    # Large denominations fall back to the same exact traversal with remaining-sum pruning.
+    reachable = None
+    if (face + 1) * len(ordered) <= 64_000_000:
+        mask = (1 << (face + 1)) - 1
+        reachable = [1] * (len(ordered) + 1)
+        for i in reversed(range(len(ordered))):
+            tail = reachable[i + 1]
+            reachable[i] = tail | ((tail << ordered[i][1].valid_paid_amount) & mask)
+    stack = [(0, 0, ())]
+    while stack:
+        i, total, selected = stack.pop()
+        if i == len(ordered):
+            if low <= total <= face and len(selected) >= 2:
+                yield [ordered[j] for j in selected]
+            continue
+        if total + remaining[i] < low:
+            continue
+        if reachable is not None:
+            first = max(0, low - total)
+            width = face - total - first + 1
+            if not (reachable[i] >> first) & ((1 << width) - 1):
+                continue
+        stack.append((i + 1, total, selected))
+        paid = ordered[i][1].valid_paid_amount
+        if total + paid <= face:
+            stack.append((i + 1, total + paid, (*selected, i)))
+
+
+def statement_for(detail, selected):
+    title = detail.item_title or ""
+    rows = [f["value"] for f in detail.extracted_facts
+            if f.get("field") == "statement_row" and isinstance(f.get("value"), dict)]
+    if not rows and not re.search(r"充值明细|消费明细|账单列表|账单明细|交易明细", title):
+        return False
+    if any(same_merchant(detail.merchant, p.merchant) for _, p in selected):
+        return True
+    if detail.merchant:
+        return False
+    dates = {str(p.event_date) for _, p in selected}
+    if rows:
+        return dates <= {r.get("date") for r in rows} and any(
+            (r.get("date"), r.get("amount_cents")) == (str(p.event_date), p.valid_paid_amount)
+            for r in rows for _, p in selected)
+    return str(detail.event_date) in dates and any(product_overlap(detail, p) or
+            ("充值" in title and "充值" in (p.item_title or "")) for _, p in selected)
+
+
+def group_plans(groups, standalone_details=None, include_order_group=None):
+    """Keep payable transactions separate, including partially bound trip originals."""
+    debits = [(t, p) for t in groups if (p := _payment_parts(t))]
+    pools = [(t, p) for t, p in debits if not by_role(t, "invoice") and not by_role(t, "itinerary")]
+    bills = [(t, by_role(t, "invoice")[0]) for t in groups if len(invoice_index(t.files)) == 1]
+    trips = [(t, trip) for t in groups for trip in by_role(t, "itinerary") if trip_rows(trip)]
+    carriers = {row.get("provider") or trip.provider for _, trip in trips for row in trip_rows(trip)}
+    for trip_tx, trip in trips:
+        for invoice_tx, invoice in bills:
+            if not trip_invoice(trip, invoice):
+                continue
+            sellers = {name for name in carriers if name and name in (invoice.merchant or "")}
+            trip_carriers = {r.get("provider") or trip.provider for r in trip_rows(trip)}
+            if sellers and not trip_carriers & sellers:
+                continue
+            anchors = {t.id: t for t in (trip_tx, invoice_tx)}
+            evidence = [f for t in anchors.values() for f in t.files]
+            if len(invoice_index(evidence)) != 1 or sum(f.role == "itinerary" for f in evidence) != 1:
+                continue
+            available = [(t, p) for t, p in debits if t.id in anchors or
+                         (not by_role(t, "invoice") and not by_role(t, "itinerary"))]
+            sequence = trip_matches(trip, [(t.id, p) for t, p in available], carriers)
+            if not sequence or any(by_role(t, "payment") and t.id not in sequence for t in anchors.values()):
+                continue
+            by_id = {t.id: t for t, _ in available}
+            parts = {key: by_id[key] for key in sequence}
+            parts.update(anchors)
+            yield ("trip", list(parts.values()),
+                   dict(rows=[dict(date=r["date"], amount_cents=r["amount_cents"], transaction_id=key)
+                              for r, key in zip(trip_rows(trip), sequence)],
+                        evidence=["行程日期、逐行实付与票面合计相符"], missing=[], delta_cents=0,
+                        paid_cents=trip.amount_cents, invoice_cents=invoice.invoice.amount_cents))
+
+    invoices = [(t, f) for t, f in bills if not by_role(t, "payment") and not by_role(t, "itinerary")]
+    details = [t for t in groups if len(t.files) == 1 and t.files[0].role == "detail" and
+               (standalone_details is None or t.id in standalone_details)]
+    for invoice_tx, invoice in invoices:
+        face = invoice.invoice.amount_cents
+        eligible = [(t, p) for t, p in pools if same_merchant(p.merchant, invoice.merchant)
+                    and in_invoice_window(p.event_date, invoice)]
+        if any(p.valid_paid_amount == face for _, p in eligible):
+            continue
+        eligible = [(t, p) for t, p in eligible if order_numbers(p) and p.valid_paid_amount < face]
+        first_plan = None
+        for selected in _subsets(eligible, face):
+            if any(not same_merchant(x.merchant, y.merchant) or order_numbers(x) & order_numbers(y)
+                   for (_, x), (_, y) in combinations(selected, 2)):
+                continue
+            extra = [t for t in details if any(statement_for(f, selected) for f in t.files)]
+            parts = [*(t for t, _ in selected), invoice_tx, *extra]
+            if include_order_group and not include_order_group(parts):
+                continue
+            if first_plan:
+                first_plan[2]["missing"].append("还有其他订单组合，请核对各笔实付")
+                break
+            total = sum(p.valid_paid_amount for _, p in selected)
+            first_plan = ("multi_order", parts,
+                          dict(evidence=["同一商户、不同订单", "实付合计与票面核对"],
+                               missing=[] if extra or by_role(invoice_tx, "detail") else ["未配套账单明细"],
+                               paid_cents=total, invoice_cents=face, delta_cents=face - total))
+        if first_plan:
+            yield first_plan
 
 
 def transaction_fingerprint(t):

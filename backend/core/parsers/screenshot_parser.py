@@ -15,6 +15,11 @@ _DISCOUNT = r"优惠合计|共优惠|优惠金额|已优惠|合计优惠|红包�
 _NUM = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\.[0-9]{1,2})?"
 _MONEY = rf"[:\s]*[-−]?\s*[¥￥]?\s*[-−]?\s*({_NUM})(?![0-9.,a-zA-Z]|\s+[0-9])"
 _ORDER_TOTAL = re.compile(rf"实付款[: ]*(?:共减[: ]*¥{_NUM} *元? *)?合计[: ]*¥([0-9]{{1,9}}[. ][0-9]{{2}}) *元? *[>›〉]?")
+_SETTLEMENT = re.compile(rf"实付款[: ]*(?:(?:优惠解析[^\d¥*]{{0,5}})?共减[: ]*¥{_NUM}(?: \d{{1,2}})? *)?"
+                         rf"([¥*]) *({_NUM}) *(?:元 *)?明细[ >›〉]*")
+_ITEM_PAID = re.compile(rf"实付价[: ]*¥?({_NUM}(?: \d{{2}})?)(?=$|[^\d.])")
+_HISTORY = re.compile(r"充值账单|充值明细|账单明细|账单列表|交易记录列表|充值记录")
+_WHEN = re.compile(r"(20\d\d[-年/.]\d{1,2}[-月/.]\d{1,2})(?:日\s*|\s+)([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!\d)")
 _ORDER = r"商户单号|商家订单号|商户订单号|订单编号|订单号码?|交易订单号|交易单号|交易号|支付单号|流水号"
 _DATE = r"支付时间|付款时间|交易时间|下单时间|创建时间|订单时间|支付日期|下单日期"
 _MERCHANT = r"收款(?:方|商户|单位)|商户(?:全称|名称)|销售方名称|商家名称|店铺(?:名称|名)"
@@ -47,7 +52,7 @@ _OTHER_FIELD = re.compile(rf"^(?:{_MERCHANT}|{_ITEM}|{_ORDER}|{_DATE}|{_PAID}|{_
 # Item-only layout cues. These must not terminate a debit/status continuation.
 _TITLE_LABEL = re.compile(rf"^(?:{_ITEM}|购买项目|服务名称|消费内容|交易说明|订单商品|商品(?=:|$))[: ]*")
 _BARE_ITEM = re.compile(r"^\s*商\s*品(?=\s|[:：]|$)")
-_ITEM_SUMMARY = re.compile(r"^商品(?:总价|总额|金额|合计|详情|明细|评价)")
+_ITEM_SUMMARY = re.compile(r"^商品(?:费用|总价|总额|金额|合计|详情|明细|评价)")
 _SHOP = re.compile(r"进入店铺|(?:旗舰店|自营店|专卖店|专营店|官方店|企业店|工厂店|小店)(?=\s*[>〉›»]|$)|"
                    r"(?:超市|五金|电子|商行|京东自营|天猫)\s*[>〉›»]$")
 _PRICE = rf"(?:单价[: ]*¥?\s*|¥\s*){_NUM}\s*元?"
@@ -82,6 +87,13 @@ _RIDE = re.compile(r"(?:滴滴|曹操)出行|(?:高德|美团|滴滴|曹操)打�
 _FULFILMENT = re.compile(r"待收货|已签收|查看物流|确认收货|申请售后|再次购买|订单已完成")
 _CARD_END = re.compile(r"^(?:猜你喜欢|为[你您]推荐|商品推荐|你可能还喜欢|相关推荐|售后(?:详情|信息|记录|进度|服务)|申请售后|再次购买)")
 _ORDER_HEADER = re.compile(r"订单详情|商品详情|订单明细|商品明细|订单信息|已购商品")
+
+
+def _receipt_cents(token):
+    try:
+        return parse_cents(token.replace(" ", "."))
+    except ValueError:
+        return None
 
 
 def _service_title(lines, provider):
@@ -160,6 +172,20 @@ def _screenshot_item(text, lines, role, facts, merchant, provider):
         return value, index
 
     for i, line in enumerate(rows):
+        if role == "detail" and line == "商品费用" and i+2 < len(rows):
+            card = re.split(r"实付|[¥￥]|规格[: ]|数量[: ]", rows[i+2], maxsplit=1)[0].strip()
+            if title := candidate(card, labeled=True):
+                return title, title
+        if role == "payment" and (section := re.match(r"^(?:交易详情|订单详情)(?:$|[: ]|查看)", line)):
+            inline = _TITLE_LABEL.sub("", line[section.end():].strip())
+            if line[section.end()-1:section.end()] == ":" and (title := candidate(inline, labeled=True)):
+                return title, title
+            for card in rows[i+1:i+5]:
+                if _OTHER_FIELD.match(card) or re.search(r"账单管理|推荐|地址|常见问题|更多|订单号|物流|收货|银行卡", card):
+                    break
+                card = re.split(r"共\s*\d+\s*件|/\s*个|实付|[¥￥]", card)[0].strip()
+                if title := candidate(card):
+                    return title, title
         if label := _TITLE_LABEL.match(line):
             value = line[label.end():]
             if not value and i + 1 < len(rows):
@@ -262,7 +288,7 @@ def reconcile_debit_reads(original, rereads):
                                        "extracted_facts": [*original.extracted_facts, *evidence]})
 
 
-def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) -> ParseResult:
+def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None, requested_role=None) -> ParseResult:
     if len(text) > 128_000 or any(len(line) > 4096 for line in text.splitlines()):
         return ParseResult(status="limited")
     raw_lines = [line for line in text.splitlines() if line.strip()]
@@ -273,9 +299,24 @@ def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) ->
     order_heading = re.search(r"订单详情|商品详情|订单明细|商品明细|订单信息|申请售后", body)
     bill_heading = re.search(r"账单详情|付款成功|支付成功|交易成功|支付凭证|支付记录|付款记录", body)
     provider = next((p for p in ("滴滴", "曹操", "高德", "美团") if p in body), None)
+    history = _HISTORY.search(body)
+    history_rows = [line for line in lines if history and re.search(rf"¥{_NUM}", line)
+                    and (_WHEN.search(line) or read_date(line) or re.search(r"充值|消费|支出", line))]
+    dated_rows = sum(bool(read_date(line)) for line in lines) if history else 0
+    if history and (len(history_rows) >= 2 or dated_rows >= 2) and not re.search(
+            r"^(?:账单详情|支付成功|付款成功|支付凭证)$", body[:history.start()], re.M):
+        facts = [dict(field="role", value="detail", snippet=history[0], source="screenshot")]
+        for line in history_rows:
+            amount = re.search(rf"¥({_NUM})(?![\d.])", line)
+            if amount and (cents := _receipt_cents(amount[1])) is not None:
+                facts.append(dict(field="statement_row", value={"amount_cents": cents,
+                                  "date": day.isoformat() if (day := read_date(line)) else None}, source="screenshot"))
+        return ParseResult(role="detail", status="parsed", extracted_facts=facts,
+                           item_title="充值明细" if "充值" in history[0] else "消费明细")
     # A completed purchase header in a shopping app also says 交易成功. The order
     # summary and fulfilment controls below it identify an order, not a second debit.
-    shop_order = (re.search(r"订单信息|订单详情|商品详情", body) and re.search(_LIST, body)
+    shop_order = (re.search(r"订单信息|订单详情|商品详情", body)
+                  and re.search(r"实付款|实付价|" + _LIST, body)
                   and re.search(r"申请售后|确认收货|收货信息|查看物流|再次购买", body))
     if shop_order and not re.search(r"账单详情|支付凭证|付款记录", body):
         role = "detail"
@@ -297,6 +338,11 @@ def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) ->
         role = "detail"
     else:
         return ParseResult()
+    if requested_role == "detail" and (detail or _FULFILMENT.search(body) or _HISTORY.search(body)):
+        role = "detail"
+    elif (requested_role == "payment" and bill_heading and not shop_order
+          and re.search(r"(?:账单详情|支付凭证|付款记录)|^[-−]\s*¥?\d+\.\d{1,2}$", body, re.M)):
+        role = "payment"
     fields = {}
     facts = []
 
@@ -318,10 +364,29 @@ def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) ->
     if _DECLARED_UNIT.search(body):
         anomalies.append("金额单位非货币")
 
+    delivery_cart = role == "detail" and "商品费用" in lines
+    unit_prices = {_receipt_cents(match[1]) for row in lines for match in _ITEM_PAID.finditer(row)}
+
     def money(field, pattern, *, heading=False):
         candidates = {}
         supported = set()
         for i, line in enumerate(lines):
+            if field == "paid_amount_cents" and delivery_cart:
+                # Text adapters may already have projected adjacent word boxes onto one row.
+                delivery = re.fullmatch(r"实付款[: ]*¥(\d{1,8}) (\d) *[>〉]?", line)
+                if delivery and re.search(r"\d \d(?:\s*[>〉])?\s*$", raw_lines[i]):
+                    line = "实付款¥" + delivery[1] + "." + delivery[2]
+            if field == "paid_amount_cents" and role == "detail" and (settled := _SETTLEMENT.fullmatch(line)):
+                amount = _receipt_cents(settled[2])
+                if _noncurrency_unit(lines, i):
+                    anomalies.append("金额单位非货币")
+                elif amount is None or (settled[1] == "*" and amount not in unit_prices):
+                    anomalies.append("实付数字格式不完整")
+                else:
+                    candidates[amount] = raw_lines[i]
+                    if cited_lines is None or cited_lines.get(field) == i:
+                        supported.add(amount)
+                continue
             if field == "paid_amount_cents" and role == "detail" and (total := _ORDER_TOTAL.fullmatch(line)):
                 if _noncurrency_unit(lines, i):
                     anomalies.append("金额单位非货币")
@@ -335,6 +400,10 @@ def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) ->
                     re.sub(r"(?:优惠后|折后)实付|实付款?\(优惠后\)", "实付", line)):
                 continue
             for label in re.finditer(pattern, line):
+                if field == "paid_amount_cents" and role == "detail" and (
+                    line[label.end():].startswith("价") or (delivery_cart and label.start() > 0)
+                ):
+                    continue
                 tail = line[label.end():].strip(": ")
                 value_index = i
                 if field == "paid_amount_cents":
@@ -414,6 +483,14 @@ def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) ->
             break
     if "event_date" not in fields and (day := read_date(body)):
         record("event_date", day.isoformat(), day.isoformat())
+    for key, pattern in (("paid_at", r"支付时间|付款时间"), ("ordered_at", r"下单时间|订单时间|创建时间")):
+        for candidate, label in labeled(pattern):
+            stamp = _WHEN.match(candidate)
+            if stamp and (day := read_date(stamp[1])):
+                clock = f"{int(stamp[2]):02}:{stamp[3]}" + (":" + stamp[4] if stamp[4] else "")
+                record(key, day.isoformat() + "T" + clock, label + " " + clock)
+                fields[key + "_precision"] = "second" if stamp[4] else "minute"
+                break
     for candidate, label in labeled(_ORDER):
         candidate = re.sub(r"(?<=\d)\s+(?=\d)", "", candidate.partition("复制")[0])
         token = re.match(r"([A-Za-z0-9][A-Za-z0-9-]{5,63})(?![A-Za-z0-9-])", candidate)
@@ -421,10 +498,20 @@ def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None) ->
             fields.setdefault("order_no", token[1])
             facts.append(dict(field="order_no", value=token[1], snippet=label + " " + token[1], source="screenshot"))
     for candidate, label in labeled(_MERCHANT):
-        value = re.split(r"复制|查看详情|进入店铺|[¥￥]|" + _PAID + "|" + _ORDER, candidate)[0].strip()
+        value = re.sub(r"^(?:全称|名称)[: ]*", "", re.split(r"复制|查看详情|进入店铺|[¥￥]|" + _PAID + "|" + _ORDER, candidate)[0].strip())
         if value and re.search(r"[\u3400-\u9fffA-Za-z]", value) and not re.search(_DATE + "|" + _LIST, value):
             record("merchant", value[:100], label + " " + value)
             break
+    if "merchant" not in fields:
+        if role == "detail" and "商品费用" in lines:
+            i = lines.index("商品费用") + 1
+        elif role == "payment" and bill_heading:
+            i = next((n+1 for n, row in enumerate(lines) if "账单详情" in row), len(lines))
+        else:
+            i = len(lines)
+        if i < len(lines) and (shop := re.match(r"(.{2,50}?(?:超市|商店|专营店|旗舰店)(?:\s*\([^()\n]{1,16}\))?)", lines[i])):
+            if not any(pattern.search(shop[1]) for _, pattern in _PRIVATE):
+                record("merchant", shop[1], shop[1])
     if "merchant" not in fields:
         for line in lines:
             if match := re.fullmatch(r"(.{2,48}?(?:有限公司|旗舰店|专营店|专卖店|自营店))(?:\s*[>〉›].*)?", line):

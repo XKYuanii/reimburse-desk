@@ -47,15 +47,45 @@ def test_ambiguous_equal_amount_discount_window_and_permanent_block():
     invoice = material("invoice", "bill", invoice=InvoiceRecord(invoice_no="0"*20, amount_cents=7000))
     assert relation(tx(p),tx(q),set()) == "combine"
     assert relation(tx(p),tx(invoice),set()) == "bind"
-    discounted = p.model_copy(update={"paid_amount_cents":6990, "event_date": DAY+timedelta(days=3)})
+    discounted = p.model_copy(update={"paid_amount_cents":6990, "event_date": DAY-timedelta(days=180)})
     assert relation(tx(discounted),tx(invoice),set()) == "bind"
-    assert relation(tx(discounted.model_copy(update={"event_date":DAY+timedelta(days=4)})),tx(invoice),set()) is None
+    for offset in (-181, 1):
+        outside = discounted.model_copy(update={"event_date": DAY+timedelta(days=offset)})
+        assert relation(tx(outside),tx(invoice),set()) is None
     p = p.model_copy(update={"order_no":"ORD001"})
     detail = material("detail", "detail", order_no="ORD001", item_title="合成配件")
     block = {tuple(sorted((p.sha256, detail.sha256)))}
     assert relation(tx(p),tx(detail),block) is None
     assert relation(tx(p),tx(detail),set(),sealed=True) is None
     assert draft_title([p,detail]) == draft_title([detail,p]) == "合成配件"
+
+
+def test_generic_titles_and_missing_seller_never_verify_an_amount_only_pair():
+    from backend.core.bundler import pair_evidence
+    p = material("payment", "sample", paid_amount_cents=7000, merchant="合成商户", item_title="技术服务费")
+    inv = material("invoice", "bill", invoice=InvoiceRecord(invoice_no="5"*20, amount_cents=7000),
+                   merchant=p.merchant, item_title="技术服务费")
+    for title in ("百货", "车费", "充值明细", "技术服务费", "商品", "网约车行程"):
+        assert not pair_evidence(tx(p.model_copy(update={"item_title":title})),
+                                 tx(inv.model_copy(update={"item_title":title})))["verified"]
+    p = p.model_copy(update={"item_title":"合成六角支架"})
+    assert not pair_evidence(tx(p), tx(inv.model_copy(update={"merchant":None, "item_title":p.item_title})))["verified"]
+
+
+def test_ride_reconciliation_uses_each_payment_once_and_checks_the_actual_carrier():
+    from backend.core.matcher import trip_matches
+    row = {"date":str(DAY), "amount_cents":1500, "provider":"合成承运"}
+    facts = [{"field":"trip_row", "row":i, "value":row} for i in (1,2)]
+    facts.append({"field":"trip_rows_verified", "value":True})
+    trip = material("itinerary", "trip", cents=3000, extracted_facts=facts)
+    pay = material("payment", "one", 1500, paid_amount_cents=1500, provider="合成平台", item_title="合成承运车费")
+    assert trip_matches(trip, [("a", pay)]) == []
+    assert trip_matches(trip, [("a", pay),("b", pay)]) == []
+    second = pay.model_copy(update={"sha256":sha256(b"another").hexdigest()})
+    assert trip_matches(trip, [("a", pay),("b", second)]) == ["a","b"]
+    other = second.model_copy(update={"provider":"合成承运","item_title":"别家承运车费"})
+    assert trip_matches(trip, [("a", pay),("b", other)], {"合成承运","别家承运"}) == []
+    assert trip_matches(trip, [("a",pay),("b",pay),("c",pay)]) == []
 
 
 def test_payment_exceptions_and_conflicts_apply_per_transaction():

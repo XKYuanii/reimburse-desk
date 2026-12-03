@@ -66,6 +66,119 @@ def test_shuffled_uploads_group_once(api, xml, order):
     assert not get(api, "/bundle/suggestions")
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_queue_drains_before_uniqueness_decision(tmp_path, xml, reverse):
+    from backend.infra.service import Service
+    from conftest import FakeOCR
+    service = Service(tmp_path, FakeOCR(), None)
+    service.initialize()
+    p = payment(7000, "TESTOPEN01") + "\n商户全称：合成商户\n商品名称：合成精密支架".encode()
+    def invoice(number, title, seller):
+        fields = f"<SellerName>{seller}</SellerName><ItemName>{title}</ItemName></EInvoiceData>"
+        return xml("70.00", number).replace(b"</EInvoiceData>", fields.encode())
+    blobs = [("pay.png", p), ("a.xml", invoice("5"*20, "合成精密支架", "合成商户")),
+             ("b.xml", invoice("6"*20, "百货", "别家商户"))]
+    if reverse:
+        blobs.reverse()
+    for n, (name, data) in enumerate(blobs):
+        service.capture_file(data, name, f"batch-{n}", device_id=None, group_mode="auto")
+    assert service.process_next_job() and service.process_next_job()
+    assert len(service.items()) == 2
+    assert service.process_next_job()
+    assert len(service.items()) == 3
+    choices = service.suggestions()
+    assert len(choices) == 2 and all(c["kind"] == "bind" and "存在其他候选" in c["missing"] for c in choices)
+
+
+def test_multi_order_stale_and_actual_claim(api, xml):
+    vendor = "合成实验用品供应"
+    pays = [payment(cents, f"SYNTHETIC{n:04d}") + ("\n商户全称：" + vendor).encode()
+            for n, cents in enumerate((3000, 3000, 990))]
+    for data in pays:
+        upload(api, "payment.png", data)
+    statement = "充值明细\n2026-11-25 充值 ¥30.00\n2026-11-25 充值 ¥9.90".encode()
+    upload(api, "statement.png", statement)
+    invoice = xml().replace(b"</EInvoiceData>", ("<SellerName>"+vendor+"有限公司</SellerName></EInvoiceData>").encode())
+    upload(api, "invoice.xml", invoice)
+    card, = get(api, "/bundle/suggestions")
+    assert card["kind"] == "multi_order" and len(card["members"]) == 5
+    assert (card["paid_cents"], card["invoice_cents"], card["delta_cents"]) == (6990, 7000, 10)
+    owner = card["members"][1]["expense_id"]
+    change(api, "/expenses/"+owner, {"title":"已核对的合成订单"}, "PATCH")
+    change(api, "/bundle/suggestions/"+card["id"]+"/confirm", status=409)
+    fresh, = get(api, "/bundle/suggestions")
+    assert fresh["id"] != card["id"]
+    item = get(api, "/expenses/"+decide(api, fresh, "confirm")["expense_id"])
+    assert item["status"]["light"] == "green" and not item["payment_warning"]
+    assert item["claim_amount_cents"] == item["confirmed_amount_cents"] == 6990
+    assert sorted(t["paid_cents"] for t in item["transactions"]) == [990, 3000, 3000]
+    assert sum(t["invoice_cents"] or 0 for t in item["transactions"]) == 7000
+    with ZipFile(BytesIO(api.request("GET","/api/export").data)) as archive:
+        assert list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)[-1][1] == 69.90
+        assert {sha256(archive.read(n)).digest() for n in archive.namelist() if n.endswith((".xml", ".png"))} == {
+            sha256(data).digest() for data in [*pays, statement, invoice]}
+
+
+def test_ambiguous_multi_order_shows_one_option_and_remembers_the_declined_members(api, xml):
+    for i in range(3):
+        upload(api, "payment.png", payment(3500, f"SYNTHA00{i}") + "\n商户全称：合成供应商".encode())
+    invoice = xml().replace(b"</EInvoiceData>", "<SellerName>合成供应商</SellerName></EInvoiceData>".encode())
+    upload(api, "invoice.xml", invoice)
+    declined = set()
+    for remaining in (3, 2, 1):
+        groups = [c for c in get(api, "/bundle/suggestions") if c["kind"] == "multi_order"]
+        card, = groups
+        assert ("还有其他订单组合，请核对各笔实付" in card["missing"]) == (remaining > 1)
+        assert card["id"] not in declined
+        declined.add(card["id"])
+        decide(api, card, "reject")
+    assert not any(c["kind"] == "multi_order" for c in get(api, "/bundle/suggestions"))
+
+
+def test_declined_group_stays_declined_after_duplicate_capture(api, xml):
+    for i in (0, 1):
+        upload(api, "pay.png", payment(3500, f"SYNTH000{i}") + "\n商户全称：合成供应商".encode())
+    invoice = xml().replace(b"</EInvoiceData>", "<SellerName>合成供应商</SellerName></EInvoiceData>".encode())
+    upload(api, "bill.xml", invoice)
+    card, = get(api, "/bundle/suggestions")
+    assert card["kind"] == "multi_order"
+    decide(api, card, "reject")
+    upload(api, "same.xml", invoice)
+    assert all(c["kind"] != "multi_order" for c in get(api, "/bundle/suggestions"))
+    change(api, "/bundle/suggestions/"+card["id"]+"/confirm", status=409)
+
+
+@pytest.mark.parametrize("cents", [[1330,1280,1130], [1099]])
+def test_trip_group_confirmation_and_duplicate_pdf(api, pdf, xml, cents):
+    total = sum(cents)
+    order = "TRIP0000" if len(cents) == 1 else None
+    lines = ["滴滴行程单", "行程期间：2026-11-25 至 2026-11-25", f"共{len(cents)}笔行程 合计{total/100:.2f}元"]
+    pos = [(20, 300), (20, 280), (20, 260)]
+    if order:
+        lines.append("订单号："+order)
+        pos.append((20,245))
+    for i, row in enumerate([["序号", "上车时间", "金额"],
+                             *[[str(i+1), "11-25 06:00", f"{v/100:.2f}"] for i,v in enumerate(cents)]]):
+        lines.extend(row)
+        pos.extend((x, 230-20*i) for x in (20,110,310))
+    trip = pdf(lines, positions=pos)
+    upload(api, "trip.pdf", trip)
+    upload(api, "duplicate.pdf", trip)
+    upload(api, "ride.xml", bill(xml,total,"7"*20,order).replace(
+        b"</EInvoiceData>", "<ItemName>客运服务费</ItemName></EInvoiceData>".encode()))
+    for n, value in enumerate(reversed(cents)):
+        upload(api,"pay.png",payment(value,f"TRIP000{n}") + "\n商品名称：滴滴出行车费".encode())
+    card, = get(api,"/bundle/suggestions")
+    assert card["kind"] == "trip" and [r["amount_cents"] for r in card["rows"]] == cents
+    assert all(item["status"]["light"] == "red" for item in get(api))
+    owner = decide(api,card,"confirm")["expense_id"]
+    item = get(api, "/expenses/"+owner)
+    assert len(item["attachments"]) == len(cents)+2 and len(item["transactions"]) == len(cents)
+    assert item["confirmed_amount_cents"] == total and item["status"]["light"] == "green"
+    assert not get(api, "/bundle/suggestions")
+    change(api, "/bundle/suggestions/"+card["id"]+"/confirm", status=409)
+
+
 def test_decision_merge_split_seal_and_export(api, xml):
     upload(api, "receipt.png", payment(6990))
     upload(api, "invoice.xml", bill(xml, 7000, "0"*19+"3"))

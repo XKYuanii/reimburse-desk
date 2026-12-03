@@ -1,7 +1,8 @@
+import { RoleSelect } from './components/RoleSelect'
 import { useEffect, useState } from 'react'
 import { ProgressControl } from './components/ProgressControl'
 import { canPreview, displayClaim, amountLabel, attachmentPath, categoryNames, errorText, expensePath, request, type Copy, get, issues, money, mutate, roleNames, type Expense, type SourceFile } from './api'
-import { FileInfo, InvoiceReview, RoleSelect, RecognitionNotes } from './materials'
+import { FileInfo, InvoiceReview, RecognitionNotes } from './materials'
 import { Icon, Modal, OpenPreviewFile, OriginalPreview, Status } from './ui'
 import { ItineraryEditor } from './ItineraryEditor'
 

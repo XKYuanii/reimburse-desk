@@ -6,6 +6,50 @@ from backend.core.parsers.pdf_parser import parse_text
 from backend.core.parsers.xml_parser import parse_xml
 
 
+def test_cart_settlement_requires_its_own_total_and_currency_evidence():
+    cart = "交易成功\n订单信息\n查看物流\n实付价 ¥ 18 65 价格明细\n"
+    def read(total):
+        r = parse_screenshot(cart + total)
+        assert r.role == "detail"
+        return r.paid_amount_cents
+    assert read("实付款 优惠解析 共减 ¥ 4 ¥ 32 明细") == 3200
+    assert read("实付款 ¥ 32 明细") == 3200
+    assert read("实付款 共减 ¥ 4 *18.65 明细") == 1865
+    assert read("实付款 共减 ¥ 4 *19.65 明细") is None
+    assert read("实付款 ¥ 32 明细\n付款金额 ¥34") is None
+    for suffix in ("退款成功", "单位：积分", "币种 USD"):
+        assert read("实付款 ¥ 32 明细\n"+suffix) is None
+    assert read("") is None
+
+
+def test_bill_product_card_and_typed_timestamps():
+    text = ("账单详情\n-18.65\n支付时间 2025-02-06 08:21:34\n创建时间 2025-02-06 08:21\n"
+            "收款商户 全称：合成商店\n交易详情\n3\n便携测试支架\n账单管理\n其他说明")
+    r = parse_screenshot(text)
+    assert (r.role,r.paid_amount_cents,r.item_title,r.order_no,r.merchant) == ("payment",1865,"便携测试支架",None,"合成商店")
+    assert (r.paid_at,r.paid_at_precision) == ("2025-02-06T08:21:34","second")
+    assert (r.ordered_at,r.ordered_at_precision,str(r.event_date)) == ("2025-02-06T08:21","minute","2025-02-06")
+    assert parse_screenshot(text.replace("便携测试支架","账单管理\n私有栏目")).item_title is None
+
+
+def test_delivery_cart_uses_only_adjacent_boxes_for_final_price():
+    from backend.infra.ocr import LocalOCR
+    def read(x):
+        boxes = f"0\t0\t45\t20\t实付款\n100\t0\t10\t20\t¥\n115\t0\t21\t20\t24\n{x}\t0\t11\t20\t6"
+        return parse_screenshot("订单已完成\n商品费用\n合成超市 (测试店)\n折叠式显示器 实付¥18.6\n"
+                                "规格:小号\n打包费¥1\n" + LocalOCR._rows(boxes) + "\n.")
+    r = read(141)
+    assert (r.role,r.amount_cents,r.event_date,r.item_title) == ("detail",2460,None,"折叠式显示器")
+    assert r.merchant.startswith("合成超市")
+    assert read(200).amount_cents is None
+
+
+def test_multi_order_history_is_supporting_evidence_only():
+    r = parse_screenshot("充值账单\n支付方式 创建时间\n充值 ¥16 2025-02-04 08:15\n充值 ¥16 2025-02-05 09:18")
+    assert r.role == "detail" and r.amount_cents is r.paid_amount_cents is r.event_date is None
+    assert [f["value"]["amount_cents"] for f in r.extracted_facts if f["field"]=="statement_row"] == [1600,1600]
+
+
 @pytest.mark.parametrize("heading, paid, role", [
     ("微信支付\n账单详情", "-69.90", "payment"),
     ("支付宝\n付款成功", "付款金额：￥69.90", "payment"),

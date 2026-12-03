@@ -34,6 +34,7 @@ from backend.core.parsers.pdf_parser import parse_pdf
 from backend.core.product_names import extended_name, needs_product_name
 from backend.core.matcher import candidates, completeness, content_hash, invoice_index, matches
 from backend.core.models import (
+    PAYMENT_BLOCKERS,
     BatchDelete,
     Category,
     ExpenseAttachment,
@@ -50,6 +51,7 @@ from backend.core.models import (
 
 from backend.core.bundler import denied, draft_title, expense_draft_title, lock_evidence, order_numbers, reconcile_expense, duplicate_payment_warnings
 from . import bundles
+from .bundle_assist import Candidates, fingerprint
 from .bundles import StateConflict
 from .backup import active_workspace
 from .db import Database, MissingRecord, SCHEMA_VERSION, expense, source, source_from_row, sources
@@ -66,6 +68,7 @@ _CAPTURE_ID = TypeAdapter(CaptureId)
 _DEVICE_NAME = TypeAdapter(DeviceName)
 _MISSING_TITLE_PNG = "HEIC/HEIF 材料补识别商品名需要 PNG 副本，请到手机采集页补传识别 PNG"
 _ORIENTATION_RETAINED = "新方向未能识别出有效内容，已保留原识别结果"
+_LOCAL_REPAIR_VERSION = 1
 
 
 def _utc_now() -> str:
@@ -93,6 +96,8 @@ class Service:
         self._review_locks_guard = Lock()
         self.db = Database(root / "reimburse.sqlite3")
         self.text_assistant = TextAssistant(self.db, llm_transport)
+        self._assist_plans = {}
+        self._assist_endpoint = None
         self.store = FileStore(root)
         self.ocr = ocr
         self.font_path = font_path
@@ -148,7 +153,7 @@ class Service:
                                SELECT ?, 'queued', ?, ? WHERE NOT EXISTS
                                (SELECT 1 FROM recognition_jobs WHERE sha256=? AND status IN ('queued','running'))""",
                                (record.sha256, now, now, record.sha256))
-            if version < 10:
+            if version < 17:
                 self._reconcile(db)
             self._recalculate_all(db)
             if version < SCHEMA_VERSION:
@@ -270,11 +275,12 @@ class Service:
         return saved, bool(inserted)
 
     @classmethod
-    def _save_source(cls, db, record):
+    def _save_source(cls, db, record, *, reconcile=True):
         db.execute("UPDATE sources SET role=?, parse_json=? WHERE sha256=?",
                    (record.role, record.model_dump_json(), record.sha256))
-        cls._reconcile(db)
-        cls._recalculate_all(db)
+        if reconcile:
+            cls._reconcile(db)
+            cls._recalculate_all(db)
 
     @staticmethod
     def _with_direction(merged, detected, previous):
@@ -282,6 +288,7 @@ class Service:
         version = previous.rotation_version if previous else 0
         automatic = previous.auto_rotation if previous else 0
         return merged.model_copy(update={"rotation": detected.rotation, "rotation_source": detected.rotation_source,
+                                         "role_version": previous.role_version if previous else merged.role_version,
                                          "auto_rotation": detected.rotation if detected.rotation_source == "auto" else automatic,
                                          "rotation_version": version + int(detected.rotation != previous_angle)})
 
@@ -290,8 +297,10 @@ class Service:
     @staticmethod
     def _reconcile(db):
         while True:
-            for _, _, a, b, _ in bundles.proposals(db, strong_only=True):
-                if bundles.bind(db, a, b, automatic=True):
+            for proposal in bundles.proposals(db, automatic=True):
+                if bundles.bind(db, *proposal.parts, automatic=True):
+                    db.executemany("INSERT OR IGNORE INTO auto_bundle_members VALUES (?)",
+                                   [(h,) for t in proposal.parts for h in t.hashes])
                     break
             else:
                 return
@@ -401,7 +410,7 @@ class Service:
                 current = self._editable_material(db, digest)
                 self.check_direction(current, change.expected_rotation_version)
                 record = current.model_copy(update={"rotation": angle, "rotation_source": change.mode,
-                                                    "auto_rotation": automatic,
+                                                    "auto_rotation": automatic, "local_repair_version": 0,
                                                     "rotation_version": current.rotation_version + 1})
                 db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (record.model_dump_json(), digest))
             return self._orientation_status(record, info, mime, False)
@@ -450,19 +459,63 @@ class Service:
                        (digest, current.rotation_version, notice if notice == _ORIENTATION_RETAINED else None, now, now))
             return {"notice": notice}
 
-    def set_role(self, digest: str, role: Role):
+    def set_role(self, digest: str, role: Role, expected_version=None):
         with self._review_lock(digest), self._copy_change() as db:
-            record = self._editable_material(db, digest).model_copy(update={"role": role, "role_review_required": False, "manual_role": True})
+            current = self._editable_material(db, digest)
+            if expected_version is not None and expected_version != current.role_version:
+                raise StateConflict("材料角色已更新，请刷新后重试")
+            changes = dict(role=role, role_review_required=False, manual_role=True, role_source=None,
+                           role_version=current.role_version+1, local_repair_version=0)
+            if role != current.role:
+                keep_warnings = [f for f in current.extracted_facts if f.get("field") == "payment_exception"
+                                 and f.get("value") in PAYMENT_BLOCKERS]
+                changes.update(amount_cents=None, paid_amount_cents=None, list_amount_cents=None,
+                               discount_amount_cents=None, remarks=None, order_no=None, event_date=None,
+                               paid_at=None, paid_at_precision=None, ordered_at=None, ordered_at_precision=None,
+                               extracted_facts=keep_warnings if role in ("payment","detail") else [],
+                               item_title=None, merchant=None, provider=None,
+                               status="unrecognized", text_llm_notice=None)
+                if not current.manually_verified:
+                    changes["invoice"] = None
+                elif role == "invoice" and current.invoice:
+                    changes.update(status="parsed", amount_cents=current.invoice.amount_cents, event_date=current.invoice.issue_date)
+            candidate = current.vision_candidate
+            if candidate and candidate.weak_role:
+                changes.update(vision_candidate=None, llm_error=None)
+                if candidate.role == role and role in ("detail", "payment") and current.amount_cents is None:
+                    changes.update(amount_cents=candidate.amount_cents, event_date=current.event_date or candidate.event_date)
+                    changes["extracted_facts"] = [*changes.get("extracted_facts", current.extracted_facts),
+                        dict(field="amount_cents", value=candidate.amount_cents, source="vision")]
+            elif not candidate:
+                # Old releases stored only this role/field conflict as a string.
+                if current.llm_error == "大模型结果与本地材料不一致，请人工核对":
+                    changes["llm_error"] = None
+            record = current.model_copy(update=changes)
             self._save_source(db, record)
             if role != "itinerary":
                 db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (digest,))
-            return record
+            now = _utc_now()
+            # A pending import must read the newly confirmed role locally too.
+            db.execute("""UPDATE recognition_jobs SET local_repair=1, text_role_check=0
+                       WHERE sha256=? AND status='queued' AND NOT title_only AND orientation_version IS NULL""", (digest,))
+            # A running capture cannot write across the role change. Keep its input for the local retry.
+            running = db.execute("""SELECT capture_id, ocr_copy_hash FROM recognition_jobs
+                                 WHERE sha256=? AND status='running' AND capture_id IS NOT NULL""", (digest,)).fetchone()
+            capture_id, ocr_copy_hash = running or (None, None)
+            db.execute("""INSERT INTO recognition_jobs(sha256,local_repair,capture_id,ocr_copy_hash,status,created_at,updated_at)
+                       SELECT ?,1,?,?,'queued',?,? WHERE NOT EXISTS (SELECT 1 FROM recognition_jobs
+                       WHERE sha256=? AND local_repair=1 AND status='queued')""", (digest,capture_id,ocr_copy_hash,now,now,digest))
+        if self._wake:
+            self._wake()
+        return record
 
     def verify_invoice(self, digest: str, invoice: InvoiceRecord):
         with self._review_lock(digest), self._copy_change() as db:
-            record = self._editable_material(db, digest).model_copy(update={
+            current = self._editable_material(db, digest)
+            record = current.model_copy(update={
                 "role": "invoice", "status": "parsed", "invoice": invoice, "amount_cents": invoice.amount_cents,
-                "event_date": invoice.issue_date, "manually_verified": True, "role_review_required": False})
+                "event_date": invoice.issue_date, "manually_verified": True, "role_review_required": False,
+                "role_version": current.role_version+1, "vision_candidate": None, "llm_error": None})
             self._save_source(db, record)
             db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (digest,))
             return record
@@ -517,6 +570,7 @@ class Service:
             return
         self._reconcile(db)
         self._recalculate_all(db)
+        return True
 
     def create(self, fields: ExpenseFields):
         item = ExpenseItem(**fields.model_dump(), id=uuid4().hex, manual_amount_cents=fields.claim_amount_cents,
@@ -722,9 +776,11 @@ class Service:
         groups = defaultdict(list)
         transactions = bundles.transactions(db)
         warnings = duplicate_payment_warnings(transactions)
+        auto_members = {r[0] for r in db.execute("SELECT sha256 FROM auto_bundle_members")}
         for t in transactions:
             if item_id is None or item_id == t.expense_id:
-                groups[t.expense_id].append(t.summary(warnings.get(t.id)))
+                groups[t.expense_id].append(dict(**t.summary(warnings.get(t.id)),
+                                                 auto_bound_hashes=sorted(auto_members & t.hashes)))
         for item in items:
             if item.auto_created:
                 linked[item.id].sort(key=lambda f: f.source.sha256)
@@ -733,10 +789,15 @@ class Service:
     def items(self, item_id=None):
         with self.db.transaction() as db:
             all_sources, entries = self._graph(db, item_id)
+            covered = defaultdict(set)
+            for owner, _, digest in bundles.covered_payments(db):
+                covered[owner].add(digest)
         conflicts = {n for n, record in invoice_index(all_sources).items() if record["conflict"]}
         return [dict(**e.item.model_dump(), transactions=e.transactions,
                      excel_project=project_expense(e, 1)[1], status=completeness(e.item, [f.source for f in e.files], conflicts,
-                         {f.source.sha256 for f in e.files if f.copy}),
+                         {f.source.sha256 for f in e.files if f.copy},
+                         trip_confirmed=bool(covered[e.item.id]) and
+                         all(f.source.sha256 in covered[e.item.id] for f in e.files if f.source.role == "payment")),
                      attachments=[dict(**f.link.model_dump(), derived=f.copy) for f in e.files]) for e in entries]
 
     def legacy_detail(self, item_id):
@@ -750,19 +811,87 @@ class Service:
 
     def suggestions(self):
         with self.db.transaction() as db:
-            return [bundles.card(*proposal) for proposal in bundles.proposals(db)]
+            return [proposal.card() for proposal in bundles.proposals(db)]
+
+    def _current_assist_plans(self, candidates, config):
+        if not (config.enabled and config.bundle_assist_enabled and self._assist_endpoint == (config.base_url, config.model)):
+            return []
+        plans = []
+        for key, spec in self._assist_plans.items():
+            plan = candidates.proposal(*spec)
+            if plan and plan.key == key:
+                plans.append(plan)
+        return plans
+
+    def assist_state(self):
+        with self.settings.lock:
+            config = self.settings.load().text_llm
+            if not (config.enabled and config.bundle_assist_enabled):
+                return {"available": False, "suggestions": []}
+            with self.db.transaction() as db:
+                candidates = Candidates.read(db)
+                return {"available": len(candidates.transactions) >= 2,
+                        "suggestions": [p.card() for p in self._current_assist_plans(candidates, config)]}
+
+    def analyze_bundles(self):
+        config = self.settings.load().text_llm
+        if not (config.enabled and config.bundle_assist_enabled and config.base_url.startswith("https://") and config.model.strip()):
+            raise ValueError("请先启用纯文本字段整理和大模型辅助归集，并配置公网 HTTPS 端点与模型名称")
+        with self.db.transaction() as db:
+            candidates = Candidates.read(db)
+        if len(candidates.transactions) < 2:
+            return {"suggestions": [], "notice": "没有可以分析的未归集事项"}
+        aliases, projection = candidates.projection()
+        digest = fingerprint((projection, list(candidates.versions.items())))
+
+        @contextmanager
+        def authorize():
+            with self.settings.lock:
+                if self.settings.load().text_llm != config:
+                    raise llm_vision.VisionCancelled("纯文本归集设置已变更，请重新分析")
+                yield
+
+        def check_snapshot(db):
+            if Candidates.read(db).versions != candidates.versions:
+                raise StateConflict("未归集事项已变更，请重新分析")
+
+        groups = self.text_assistant.analyze_bundles(config, authorize, check_snapshot, digest, projection,
+                                                     lambda reply: candidates.validate(reply, aliases))
+        cards, specs = [], {}
+        with authorize(), self.db.transaction() as db:
+            check_snapshot(db)
+            for group in groups:
+                spec = group["kind"], [aliases[i] for i in group["ids"]], group["reason"]
+                proposal = candidates.proposal(*spec)
+                cards.append(proposal.card())
+                specs[proposal.key] = spec
+            self._assist_plans = specs
+            self._assist_endpoint = config.base_url, config.model
+        return {"suggestions": cards, "notice": "" if cards else "本次分析未发现可确认的归集建议"}
 
     def decide(self, key, accept):
-        with self._copy_change() as db:
-            for current_key, kind, a, b, _ in bundles.proposals(db):
-                if current_key == key:
-                    break
+        with self.settings.lock, self._copy_change() as db:
+            if key in self._assist_plans:
+                plans = self._current_assist_plans(Candidates.read(db), self.settings.load().text_llm)
             else:
+                plans = bundles.proposals(db)
+            proposal = next((p for p in plans if p.key == key), None)
+            if proposal is None:
                 raise StateConflict("建议已处理或依据已变更，请刷新")
+            grouped = proposal.kind in ("multi_order", "trip", "multi_invoice")
+            if not grouped:
+                a, b = proposal.parts
             if not accept:
-                bundles.reject(db, a.hashes, b.hashes, "reject")
+                if grouped:
+                    db.execute("INSERT OR IGNORE INTO bundle_group_rejections VALUES (?)", (proposal.group_key(),))
+                    db.executemany("INSERT OR IGNORE INTO bundle_group_members_rejected VALUES (?,?)",
+                                   [(proposal.group_key(), f.sha256) for t in proposal.parts for f in t.files])
+                else:
+                    bundles.reject(db, a.hashes, b.hashes, "reject")
                 return {"decision": "rejected"}
-            if kind == "bind":
+            if grouped:
+                target = bundles.confirm_group(db, proposal)
+            elif proposal.kind == "bind":
                 target = bundles.bind(db, a, b)
             else:
                 target = bundles.merge_items(db, [a.expense_id, b.expense_id])
@@ -979,7 +1108,7 @@ class Service:
             protected = {r[0] for r in db.execute("""SELECT DISTINCT a.sha256 FROM attachments a
                                        JOIN expenses e ON e.id=a.expense_id WHERE e.sealed""")}
             blocked = bundles.rejections(db)
-            return [s for s in candidates(entry.item, all_sources, linked | protected)
+            return [s for s in candidates(entry.item, all_sources, linked | protected, [f.source for f in entry.files])
                     if not denied({s.sha256}, linked, blocked)]
 
     def candidate_items(self, digest):
@@ -990,9 +1119,13 @@ class Service:
             rows = db.execute("""SELECT * FROM expenses WHERE NOT sealed AND id NOT IN
                               (SELECT expense_id FROM attachments WHERE sha256=?) ORDER BY rowid""", (digest,))
             blocked = bundles.rejections(db)
-            return [item for r in rows if matches(item := ExpenseItem(**dict(r)), record)
-                    and not denied({digest}, {v[0] for v in db.execute(
-                        "SELECT sha256 FROM attachments WHERE expense_id=?", (item.id,))}, blocked)]
+            result = []
+            for r in rows:
+                item = ExpenseItem(**dict(r))
+                attached = [f for t in bundles.transactions(db, item.id) for f in t.files]
+                if matches(item, record, attached) and not denied({digest}, {f.sha256 for f in attached}, blocked):
+                    result.append(item)
+            return result
 
     @staticmethod
     def _itinerary(db, item_id, digest):
@@ -1431,7 +1564,8 @@ class Service:
         digest = local.sha256
         with self.db.transaction() as db:
             reviewed = source(db, digest)
-            if self._material_sealed(db, digest) or reviewed.rotation_version != local.rotation_version:
+            if (self._material_sealed(db, digest) or reviewed.rotation_version != local.rotation_version
+                    or reviewed.role_version != local.role_version):
                 return local
         config = self.settings.load().llm
 
@@ -1444,6 +1578,7 @@ class Service:
                         raise llm_vision.VisionCancelled()
                 latest = self.settings.load().llm
                 if (latest != config or current.format != local.format or current.rotation_version != local.rotation_version
+                        or current.role_version != reviewed.role_version
                         or (current.role, current.manual_role) != (reviewed.role, reviewed.manual_role)
                         or not vision_allowed(local, current, latest)):
                     raise llm_vision.VisionCancelled()
@@ -1475,6 +1610,7 @@ class Service:
     def _text_review_open(self, db, previous):
         current = source(db, previous.sha256)
         return (not current.manually_verified and current.rotation_version == previous.rotation_version and current.role == previous.role
+                and current.role_version == previous.role_version
                 and current.manual_role == previous.manual_role and not self._material_sealed(db, previous.sha256))
 
     def _save_product_name(self, db, previous, parsed):
@@ -1518,25 +1654,57 @@ class Service:
 
     @staticmethod
     def _repair_fields(previous, local):
-        if (local.status != "parsed" or local.role != previous.role or local.role_review_required
-                or previous.invoice and local.invoice != previous.invoice):
+        if (local.status != "parsed" or local.role_review_required
+                or previous.role == "invoice" and previous.invoice and local.invoice != previous.invoice):
             return previous
+        if local.role != previous.role:
+            history = any(f.get("field") == "statement_row" for f in local.extracted_facts)
+            if previous.manual_role or previous.manually_verified or (previous.valid_paid_amount is not None and not history):
+                return previous
+            return local.model_copy(update={"local_repair_version": _LOCAL_REPAIR_VERSION,
+                                            "role_version": previous.role_version})
         updates = {name: getattr(local, name) for name in ("invoice", "event_date", "merchant", "item_title",
                    "amount_cents", "paid_amount_cents", "list_amount_cents", "discount_amount_cents")
                    if getattr(previous, name) is None and getattr(local, name) is not None}
-        updates["status"] = local.status
-        if previous.role_review_required and not previous.manual_role:
+        for name in ("item_title", "merchant", "paid_at", "paid_at_precision", "ordered_at", "ordered_at_precision"):
+            if getattr(local, name):
+                updates[name] = getattr(local, name)
+        if local.paid_amount_cents is not None and local.role in ("detail", "payment"):
+            if previous.valid_paid_amount not in (None, local.paid_amount_cents):
+                return previous.model_copy(update={"ocr_error": "本地重读的实付金额与原支付证据不一致，请核对"})
+            updates.update(amount_cents=local.amount_cents, paid_amount_cents=local.paid_amount_cents)
+        if any(f.get("field") == "statement_row" for f in local.extracted_facts):
+            updates.update(amount_cents=None, paid_amount_cents=None, event_date=None, order_no=None)
+        updates.update(status=local.status, local_repair_version=_LOCAL_REPAIR_VERSION, ocr_error=None)
+        if previous.vision_candidate:
+            candidate = previous.vision_candidate
+            if (candidate.role == local.role and candidate.amount_cents == local.amount_cents
+                    and (not candidate.event_date or candidate.event_date == local.event_date)
+                    and set(candidate.conflicts) <= {"role", "amount", "date"}):
+                updates.update(vision_candidate=None, llm_error=None)
+        elif local.amount_cents is not None:
+            updates["llm_error"] = None
+        if previous.role_review_required and not previous.manual_role and not updates.get("vision_candidate", previous.vision_candidate):
             updates.update(role_review_required=False, role_source=local.role_source)
         # Rebuild invoice order evidence as a unit: stale remarks or facts may carry a second order.
         if local.role == "invoice":
             updates.update(order_no=local.order_no, remarks=local.remarks)
         elif not previous.order_no and local.order_no:
             updates["order_no"] = local.order_no
-        replaced = set(updates) | {"role"}
+        replaced = set(updates) | {"role", "trip_row", "trip_rows_verified", "statement_row", "invoice_order_refs"}
+        if local.amount_cents is not None or local.payment_exceptions:
+            replaced.add("payment_exception")
         if local.role == "invoice":
             replaced.add("multiple_order_numbers")
         facts = [f for f in previous.extracted_facts if f.get("field") not in replaced]
         facts.extend(f for f in local.extracted_facts if f.get("field") in replaced)
+        if previous.manually_verified:
+            updates["invoice"] = previous.invoice
+            if previous.role == "invoice":
+                updates.update(event_date=previous.event_date, amount_cents=previous.amount_cents)
+        for f in previous.extracted_facts:
+            if f.get("field") == "payment_exception" and f.get("value") in PAYMENT_BLOCKERS and f not in facts:
+                facts.append(f)
         return previous.model_copy(update={**updates, "extracted_facts": facts})
 
     def process_next_job(self) -> bool:
@@ -1557,6 +1725,13 @@ class Service:
             )
             src = source(db, digest)
 
+            # Changing a parsed role can also reset status to unrecognized. Only the
+            # receipt that created the source identifies its first capture read.
+            first_capture = (job["local_repair"] and job["capture_id"] and src.status == "unrecognized"
+                             and db.execute("""SELECT 1 FROM captures WHERE capture_id=?
+                                            AND json_extract(receipt_json, '$.file_reused')=0""",
+                                            (job["capture_id"],)).fetchone() is not None)
+
         # Run potentially slow PDF/OFD/OCR work strictly outside SQLite write transactions.
         notice = None
         before_text = None
@@ -1568,8 +1743,11 @@ class Service:
                 parsed = (inspect_source(data, src.original_name, digest, self.store, self.ocr, src.format, orientation=src)
                           if job["orientation_version"] == src.rotation_version else None)
             elif job["local_repair"]:
-                local = inspect_source(data, src.original_name, digest, self.store, self.ocr, src.format, orientation=src)
-                parsed = self._with_direction(self._repair_fields(src, local), local, src)
+                ocr_path = self.store.path(self.store.ocr_staging, ocr_copy_hash) if first_capture and ocr_copy_hash else None
+                local = inspect_source(data, src.original_name, digest, self.store, self.ocr, src.format, orientation=src,
+                                       requested_role=src.role if src.manual_role else None, ocr_image_path=ocr_path)
+                repaired = merge_background_parse(src, local, first_capture=True) if first_capture else self._repair_fields(src, local)
+                parsed = repaired if src.manually_verified else self._with_direction(repaired, local, src)
             elif job["text_role_check"]:
                 # An earlier OCR result may depend on a now-retired sidecar.
                 # Update it only when the original text proves the role changed.
@@ -1582,6 +1760,7 @@ class Service:
                 ocr_text = []
                 parsed = inspect_source(data, src.original_name, digest, self.store, self.ocr, src.format,
                                         orientation=src, ocr_image_path=ocr_path, collect_ocr=ocr_text.append if config.enabled else None)
+                parsed = parsed.model_copy(update={"role_version": src.role_version})
                 if not job["title_only"] and src.format not in PARSERS:
                     parsed = self._enhance_image(parsed, data, ocr_path)
                 if not job["title_only"] and ocr_text and needs_assist(parsed) and not src.manually_verified:
@@ -1607,7 +1786,8 @@ class Service:
                 ).rowcount
                 # Complete the job and retire its staging image even when progress changed during OCR.
                 current = source(db, digest) if claimed else None
-                editable = current and current.rotation_version == src.rotation_version and not self._material_sealed(db, digest)
+                editable = (current and current.rotation_version == src.rotation_version
+                            and current.role_version == src.role_version and not self._material_sealed(db, digest))
                 finish_capture = claimed and job["orientation_version"] is None and not job["title_only"] and not job["local_repair"]
                 if job["orientation_version"] is not None:
                     # Jobs queued by older releases also use the non-destructive writeback.
@@ -1617,7 +1797,9 @@ class Service:
                             db.execute("UPDATE recognition_jobs SET error=? WHERE id=?", (message, job_id))
                 elif editable and job["local_repair"]:
                     if parsed is not None and parsed != src and current == src:
-                        self._save_source(db, parsed)
+                        self._save_source(db, parsed, reconcile=False)
+                    finish_capture = db.execute("""SELECT 1 FROM captures WHERE sha256=? AND group_mode='auto'
+                                                AND auto_handled=0 LIMIT 1""", (digest,)).fetchone() is not None
                 elif editable and parsed is not None and job["title_only"]:
                     self._save_product_name(db, src, parsed)
                 elif editable and parsed is not None and not current.manually_verified:
@@ -1634,10 +1816,16 @@ class Service:
                         finish_capture = db.execute("""SELECT 1 FROM captures WHERE sha256=? AND group_mode='auto'
                                                        AND auto_handled=0 LIMIT 1""", (digest,)).fetchone() is not None
                     else:
-                        self._save_source(db, self._with_direction(merge_background_parse(current, parsed), latest, current))
-                if finish_capture and not db.execute("SELECT 1 FROM recognition_jobs WHERE sha256=? AND status='queued'",
+                        self._save_source(db, self._with_direction(merge_background_parse(current, parsed), latest, current),
+                                          reconcile=False)
+                reconciled = False
+                if finish_capture and not db.execute("""SELECT 1 FROM recognition_jobs WHERE sha256=? AND status='queued'
+                                                     AND NOT title_only AND orientation_version IS NULL""",
                                                      (digest,)).fetchone():
-                    self._finish_auto(db, digest)
+                    reconciled = self._finish_auto(db, digest)
+                if not reconciled:
+                    self._reconcile(db)
+                    self._recalculate_all(db)
         except Exception as exc:
             raise WritebackError(job_id, attempt, ocr_copy_hash, exc) from exc
         self._cleanup_ocr_staging(ocr_copy_hash)
@@ -1663,17 +1851,14 @@ class Service:
                 record = source(db, digest)
                 last = db.execute("SELECT * FROM recognition_jobs WHERE sha256=? ORDER BY id DESC LIMIT 1",
                                   (digest,)).fetchone()
-                if record.manually_verified or self._material_sealed(db, digest):
+                if (record.manually_verified and not local_repair) or self._material_sealed(db, digest):
                     raise StateConflict("材料已核定或所属事项已封板")
                 if local_repair:
-                    if last and last["local_repair"] and last["status"] != "failed":
+                    if last and last["local_repair"] and (last["status"] in ("queued","running")
+                            or (last["status"] == "done" and record.local_repair_version == _LOCAL_REPAIR_VERSION)):
                         return {"sha256": digest, "job_id": last["id"], "job_status": last["status"]}
                     if last and last["status"] in ("queued", "running"):
                         raise StateConflict("材料正在识别中")
-                    if not (record.role in ("invoice", "detail") and
-                            (record.role_review_required or not record.order_no or record.amount_cents is None
-                             or (record.role == "detail" and (not record.item_title or record.paid_amount_cents is None)))):
-                        raise StateConflict("此材料无需本地重解析")
                 if title_only and (record.status != "parsed" or not needs_product_name(record.item_title)):
                     raise StateConflict("仅可对缺少品名或品名疑似截断的已解析材料补识别")
                 needs_png = title_only and record.format.lower() in HEIF_FORMATS

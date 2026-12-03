@@ -1,10 +1,13 @@
 """SQLite operations on the transaction graph. Callers own the write transaction."""
 from collections import defaultdict
 from hashlib import sha256
-from itertools import product
+from itertools import combinations, product
+from dataclasses import dataclass, field
 from uuid import uuid4
 
-from backend.core.bundler import Transaction, candidate_pairs, denied, order_numbers, relation, strong_keys, transaction_fingerprint
+from backend.core.bundler import (Transaction, by_role, candidate_pairs, denied, duplicate_payment_warnings,
+                                  group_plans, order_numbers, pair_evidence, relation, strong_keys, transaction_fingerprint)
+from backend.core.matcher import invoice_index
 from .db import expense, source, source_from_row
 
 
@@ -98,41 +101,149 @@ def reject(db, left, right, decision):
                    [(a, b, decision) for a, b in pairs])
 
 
-def proposals(db, *, strong_only=False):
+@dataclass
+class Proposal:
+    kind: str
+    parts: list
+    key: str = ""
+    info: dict = field(default_factory=dict)
+    sides: tuple = ((), ())
+
+    def card(self):
+        members = [t.summary() for t in self.parts]
+        return dict(id=self.key, kind=self.kind, members=members, left=members[0], right=members[-1],
+                    left_transactions=[t.summary() for t in self.sides[0]],
+                    right_transactions=[t.summary() for t in self.sides[1]], **self.info)
+
+    def group_key(self):
+        # Additional supporting screenshots must not revive a declined set of orders.
+        keys = {(f.role, f.invoice.invoice_no if f.invoice else f.sha256) for t in self.parts for f in t.files
+                if f.role in ("payment", "invoice", "itinerary")}
+        kind = "multi_order" if self.kind == "multi_invoice" else self.kind
+        return sha256(repr((kind, sorted(keys))).encode()).hexdigest()
+
+
+def covered_payments(db):
+    return db.execute("""SELECT p.expense_id,p.transaction_id,p.sha256 FROM bundle_coverage c
+                         JOIN attachments p ON p.sha256=c.payment_sha JOIN attachments i
+                         ON i.sha256=c.invoice_sha AND i.expense_id=p.expense_id""")
+
+
+def proposals(db, *, automatic=False):
     groups = transactions(db)
+    warned = duplicate_payment_warnings(groups)
     items = {r["id"]: r for r in db.execute("SELECT * FROM expenses WHERE NOT sealed")}
     blocked = rejections(db)
     shared = {r[0] for r in db.execute("SELECT sha256 FROM attachments GROUP BY sha256 HAVING count(*)>1")}
-    members = defaultdict(set)
+    conflicts = {n for n, rec in invoice_index(source_from_row(r) for r in db.execute(
+        "SELECT * FROM sources WHERE role='invoice'")).items() if rec["conflict"]}
     owners = defaultdict(list)
     for t in groups:
-        members[t.expense_id].update(t.hashes)
         owners[t.expense_id].append(t)
-    groups = [t for t in groups if t.expense_id in items and not t.hashes & shared]
-    snapshots = {} if strong_only else {
-        owner: tuple(transaction_fingerprint(t) for t in txs) for owner, txs in owners.items()}
-    for a, b in candidate_pairs(groups, strong_only):
-        if a.expense_id != b.expense_id and denied(members[a.expense_id], members[b.expense_id], blocked):
+    unsafe = {t.expense_id for t in groups if t.hashes & shared or t.allocations
+              or any(f.invoice and f.invoice.invoice_no in conflicts for f in t.files)}
+    groups = [t for t in groups if t.expense_id in items and t.expense_id not in unsafe]
+    members = {owner: set().union(*(t.hashes for t in ts)) for owner, ts in owners.items()}
+    pending = db.execute("""SELECT 1 FROM recognition_jobs WHERE status IN ('queued','running') LIMIT 1""").fetchone()
+
+    snapshots = {} if automatic else {owner: (tuple(items[owner]), tuple(transaction_fingerprint(t) for t in ts))
+                                      for owner, ts in owners.items() if owner in items}
+
+    def key_for(kind, parts):
+        return sha256(repr((kind, [(t.id, snapshots[t.expense_id]) for t in parts])).encode()).hexdigest()
+
+    def allowed(parts):
+        return all(not denied(members[a.expense_id], members[b.expense_id], blocked)
+                   for a, b in combinations(parts, 2) if a.expense_id != b.expense_id)
+
+    covered = {tx for _, tx, _ in covered_payments(db)}
+    combined = set()
+    pairs = []
+    counts = defaultdict(int)
+    for a, b in candidate_pairs(groups, strong_only=bool(automatic and pending)):
+        if not allowed((a, b)):
             continue
         kind = relation(a, b, blocked)
-        if kind == "strong":
-            if strong_only:
-                if a.expense_id != b.expense_id and not any(items[t.expense_id]["auto_created"] for t in (a, b)):
-                    continue
-            else:
-                kind = "bind"
-        elif not kind or strong_only:
+        if not kind:
             continue
-        key = None
-        if not strong_only:
-            key = sha256(repr((kind, a.id, b.id, snapshots[a.expense_id], snapshots[b.expense_id])).encode()).hexdigest()
-        yield key, kind, a, b, owners
+        if kind == "strong":
+            if automatic:
+                if a.expense_id == b.expense_id or any(items[t.expense_id]["auto_created"] for t in (a, b)):
+                    yield Proposal("strong", [a, b])
+            else:
+                yield Proposal("bind", [a, b], key_for("bind", [a, b]), dict(evidence=["共同订单号或票号"], missing=[]))
+            continue
+        if a.id in warned or b.id in warned:
+            continue
+        if kind == "combine":
+            owner_pair = tuple(sorted((a.expense_id, b.expense_id)))
+            if not automatic and a.id not in covered and b.id not in covered and owner_pair not in combined:
+                pairs.append((kind, a, b, {}, ()))
+                combined.add(owner_pair)
+            continue
+        if (a.id in covered and by_role(b, "invoice")) or (b.id in covered and by_role(a, "invoice")):
+            continue
+        info = pair_evidence(a, b)
+        invoice = bool(by_role(a, "invoice") or by_role(b, "invoice"))
+        slots = [(a.id, invoice), (b.id, invoice)]
+        for slot in slots:
+            counts[slot] += 1
+        pairs.append((kind, a, b, info, slots))
+    if automatic and pending:
+        return
+    # A complete group takes precedence over weaker pairwise suggestions involving its members.
+    reserved = set()
+    eligible = [t for t in groups if len(owners[t.expense_id]) == 1 and t.id not in warned
+                and all(f.status == "parsed" and not f.role_review_required for f in t.files)]
+    refused = {r[0] for r in db.execute("SELECT group_key FROM bundle_group_rejections")}
+    standalone = {t.id for t in eligible if items[t.expense_id]["auto_created"] and not any(
+        items[t.expense_id][f] for f in ("title_locked", "amount_locked", "category_locked", "reason_locked"))}
+    def include_order_group(parts):
+        return allowed(parts) and Proposal("multi_order", parts).group_key() not in refused
+
+    for kind, parts, info in group_plans(eligible, standalone, include_order_group):
+        proposal = Proposal(kind, parts, info=info)
+        if all(t.id in covered for t in parts) or not allowed(parts) or proposal.group_key() in refused:
+            continue
+        reserved.update(t.id for t in parts)
+        if not automatic:
+            proposal.key = key_for(kind, parts)
+            yield proposal
+    for kind, a, b, info, slots in sorted(pairs, key=lambda row: (
+            row[0] == "combine", bool(by_role(row[1], "invoice") or by_role(row[2], "invoice")))):
+        if a.id in reserved or b.id in reserved:
+            continue
+        if kind == "combine":
+            yield Proposal(kind, [a, b], key_for(kind, [a, b]),
+                           dict(evidence=["独立支付，可保留各笔交易合报"], missing=[]),
+                           (owners[a.expense_id], owners[b.expense_id]))
+            continue
+        verified = info.pop("verified")
+        unique = all(counts[slot] == 1 for slot in slots)
+        info["evidence" if unique else "missing"].append("双向唯一候选" if unique else "存在其他候选")
+        if automatic:
+            if (verified and unique and any(by_role(t, "payment") for t in (a, b))
+                    and any(items[t.expense_id]["auto_created"] for t in (a, b))):
+                yield Proposal("verified", [a, b])
+        else:
+            yield Proposal(kind, [a, b], key_for(kind, [a, b]), info)
 
 
-def card(key, kind, a, b, owners):
-    return dict(id=key, kind=kind, left=a.summary(), right=b.summary(),
-                left_transactions=[t.summary() for t in owners[a.expense_id]] if kind == "combine" else [],
-                right_transactions=[t.summary() for t in owners[b.expense_id]] if kind == "combine" else [])
+def confirm_group(db, plan):
+    payments = [t for t in plan.parts if by_role(t, "payment")]
+    owners = [editable(db, t.expense_id) for t in plan.parts]
+    # Prefer the existing user-edited item when only one participant carries manual fields.
+    owners.sort(key=lambda i: (i.auto_created, not (i.title_locked or i.amount_locked or i.category_locked or i.reason_locked)))
+    target = merge_items(db, [item.id for item in owners])
+    invoices = [f for t in plan.parts for f in by_role(t, "invoice")]
+    db.executemany("INSERT OR IGNORE INTO bundle_coverage VALUES (?,?)",
+                   [(p.sha256, bill.sha256) for t in payments for p in by_role(t, "payment") for bill in invoices])
+    # Store shared supporting originals once. Each debit retains its own transaction.
+    for t in plan.parts:
+        if t not in payments:
+            db.execute("UPDATE attachments SET transaction_id=? WHERE transaction_id=?", (payments[0].id, t.id))
+    prune(db)
+    return target
 
 
 def merge_items(db, ids):

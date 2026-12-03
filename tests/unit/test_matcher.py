@@ -90,6 +90,20 @@ def test_mixed_parsed_and_unparsed_invoices_need_manual_review():
     assert result["missing"] == ["invoice_amount"]
 
 
+def test_directed_late_invoice_and_undated_shopping_detail():
+    from datetime import timedelta
+    today = item().expense_date
+    pay = file("p", "payment", status="parsed", paid_amount_cents=6990, amount_cents=6990,
+               event_date=today, merchant="合成仪器店", item_title="桌面支架")
+    detail = file("d", "detail", status="parsed", amount_cents=6990, merchant=pay.merchant)
+    def issued(days):
+        inv = InvoiceRecord(invoice_no="8"*20, amount_cents=6990, issue_date=today+timedelta(days=days))
+        return file(str(days), invoice=inv, status="parsed", amount_cents=6990, event_date=inv.issue_date)
+    pool = [detail, detail.model_copy(update={"merchant":None}), issued(-1), issued(180), issued(181)]
+    assert candidates(item(), pool, set(), [pay]) == [detail, issued(180)]
+    assert detail.event_date is None
+
+
 def test_all_same_day_amount_candidates_retained():
     props = dict(amount_cents=6990, event_date=date(2026, 11, 25))
     a, b = file("a", "payment", **props), file("b", "payment", **props)

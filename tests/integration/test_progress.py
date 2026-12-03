@@ -10,7 +10,7 @@ import sqlite3
 from backend.core.models import ExpenseAttachment, ExpenseFields, ProgressChange
 from backend.infra import backup
 from backend.infra.bundles import StateConflict
-from backend.infra.db import source
+from backend.infra.db import SCHEMA_VERSION, source
 from backend.infra.ocr import llm_vision
 from backend.infra.service import Service
 from test_v21b_bundling import bill, payment, upload
@@ -130,17 +130,17 @@ def test_v15_backup_migrates_legacy_lock_without_inventing_submission(tmp_path):
     paid = service.items(ids[0])[0]
     assert paid["sealed"] and not paid["legacy_sealed"] and paid["reimbursed_at"] and paid["submitted_at"] is None
     with service.db.transaction(write=True) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 16
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         db.execute("INSERT INTO payout_reconciliations VALUES (?,?,?,?,?)", ("key", 100, "[]", 100, paid["reimbursed_at"]))
-    v16 = backup.create_backup(restored, tmp_path / "v16.zip")
+    migrated = backup.create_backup(restored, tmp_path / "migrated.zip")
     final = tmp_path / "final"
-    assert backup.restore_backup(v16, final)["schema_version"] == 16
+    assert backup.restore_backup(migrated, final)["schema_version"] == SCHEMA_VERSION
     again = Service(final, None, None)
     again.initialize()
     assert again.items(ids[0])[0] == paid
     with again.db.transaction(write=True) as db:
         assert db.execute("SELECT difference_cents FROM payout_reconciliations WHERE idempotency_key='key'").fetchone()[0] == 100
-        db.execute("PRAGMA user_version=17")
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
     with pytest.raises(ValueError, match="数据库版本"):
         again.db.initialize()
     with pytest.raises(ValueError, match="schema_version"):

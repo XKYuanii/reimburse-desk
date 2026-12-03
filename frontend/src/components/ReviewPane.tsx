@@ -1,7 +1,8 @@
+import { RoleSelect } from './RoleSelect'
 import { useState } from 'react'
 import { ProgressBadge } from './ExpenseMenu'
 import { canPreview, confirmedClaim, displayClaim, money, roleNames, type Expense, type SourceFile } from '../api'
-import { needsProductName, ProductNameAction, type ProductNameJobs, RoleSelect } from '../materials'
+import { needsProductName, ProductNameAction, type ProductNameJobs } from '../materials'
 import { Icon, OriginalPreview, WorkspaceEmpty } from '../ui'
 
 const general = ['payment','detail','invoice'] as const

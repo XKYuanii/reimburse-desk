@@ -13,6 +13,35 @@ from backend.core.parsers.pdf_parser import parse_pdf_pages
 from backend.core.parsers.screenshot_parser import parse_screenshot
 
 
+def test_invoice_title_from_independent_projection_and_multi_order_refs(number):
+    # Only the positioned projection establishes the invoice total.
+    plain = f"发票号码：{number}\n*配件*折叠式\n桌面支架\n数量 1\n订单号:TEST111,TEST222"
+    layout = (f"电子发票\n发票号码：{number}\n*配件*折叠式项目名称  规格型号  数量\n"
+              "价税合计 ¥16.40\n订单号:TEST111,TEST222")
+    r = parse_pdf_pages([plain],layout_text=lambda _:layout)
+    assert r.invoice.amount_cents == 1640 and r.item_title == "折叠式桌面支架"
+    assert [f["value"] for f in r.extracted_facts if f["field"]=="item_title"] == [r.item_title]
+    assert r.order_no is None
+    assert next(f["value"] for f in r.extracted_facts if f["field"]=="invoice_order_refs") == ["TEST111","TEST222"]
+
+
+def test_cross_page_trip_rows_require_count_total_and_period():
+    header = "序号    上车时间          金额"
+    a = "合成行程单\n行程起止日期：2024-12-31 至 2025-01-01\n共2笔行程 合计16.50元\n"
+    def read(start, last):
+        return parse_pdf_pages([start+header+"\n1       12-31 06:00       7.20",
+                                header+"\n2       01-01 06:30       "+last+"\n小计"])
+    r = read(a,"9.30")
+    rows = [f for f in r.extracted_facts if f["field"]=="trip_row"]
+    assert [(f["page"],f["row"],f["value"]["date"],f["value"]["amount_cents"]) for f in rows] == [
+        (1,1,"2024-12-31",720),(2,2,"2025-01-01",930)]
+    assert all(set(f["value"]) == {"date","amount_cents","provider"} for f in rows)
+    assert r.extracted_facts[-1]["value"] is True
+    assert read(a,"9.31").extracted_facts[-1]["value"] is False
+    missing = read(a.replace("行程起止日期","其他日期"),"9.30")
+    assert missing.extracted_facts[0]["value"]["date"] is None and missing.extracted_facts[-1]["value"] is False
+
+
 def test_invoice_order_requires_agreement_across_extractions(number):
     header = f"电子发票（普通发票）\n发票号码：{number}\n价税合计 59.59\n"
     footer = "备\n注\n订单号:ORDER12345"
