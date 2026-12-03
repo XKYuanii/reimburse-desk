@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ExpenseMenus } from './components/ExpenseMenu'
-import { expenseSnapshot, progressRequest, mutate, type SyncState, ApiError, authorizeLink, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, type BundleSuggestion, type Expense, type SourceFile } from './api'
+import { expenseSnapshot, mutate, type SyncState, ApiError, authorizeLink, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, type BundleSuggestion, type Expense, type SourceFile } from './api'
+import { SubmitExport, type SavedExport } from './components/ExportDialogs'
 import { Inbox, type PollReader } from './Inbox'
 import { useWorkspaceLayout } from './useWorkspaceLayout'
 import { Board, Summary } from './Board'
@@ -9,7 +10,8 @@ import { mergeSuggestions } from './components/BundleSuggestions'
 import type { BundleAssistState } from './api'
 import { CaptureView, PairingCard } from './CaptureView'
 import { ExpenseDetail } from './ExpenseDetail'
-import { ExpenseForm } from './ExpenseForm'
+import { ItineraryEditor } from './ItineraryEditor'
+import { AmountReview, ExpenseForm } from './ExpenseForm'
 import { SettingsView } from './SettingsView'
 import { ImportPanel, Library, partitionSuggestions, uploadClipboardFiles, useImport } from './materials'
 import { Icon, Modal, PreviewProvider } from './ui'
@@ -17,6 +19,7 @@ import { isDesktop, localWorkspace, onWindowVisible, openDataDir, pickImportFile
 import { ThemeProvider,presets,useAppearance,type Appearance } from './theme/appearance'
 import { TitleBar, Sidebar, SkinLayer } from './components/DesktopShell'
 import { FileDrop, inboxDropMessage } from './components/FileDrop'
+import { folderLimit, materialAccept } from './materialFiles'
 import { CommandPanel,type Command } from './components/CommandPanel'
 import { ReviewPane } from './components/ReviewPane'
 import './styles.css'
@@ -42,8 +45,8 @@ function App() {
   const loaded = connection === 'online'
   const [loadError, setLoadError] = useState('')
   const [toast,setToast] = useState('')
-  const [exported,setExported] = useState<Expense[]>([])
-  const [marking,setMarking] = useState(false)
+  const [exported,setExported] = useState<SavedExport|null>(null)
+  const [rangeOpen,setRangeOpen] = useState(false)
   const [savedPath,setSavedPath] = useState('')
   const [command,setCommand] = useState(false)
   const [focus,setFocus] = useState<string|null>(null)
@@ -58,6 +61,12 @@ function App() {
     media.addEventListener('change',resize)
     return ()=>media.removeEventListener('change',resize)
   },[])
+  const [amountReviewId, setAmountReviewId] = useState('')
+  const [reasonEdit, setReasonEdit] = useState<{ item: Expense; trips: SourceFile[] } | null>(null)
+  function editReason(item: Expense) {
+    const linked = new Set(item.attachments.map(a => a.sha256))
+    setReasonEdit({ item, trips: files.filter(f => f.role === 'itinerary' && linked.has(f.sha256)) })
+  }
   const [form, setForm] = useState<Expense | 'new' | null>(null)
   const revision = useRef(0)
   const pairing = useRef<{ code: string; pending: Promise<void> } | null>(null)
@@ -252,12 +261,13 @@ function App() {
   useEffect(() => {
     function unauthorized() {
       if (pairing.current || readRoute().code) return
-      setConnection('pairing'); setLoadError(''); setForm(null); setItems([]); setFiles([])
+      setConnection('pairing'); setLoadError(''); setForm(null); setReasonEdit(null); setItems([]); setFiles([])
     }
     function navigate() {
       revision.current++
       setSelected([])
-      setConnection('connecting'); setLoadError(''); setLocationState(readRoute()); setForm(null)
+      setRangeOpen(false)
+      setConnection('connecting'); setLoadError(''); setLocationState(readRoute()); setForm(null); setReasonEdit(null)
       setCommand(false); document.querySelector('.workspace')?.scrollTo(0,0); window.scrollTo(0, 0)
     }
     window.addEventListener('workspace-unauthorized', unauthorized)
@@ -270,7 +280,7 @@ function App() {
   }, [])
   const notify = useCallback((message: string) => {
     clearTimeout(timeout.current)
-    setToast(message); setSavedPath(''); setExported([])
+    setToast(message); setSavedPath('')
     timeout.current = window.setTimeout(() => setToast(''), 5500)
   }, [])
   useEffect(() => {
@@ -315,37 +325,37 @@ function App() {
   },[page])
   async function chooseFiles() {
     if (!isDesktop()) {fileInput.current?.click();return}
-    try {const paths=await pickImportFiles();if(paths.length)notify(await batch.upload(paths))}
+    try {
+      const selected = await pickImportFiles()
+      if (selected.materials.length || selected.limited) notify([await batch.upload(selected.materials), selected.limited && folderLimit].filter(Boolean).join('；'))
+    }
     catch(e){notify(errorText(e))}
   }
   async function doExport(ids:string[]) {
-    if(exporting.current)return
+    if(exporting.current || exported)return
     exporting.current=true
-    setToast('');setExported([])
-    const snapshot=items.filter(i=>ids.includes(i.id) && i.progress==='unsubmitted' && !i.sealed)
-    let destination=''
+    setToast('')
     try {
-      if(await exportSelected(ids,path=>{destination=path})) {
-        notify(isDesktop()?'报销材料已保存':'已开始下载报销材料')
-        setSavedPath(destination)
-        setExported(snapshot)
-        if (snapshot.length) clearTimeout(timeout.current)
+      const selected = new Set(ids)
+      const rows = items.filter(i=>selected.has(i.id))
+      if (rows.length !== selected.size) throw new Error('所选事项已变更，请刷新后重试')
+      const batch = await exportSelected(rows)
+      if (!batch) return
+      if (batch.pending.length) setExported(batch)
+      else {
+        notify(batch.message)
+        setSavedPath(batch.path ?? '')
       }
-    }catch(e){notify(errorText(e))}finally{exporting.current=false}
-  }
-  async function markExported() {
-    if (marking || !exported.length) return
-    setMarking(true)
-    try { await progressRequest('submitted',exported); notify('已标记 '+exported.length+' 笔为已提交') }
-    catch(e) { notify(errorText(e)) }
-    finally { await refresh();setMarking(false) }
+    }catch(e){notify(errorText(e)); if (e instanceof ApiError && e.status===409) await refresh()}
+    finally{exporting.current=false}
   }
   const selectedIds = selected.filter(id => items.some(expense => expense.id === id))
   const exportIds = loaded && board ? selectedIds : loaded && detail && item ? [item.id] : []
+  function openExport() { if (exportIds.length) void doExport(exportIds); else if (loaded && board) setRangeOpen(true) }
   const commands: Command[] = [
     ...(loaded ? [{label:'导入材料',icon:'upload' as const,hint:'Ctrl I',run:()=>void chooseFiles()},
       {label:'新建事项',icon:'plus' as const,run:()=>setForm('new')}] : []),
-    ...(exportIds.length ? [{label:board ? '导出所选' : '导出',icon:'download' as const,hint:'Ctrl E',run:()=>void doExport(exportIds)}] : []),
+    ...(exportIds.length || loaded && board ? [{label:board ? (exportIds.length ? '导出所选' : '导出报销包') : '导出',icon:'download' as const,hint:'Ctrl E',run:openExport}] : []),
     {label:'外观与主题',icon:'palette',run:()=>{location.hash='settings?tab=appearance'}},
     {label:'切换明暗',icon:'moon',hint:'Ctrl Shift D',run:appearance.toggleDark},
     ...Object.entries(presets).map(([preset,label])=>({
@@ -365,7 +375,7 @@ function App() {
       if(!e.shiftKey && loaded && key==='i'){e.preventDefault();void chooseFiles()}
       if (!e.shiftKey && key === 'e' && (board || detail)) {
         e.preventDefault()
-        if (exportIds.length) void doExport(exportIds)
+        openExport()
       }
     }
     function context(e:MouseEvent) {
@@ -375,18 +385,19 @@ function App() {
     window.addEventListener('keydown',shortcut);window.addEventListener('contextmenu',context)
     return ()=>{window.removeEventListener('keydown',shortcut);window.removeEventListener('contextmenu',context)}
   })
-  const review = <ReviewPane items={items} titleJobs={titleJobs} onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setForm(item)} manage={()=>{
+  const reviewing = items.find(i => i.id === amountReviewId)
+  const review = <ReviewPane items={items} editReason={editReason} titleJobs={titleJobs} onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setAmountReviewId(item.id)} manage={()=>{
     if (!item) return
     if (detail) document.getElementById('linked-materials')?.scrollIntoView({block:'start'})
     else location.hash='expense/'+item.id
   }}/>
+  const importPanel = <ImportPanel items={items} files={files} refresh={refresh} batch={batch} cards={batchCards} notify={notify} pick={()=>void chooseFiles()}/>
   return <PreviewProvider files={files} items={items} refresh={refresh}><ExpenseMenus refresh={refresh} notify={notify} onExport={doExport} onDelete={askDelete}><div className={'app-shell'+(capture?' capture-shell':'')}>
     <TitleBar search={()=>setCommand(true)} notify={notify}/>
     <Sidebar route={route} items={items} count={files.length} connection={connection} notify={notify}/>
     {!capture && <nav className="mobile-nav" aria-label="手机导航"><a href="#board">报销单</a><a href="#materials">材料库</a><a href={localWorkspace() ? '#inbox' : '#capture'}>手机快传</a><a href="#settings">设置</a></nav>}
     <div className={board || library || inbox ? "workspace workspace-page" : "workspace"} ref={workspace}><SkinLayer slot="canvas"/><main>
-      {!detail && !settings && <div className="page-heading"><div><h1>{page}</h1></div>
-        {board && loaded && <button className="btn primary" onClick={()=>setForm('new')}><Icon name="plus" size={16}/>新建事项</button>}</div>}
+      {!detail && !settings && !(board && loaded) && <div className="page-heading"><div><h1>{page}</h1></div></div>}
       {appearance.error && !settings && <div className="error" role="alert">{appearance.error} <button className="text-button" onClick={appearance.retry}>重新读取外观</button></div>}
       {connection === 'offline' && !settings && <div className="error retry" role="alert">{loadError} <button className="text-button" onClick={() => { setConnection('connecting'); setLocationState(readRoute()) }}>重新加载</button></div>}
       {settings ? <SettingsView section={locationState.settingsTab} notify={notify}/> : connection === 'pairing' ? <PairingCard message={loadError} authorized={value => {
@@ -396,23 +407,26 @@ function App() {
           refresh={refresh} notify={notify} token={token}
         changeToken={value => { storeToken(value); setToken(value); void refresh() }} /> :
         !loaded ? null :
-        inbox ? <Inbox reader={inboxReader}/> : detail ? item ? <div className="detail-workbench"><div className="detail-main"><ExpenseDetail items={items} recognizing={recognizing} onDelete={askDelete} key={item.id} item={item} files={files} refresh={refresh} notify={notify} edit={()=>setForm(item)} onExport={doExport}/></div>{review}</div> :
+        inbox ? <Inbox reader={inboxReader}/> : detail ? item ? <div className="detail-workbench"><div className="detail-main"><ExpenseDetail items={items} editReason={editReason} recognizing={recognizing} onDelete={askDelete} key={item.id} item={item} files={files} refresh={refresh} notify={notify} edit={()=>setForm(item)} onExport={doExport}/></div>{review}</div> :
           <div className="card empty-state"><h2>找不到此报销事项</h2><a className="text-button" href="#board">返回报销单</a></div> :
-          <>{board && <Summary items={items}/>}
-            <ImportPanel items={items} files={files} refresh={refresh} batch={batch} cards={batchCards} notify={notify} pick={()=>void chooseFiles()}/>
-            {library ? <Library titleJobs={titleJobs} recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/> :
-              <Board onDelete={askDelete} review={wide && review} suggestions={boardCards} analyze={assist.available ? analyze : undefined}
+          library ? <>{importPanel}<Library titleJobs={titleJobs} recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/></> :
+              <Board newExpense={()=>setForm('new')} rangeOpen={rangeOpen} setRangeOpen={setRangeOpen} onDelete={askDelete} editReason={editReason} review={wide && review} suggestions={boardCards} analyze={assist.available ? analyze : undefined}
                 refresh={refresh} items={items} files={files} notify={notify}
-                ids={selectedIds} setSelected={setSelected} inspect={wide?setFocus:undefined} current={item?.id} onCurrent={setFocus} onExport={doExport}/>}</>}
+                ids={selectedIds} setSelected={setSelected} inspect={wide?setFocus:undefined} current={item?.id} onCurrent={setFocus} onExport={doExport}>
+                <Summary items={items}/>{importPanel}</Board>}
       </main>
     </div>
-    <input ref={fileInput} hidden type="file" multiple accept=".pdf,.ofd,.xml,image/*,.heic,.heif,.tif,.tiff"
+    <input ref={fileInput} hidden type="file" multiple accept={materialAccept}
       onChange={e=>{const files=Array.from(e.target.files || []);e.target.value='';if(files.length)void batch.upload(files).then(notify).catch(e=>notify(errorText(e)))}}/>
     <FileDrop enabled={inbox || loaded && !settings && (localWorkspace() || !capture)} upload={batch.upload} notify={notify}/>
     {command && <CommandPanel items={items} files={files} actions={commands} close={()=>setCommand(false)}/>}
+    {reviewing && <AmountReview item={reviewing} close={() => setAmountReviewId('')}
+      saved={async () => { await refresh(); notify('已按实付合计确认金额') }} />}
+    {reasonEdit && <ItineraryEditor {...reasonEdit} items={items} close={() => setReasonEdit(null)} saved={refresh} />}
     {form && <ExpenseForm item={form === 'new' ? undefined : form} close={() => setForm(null)}
       saved={async () => { await refresh(); notify(form === 'new' ? '已新建报销事项' : '已保存报销事项') }} />}
-    {toast && <div className="toast" role="status"><Icon name="circleCheck" size={17} />{toast}{exported.length>0 && <button className="reveal" disabled={marking} onClick={()=>void markExported()}>标记为已提交（{exported.length} 笔）</button>}{savedPath && <button className="reveal" onClick={()=>void revealPathInExplorer(savedPath).catch(e=>notify(errorText(e)))}>打开所在目录</button>}<button className="icon-button" onClick={() => setToast('')} aria-label="关闭提示"><Icon name="close" size={14} /></button></div>}
+    {exported && <SubmitExport batch={exported} items={items} refresh={refresh} notify={notify} close={()=>setExported(null)}/>}
+    {toast && <div className="toast" role="status"><Icon name="circleCheck" size={17} />{toast}{savedPath && <button className="reveal" onClick={()=>void revealPathInExplorer(savedPath).catch(e=>notify(errorText(e)))}>打开所在目录</button>}<button className="icon-button" onClick={() => setToast('')} aria-label="关闭提示"><Icon name="close" size={14} /></button></div>}
     {deletion && <Modal title="删除报销事项" busy={deleteBusy} onClose={()=>setDeletion(null)}>
       <p className="modal-copy">将删除 {deletion.length} 项{deletion.length===1 && '「'+deletion[0].title+'」'}{protectedCount+legacyCount>0 && `，其中 ${protectedCount} 项已提交或已报销、${legacyCount} 项为历史封板`}。删除后将从报销记录与到账统计中移除，材料原件仍保留在材料库。</p>
       {deleteError && <p className="error inset" role="alert">{deleteError}</p>}

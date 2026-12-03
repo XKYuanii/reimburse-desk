@@ -1,7 +1,7 @@
 """Local Chinese receipt and order fields, with the evidence for each extraction."""
 import re
 
-from ..models import ParseResult, parse_cents, read_date
+from ..models import ORDER_LABEL, PAYMENT_LABEL, ParseResult, parse_cents, read_date
 from ..ocr_text import _CURRENCY_ONLY, _DEBIT, _PAID, _lines
 from ..redactor import _PRIVATE, _shipping_values
 
@@ -20,7 +20,7 @@ _SETTLEMENT = re.compile(rf"实付款[: ]*(?:(?:优惠解析[^\d¥*]{{0,5}})?共
 _ITEM_PAID = re.compile(rf"实付价[: ]*¥?({_NUM}(?: \d{{2}})?)(?=$|[^\d.])")
 _HISTORY = re.compile(r"充值账单|充值明细|账单明细|账单列表|交易记录列表|充值记录")
 _WHEN = re.compile(r"(20\d\d[-年/.]\d{1,2}[-月/.]\d{1,2})(?:日\s*|\s+)([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!\d)")
-_ORDER = r"商户单号|商家订单号|商户订单号|订单编号|订单号码?|交易订单号|交易单号|交易号|支付单号|流水号"
+_ORDER = ORDER_LABEL + "|" + PAYMENT_LABEL
 _DATE = r"支付时间|付款时间|交易时间|下单时间|创建时间|订单时间|支付日期|下单日期"
 _MERCHANT = r"收款(?:方|商户|单位)|商户(?:全称|名称)|销售方名称|商家名称|店铺(?:名称|名)"
 _ITEM = r"商品(?:名称|说明|标题)|产品名称|项目名称|交易商品|商品信息"
@@ -124,7 +124,7 @@ def _screenshot_item(text, lines, role, facts, merchant, provider):
         rows.append(line)
 
     private = _shipping_values(text, ends_contact=lambda row: _SHOP.search(row) or _TITLE_LABEL.match(row))
-    private.update(f["value"] for f in facts if f["field"] == "order_no")
+    private.update(f["value"] for f in facts if f["field"] in ("order_no", "payment_no"))
     # Shipping cards often print a bare recipient beside or just above a phone.
     for i, row in enumerate(rows):
         if phone := _PHONE_NUMBER.search(row):
@@ -495,8 +495,11 @@ def parse_screenshot(text: str, *, cited_lines: dict[str, int] | None = None, re
         candidate = re.sub(r"(?<=\d)\s+(?=\d)", "", candidate.partition("复制")[0])
         token = re.match(r"([A-Za-z0-9][A-Za-z0-9-]{5,63})(?![A-Za-z0-9-])", candidate)
         if token and any(c.isdigit() for c in token[1]):
-            fields.setdefault("order_no", token[1])
-            facts.append(dict(field="order_no", value=token[1], snippet=label + " " + token[1], source="screenshot"))
+            field = "payment_no" if re.fullmatch(PAYMENT_LABEL, label) else "order_no"
+            if field == "payment_no" and field in fields and fields[field].upper() != token[1].upper():
+                facts.append(dict(field="payment_exception", value="支付流水号冲突，请核对原件", source="screenshot"))
+            fields.setdefault(field, token[1])
+            facts.append(dict(field=field, value=token[1], snippet=label + " " + token[1], source="screenshot"))
     for candidate, label in labeled(_MERCHANT):
         value = re.sub(r"^(?:全称|名称)[: ]*", "", re.split(r"复制|查看详情|进入店铺|[¥￥]|" + _PAID + "|" + _ORDER, candidate)[0].strip())
         if value and re.search(r"[\u3400-\u9fffA-Za-z]", value) and not re.search(_DATE + "|" + _LIST, value):

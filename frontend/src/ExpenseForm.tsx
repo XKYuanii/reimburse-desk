@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { categoryNames, errorText, expensePath, inputCents, mutate, type Category, type Expense, type ExpenseFields } from './api'
+import { categoryNames, errorText, expensePath, inputCents, money, mutate, type Category, type Expense, type ExpenseFields } from './api'
 import { formProblem, Modal } from './ui'
 
 type TextLocks = Pick<Expense, 'title_locked' | 'category_locked' | 'reason_locked'>
@@ -63,4 +63,36 @@ export function ExpenseForm({ item, close, saved }: { item?: Expense; close: () 
     </fieldset><div className="modal-foot"><button type="button" className="btn secondary" disabled={busy} onClick={close}>取消</button>
       <button className="btn primary" disabled={busy}>{busy ? '保存中…' : '保存事项'}</button></div></form>
   </Modal>
+}
+
+export function AmountReview({ item, close, saved }: { item: Expense; close: () => void; saved: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const paid = item.transactions.length && item.transactions.every(t => t.paid_cents !== null)
+    ? item.transactions.reduce((sum, t) => sum + t.paid_cents!, 0) : null
+  const face = item.invoice_total_cents
+  const total = item.review_amount_cents
+  async function confirm() {
+    if (total == null) return
+    setBusy(true); setError('')
+    try {
+      await mutate(expensePath(item.id) + '/confirm-amount', 'PUT', {paid_cents: total, expected_amount_version: item.amount_version})
+      await saved(); close()
+    } catch (e) { setError(errorText(e)) } finally { setBusy(false) }
+  }
+  return <Modal title="核对金额" onClose={close} busy={busy}><div className="form-body">
+    <strong>{item.title}</strong>
+    {item.transactions.map((t, i) => <div className="amount-review-row" key={t.id}>
+      <div><b>第{i + 1}笔 · {t.title}</b><small>凭证实付 {money(t.original_paid_cents)} · 本笔票面 {money(t.invoice_cents)}</small>
+        {t.payment_warning && <small className="error">{t.payment_warning}</small>}</div>
+      <span>{t.paid_cents == null ? '待核对' : money(t.paid_cents)}</span></div>)}
+    <dl className="amount-review-totals"><dt>实付合计</dt><dd>{money(paid)}</dd>
+      <dt>发票票面合计</dt><dd>{money(face)}</dd><dt>票面与实付差额</dt><dd>{money(face == null || paid == null ? null : face - paid)}</dd>
+      <dt>可计入金额</dt><dd><strong>{total == null ? '待核对' : money(total)}</strong></dd></dl>
+    {item.payment_warning && <p className="issue">{item.payment_warning}</p>}
+    {!item.transactions.length && <p className="hint">请先关联支付记录</p>}
+    {error && <p className="error" role="alert">{error}</p>}
+  </div><div className="modal-foot"><button className="btn secondary" disabled={busy} onClick={close}>关闭</button>
+    <button className="btn primary" disabled={total == null || busy || item.sealed} onClick={() => void confirm()}>
+      {total == null ? '实付待核对' : '按实付合计 ' + money(total) + ' 确认'}</button></div></Modal>
 }

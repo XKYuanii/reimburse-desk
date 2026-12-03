@@ -10,7 +10,7 @@ import pytest
 
 from backend.infra.ocr import llm_vision
 from test_v21b_bundling import bill, change, decide, get, payment, upload
-from test_v22_text_llm import TEXT_ENDPOINT, envelope
+from test_v22_text_llm import TEXT_ENDPOINT, envelope, responses_reply
 
 
 ANALYZE = "/bundle/suggestions/llm-analyze"
@@ -36,11 +36,16 @@ def endpoint(server):
 
     class Receiver(BaseHTTPRequestHandler):
         def do_POST(self):
-            assert self.path == "/v1/chat/completions"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             state["requests"].append(body)
-            rows = json.loads(body["messages"][1]["content"])
-            data = envelope(state["reply"](rows))
+            if self.path == "/v1/responses":
+                assert body["store"] is False
+                rows = json.loads(body["input"][1]["content"][0]["text"])
+                data = responses_reply(state["reply"](rows))
+            else:
+                assert self.path == "/v1/chat/completions"
+                rows = json.loads(body["messages"][1]["content"])
+                data = envelope(state["reply"](rows))
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -54,11 +59,11 @@ def endpoint(server):
         thread.start()
 
         def transport(request, timeout):
-            assert request.full_url == TEXT_ENDPOINT["base_url"] + "/chat/completions"
+            assert request.full_url in {TEXT_ENDPOINT["base_url"] + path for path in ("/responses", "/chat/completions")}
             if state.get("offline"):
                 raise TimeoutError()
             with closing(HTTPConnection("127.0.0.1", http.server_port, timeout=timeout)) as conn:
-                conn.request("POST", "/v1/chat/completions", request.data, dict(request.header_items()))
+                conn.request("POST", request.selector, request.data, dict(request.header_items()))
                 return conn.getresponse().read()
 
         try:
@@ -69,14 +74,31 @@ def endpoint(server):
             thread.join()
 
 
-def seed_multi(api, xml):
+def seed_multi(api, xml, *, with_seller=False):
     for n, cents in enumerate((3000, 3000, 990)):
         data = payment(cents, f"SECRETORDER{n:04d}") + (
             f"\n商户全称：{VENDOR}\n商品名称：微信打印纸 A4 {PRIVATE[0]}\n收货地址：{PRIVATE[2]}\n"
             f"电话：{PRIVATE[1]}\n备注：{PRIVATE[3]}").encode()
         upload(api, f"PRIVATE-付款-{n}.png", data)
     upload(api, "PRIVATE-账单.png", "充值明细\n2026-11-25 充值 ¥30.00\n2026-11-25 充值 ¥9.90".encode())
-    upload(api, "PRIVATE-发票.xml", xml("70.00", "8"*20))
+    invoice = xml("70.00", "8"*20)
+    if with_seller:
+        invoice = invoice.replace(b"</EInvoiceData>", ("<SellerName>"+VENDOR+"</SellerName></EInvoiceData>").encode())
+    upload(api, "PRIVATE-发票.xml", invoice)
+
+
+def test_bundle_protocol_change_requires_a_new_call(endpoint, xml):
+    api, mock = endpoint
+    seed_multi(api, xml)
+    opt_in(api)
+    cards = change(api, ANALYZE)["suggestions"]
+    assert cards
+    opt_in(api, api_protocol="responses")
+    assert not get(api, STATE)["suggestions"]
+    assert change(api, ANALYZE)["suggestions"] == cards
+    assert change(api, ANALYZE)["suggestions"] == cards
+    assert len(mock["requests"]) == 2
+    assert get(api, "/settings")["text_llm"]["usage"]["cache_hits"] == 1
 
 
 def test_wire_projection_cache_budget_stale_confirm_and_actual_claim(endpoint, xml):
@@ -129,11 +151,11 @@ def test_wire_projection_cache_budget_stale_confirm_and_actual_claim(endpoint, x
 
 def test_hallucinations_duplicates_and_failures_preserve_local_suggestions(endpoint, xml):
     api, mock = endpoint
-    seed_multi(api, xml)
+    seed_multi(api, xml, with_seller=True)
     opt_in(api)
     before = get(api)
     local = get(api, "/bundle/suggestions")
-    assert local
+    assert [card["kind"] for card in local] == ["multi_order"]
     real_id = before[0]["transactions"][0]["id"]
     for patch in ({"ids":[real_id, "T1"]}, {"ids":["T1","T999"]}, {"ids":["T1","T1"]},
                   {"reason":PRIVATE[0]}, {"kind":"delete"}, {"paid_cents":7000}):
@@ -165,8 +187,8 @@ def test_exclude_actual_duplicate_debit_and_completed_item(endpoint, xml):
         upload(api, f"ok{n}.png", payment(1000+n, f"FRESH0000{n}"))
     opt_in(api)
     mock["reply"] = lambda rows: {"groups":[{"kind":"combine","ids":[r["id"] for r in rows],"reason":"date"}]}
-    card, = change(api, ANALYZE)["suggestions"]
-    assert card["paid_cents"] == 2003 and len(card["members"]) == 2
+    assert "校验" in change(api, ANALYZE, status=422)["detail"]
+    assert not get(api, STATE)["suggestions"]
     assert len(json.loads(mock["requests"][0]["messages"][1]["content"])) == 2
 
 

@@ -49,7 +49,7 @@ def needs_assist(local):
     if local.paid_amount_cents is not None:
         return False
     blocked = any(f.get("field") == "payment_exception" and f.get("source") != "text_llm" for f in local.extracted_facts)
-    return not (blocked and local.event_date and local.order_no)
+    return not (blocked and local.event_date and (local.order_no or local.payment_no))
 
 
 def retain_on_fallback(previous, local):
@@ -57,10 +57,10 @@ def retain_on_fallback(previous, local):
     if previous.status != "parsed" or local.role not in ("other", previous.role):
         return local
     updates = {}
-    fields = ["merchant", "item_title", "order_no", "event_date", "provider", "remarks"]
+    fields = ["merchant", "item_title", "order_no", "payment_no", "event_date", "provider", "remarks"]
     conflict = any(getattr(local, name) is not None and getattr(previous, name) is not None
                    and getattr(local, name) != getattr(previous, name)
-                   for name in ("order_no", "event_date", "paid_amount_cents", "amount_cents"))
+                   for name in ("order_no", "payment_no", "event_date", "paid_amount_cents", "amount_cents"))
     if (not conflict and not previous.payment_exceptions and not local.payment_exceptions
             and local.status in ("parsed", "unrecognized")):
         fields.extend(("amount_cents", "paid_amount_cents", "list_amount_cents", "discount_amount_cents"))
@@ -132,7 +132,8 @@ def apply_selection(local, document, selection):
             facts.append(dict(field="event_date", value=date.isoformat(), snippet=ref, source="text_llm"))
     if ref := selection.order_placeholder:
         if ref.startswith("[ORD_"):
-            add("order_no", document.placeholders[ref], ref)
+            for field in document.order_fields.get(ref, ()):
+                add(field, document.placeholders[ref], ref)
         else:
             facts.append(dict(field="invoice_no", value=document.placeholders[ref], snippet=ref, source="text_llm"))
     for field in ("merchant", "item_title"):

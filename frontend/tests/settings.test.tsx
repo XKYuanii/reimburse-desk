@@ -81,7 +81,19 @@ async function run() {
     if (assist) check(!assist.checked && assist.disabled, 'Default assist gate')
     flushSync(() => input(m.card + ' [role=switch]').click())
     if (assist) flushSync(() => assist.click())
-    fill(m.options + ' [type=url]', 'https://' + m.name + '.example.com/v1/')
+    const base = 'https://' + m.name + '.example.com'
+    fill(m.options + ' [type=url]', base)
+    const protocol = document.querySelector<HTMLSelectElement>(m.options + ' [name=api_protocol]')!
+    const preview = () => document.querySelector(m.options + ' output')?.textContent
+    check(preview() === base + '/v1/chat/completions', 'Default endpoint preview')
+    flushSync(() => { protocol.value = 'responses'; protocol.dispatchEvent(new Event('change', {bubbles: true})) })
+    check(preview() === base + '/v1/responses', 'Responses endpoint preview')
+    fill(m.options + ' [type=url]', base + ':443/gateway/./v1/chat/completions/')
+    check(preview() === base + '/gateway/./v1/responses', 'Keep custom gateway path and replace protocol suffix')
+    fill(m.options + ' [type=url]', base)
+    flushSync(() => document.querySelector<HTMLElement>(m.options + ' summary')!.click())
+    fill(m.options + ' [name=proxy_url]', 'http://localhost:8080')
+    flushSync(() => input(m.options + ' details [role=switch]').click())
     fill(m.options + ' [placeholder="服务商提供的模型名"]', m.name)
     fill(m.options + ' [type=password]', 'test-only-' + m.name)
     button(m.save, m.card)
@@ -103,6 +115,9 @@ async function run() {
     button('展开连接配置', m.card)
     const url = 'https://' + m.name + '.example.com/v1'
     check(input(m.options + ' [type=url]').value === url, 'Restore canonical endpoint: ' + m.name)
+    check(document.querySelector(m.options + ' output')?.textContent === url + '/responses' &&
+      input(m.options + ' [name=proxy_url]').value === 'http://localhost:8080' &&
+      input(m.options + ' details [role=switch]').checked, 'Restore protocol and advanced connection options')
     check(input(m.options + ' [placeholder="服务商提供的模型名"]').value === m.name, 'Restore model: ' + m.name)
     check(input(m.card + ' [role=switch]').checked, 'Restore enabled: ' + m.name)
     if (m.name === 'text') check(input(m.card + ' .toggle-row:nth-of-type(2) input').checked, 'Restore bundle assist')

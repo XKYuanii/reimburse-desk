@@ -9,6 +9,10 @@ import unicodedata
 from .models import ExpenseItem, SourceFile
 
 
+def mixed_itineraries(files):
+    return len({f.sha256 for f in files if f.role == "itinerary"}) > 1
+
+
 def content_hash(content: bytes) -> str:
     return sha256(content).hexdigest()
 
@@ -40,24 +44,26 @@ def completeness(item: ExpenseItem, sources: Iterable[SourceFile],
     roles = {source.role for source in sources if not source.role_review_required}
     required = {"payment", "detail", "invoice"} if item.category == "general" else {"invoice", "itinerary"}
     missing = sorted(required - roles)
+    if mixed_itineraries(sources):
+        missing.append("multiple_itineraries")
     invoices = [s for s in sources if s.role == "invoice"]
     if not invoices or pending_invoices(invoices):
         missing.append("invoice_amount")
     elif item.confirmed_amount_cents is not None and item.confirmed_amount_cents > sum(
             bill["amount_cents"] or 0 for bill in invoice_index(invoices).values()):
         missing.append("invoice_coverage")
+    trip_status = {}
     if item.category == "transport":
         trips = [s for s in sources if s.role == "itinerary"]
         pays = [(s.sha256, s) for s in sources if s.role == "payment"]
-        reconciled = (trip_confirmed and len(trips) == 1 and len(invoice_index(invoices)) == 1 and invoices
+        trip_status["trip_reconciled"] = bool(trip_confirmed and len(trips) == 1 and len(invoice_index(invoices)) == 1
                       and all(trip_invoice(trips[0], bill) for bill in invoices)
                       and pays and set(trip_matches(trips[0], pays)) == {key for key, _ in pays}
                       and item.confirmed_amount_cents == trips[0].amount_cents)
-        if not reconciled:
-            if valid_copies is not None and any(s.sha256 not in valid_copies for s in trips):
-                missing.append("itinerary_copy")
-            if not item.reason.strip():
-                missing.append("reason")
+        if any(s.sha256 not in (valid_copies or ()) for s in trips):
+            missing.append("itinerary_copy")
+        if not item.reason.strip():
+            missing.append("reason")
     conflicts = set(conflicting_numbers)
     for number, record in invoice_index(sources).items():
         if record["conflict"]:
@@ -69,7 +75,7 @@ def completeness(item: ExpenseItem, sources: Iterable[SourceFile],
     confirmed = item.confirmed_amount_cents is not None and any(s.valid_paid_amount is not None for s in payments)
     green = complete and confirmed and not item.payment_warning and not any(s.payment_exceptions for s in payments)
     return {"materials_complete": complete, "payment_confirmed": confirmed,
-            "light": "green" if green else "red", "missing": missing, "conflicts": affected}
+            "light": "green" if green else "red", "missing": missing, "conflicts": affected, **trip_status}
 
 
 _GENERIC = re.compile(r"技术服务费|客运服务费?|网约车行程|订单详情|支付明细|充值明细|账单列表|"

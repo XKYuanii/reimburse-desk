@@ -1,7 +1,7 @@
 """Transaction evidence and reconciliation. All inputs belong to the caller's snapshot."""
 from dataclasses import dataclass, field
 from hashlib import sha256
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import combinations, product
 from pathlib import PureWindowsPath
 import json
@@ -11,7 +11,7 @@ import unicodedata
 from bisect import bisect_left, bisect_right
 from .matcher import (amount, in_invoice_window, invoice_index, merchant_overlap, product_overlap,
                       reference_pair, same_merchant, trip_matches, trip_invoice, trip_rows)
-from .models import ExpenseItem, SourceFile
+from .models import ORDER_LABEL, PAYMENT_LABEL, ExpenseItem, SourceFile
 from .product_names import extended_name
 
 
@@ -20,8 +20,9 @@ def normalize_order(value):
 
 
 def labeled_orders(text):
-    return set(re.findall(r"(?:订单编号|商户订单号|订单号码?|行程单号)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,63})(?![A-Za-z0-9-])",
-                          unicodedata.normalize("NFKC", text or "")))
+    matches = re.finditer(rf"({PAYMENT_LABEL}|{ORDER_LABEL})\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9-]{{5,63}})(?![A-Za-z0-9-])",
+                          unicodedata.normalize("NFKC", text or ""))
+    return {m[2] for m in matches if re.fullmatch(ORDER_LABEL, m[1])}
 
 
 def labeled_order(text):
@@ -36,6 +37,8 @@ def strong_keys(file):
     if file.role == "invoice" and file.invoice:
         keys.add(("invoice", file.invoice.invoice_no))
     keys.update(("order", order) for order in order_numbers(file))
+    if file.payment_no:
+        keys.add(("payment", normalize_order(file.payment_no)))
     return keys
 
 
@@ -51,21 +54,32 @@ def order_numbers(file):
 
 
 def payment_groups(files):
-    """Connected components of payment originals linked by any common identifier."""
-    by_hash = {f.sha256: f for f in files if f.role == "payment"}
-    aliases = defaultdict(list)
-    for digest, f in by_hash.items():
-        for order in order_numbers(f):
-            aliases[order].append(digest)
-    while by_hash:
-        _, first = by_hash.popitem()
-        group = [first]
-        for f in group:
-            for order in order_numbers(f):
-                for digest in aliases.pop(order, []):
-                    if digest in by_hash:
-                        group.append(by_hash.pop(digest))
-        yield group
+    groups = defaultdict(dict)
+    for f in files:
+        if f.role == "payment":
+            key = ("payment", normalize_order(f.payment_no)) if f.payment_no else ("file", f.sha256)
+            groups[key][f.sha256] = f
+    return [list(group.values()) for group in groups.values()]
+
+
+def ambiguous_payments(files):
+    """An order establishes ownership, but cannot distinguish installments from screenshots."""
+    by_number = defaultdict(dict)
+    for f in files:
+        if f.role != "payment":
+            continue
+        numbers = order_numbers(f) | {normalize_order(fact["value"]) for fact in f.extracted_facts
+                                     if fact.get("field") == "legacy_identifier" and fact.get("value")}
+        for number in numbers:
+            by_number[number][f.sha256] = f
+    return [group.values() for group in by_number.values() if len(group) > 1 and any(
+        not f.payment_no for f in group.values())]
+
+
+def transport_evidence(files):
+    return any(f.role == "itinerary" or re.search(r"网约车|打车|车费|客运|出租车|运输服务", f.item_title or "")
+               or any(fact.get("field") == "category" and fact.get("value") == "transport"
+                      for fact in f.extracted_facts) for f in files)
 
 
 @dataclass(frozen=True)
@@ -84,16 +98,17 @@ class Transaction:
     def keys(self):
         return set().union(*(strong_keys(f) for f in self.files))
 
-    def summary(self, payment_warning=None):
+    def summary(self, payment_warning=None, conflicts=frozenset()):
         invoices = invoice_index(self.files)
         payments = [f for f in self.files if f.role == "payment"]
         original, _ = transaction_payment(payments, {}, legacy=self.legacy)
-        paid, _ = transaction_payment(self.files, self.allocations, legacy=self.legacy)
+        paid, issues = transaction_payment(self.files, self.allocations, legacy=self.legacy, conflicts=conflicts)
         dates = sorted({d for f in self.files if (d := f.event_date)})
         return dict(id=self.id, expense_id=self.expense_id, source_hashes=sorted(self.hashes),
                     title=draft_title(self.files), merchant=next((f.merchant or f.provider for f in self.files
                                                                 if f.merchant or f.provider), None),
                     roles=sorted({f.role for f in self.files}), date=dates[0].isoformat() if dates else None,
+                    payment_warning=payment_warning or "；".join(dict.fromkeys(issues)) or ("缺少支付记录" if not payments else ""),
                     paid_cents=None if payment_warning else paid, original_paid_cents=original,
                     invoice_cents=sum(r["amount_cents"] for r in invoices.values())
                     if invoices and all(not r["conflict"] for r in invoices.values()) else None)
@@ -139,9 +154,28 @@ def by_role(t, role):
     return [f for f in t.files if f.role == role]
 
 
+def order_installment_total(tx):
+    pays = by_role(tx, "payment")
+    if len(pays) < 2 or tx.allocations or not all(p.payment_no for p in pays):
+        return None
+    if not set.intersection(*(order_numbers(p) for p in pays)) or len(payment_groups(pays)) < 2:
+        return None
+    return transaction_payment(pays, {})[0]
+
+
 def pair_evidence(left, right):
     comparable = [(x, y, delta) for x, y in product(left.files, right.files)
                   if (delta := reference_pair(x, y)) is not None]
+    for tx, other in ((left, right), (right, left)):
+        total = order_installment_total(tx)
+        if total is not None:
+            for support in other.files:
+                if support.role not in ("detail", "invoice"):
+                    continue
+                matches = [(p, support, reference_pair(p.model_copy(update={"paid_amount_cents": total}), support))
+                           for p in by_role(tx, "payment")]
+                if all(delta is not None for _, _, delta in matches):
+                    comparable.extend(matches)
     if not comparable:
         return None
     if any(by_role(t, "invoice") and by_role(other, "payment") for t, other in ((left, right), (right, left))):
@@ -173,6 +207,8 @@ def pair_evidence(left, right):
 def relation(left, right, rejections, *, sealed=False):
     if sealed or denied(left.hashes, right.hashes, rejections):
         return None
+    if len({f.sha256 for t in (left, right) for f in by_role(t, "itinerary")}) > 1:
+        return None
     if left.keys & right.keys:
         return "strong"
     if any(f.status != "parsed" or f.role_review_required or f.role == "other" for f in (*left.files, *right.files)):
@@ -180,31 +216,23 @@ def relation(left, right, rejections, *, sealed=False):
     a, b = left.files, right.files
     roles = {f.role for f in a} & {f.role for f in b}
     if roles or all(any(k == "order" for k, _ in t.keys) for t in (left, right)):
-        if "payment" not in roles or left.expense_id == right.expense_id:
-            return None
-        for x, y in product(by_role(left, "payment"), by_role(right, "payment")):
-            if (x.event_date and y.event_date and x.valid_paid_amount is not None and y.valid_paid_amount is not None
-                    and (x.event_date == y.event_date or product_overlap(x, y))
-                    and (not x.merchant or not y.merchant or merchant_overlap(x.merchant, y.merchant)
-                         or product_overlap(x, y))):
-                return "combine"
         return None
     return "bind" if pair_evidence(left, right) else None
 
 
 def candidate_pairs(groups, strong_only=False):
-    identifiers, days, amounts = defaultdict(set), defaultdict(set), defaultdict(set)
+    identifiers, amounts = defaultdict(set), defaultdict(set)
     by_id = {t.id: t for t in groups}
     for t in groups:
         for key in t.keys:
             identifiers[key].add(t.id)
         if not strong_only:
+            if (total := order_installment_total(t)) is not None:
+                amounts[total].add(t.id)
             for f in t.files:
-                if f.event_date and f.role == "payment":
-                    days[f.event_date].add(t.id)
                 if (cents := amount(f)) is not None:
                     amounts[cents].add(t.id)
-    pairs = {pair for ids in (*identifiers.values(), *days.values()) for pair in combinations(sorted(ids), 2)}
+    pairs = {pair for ids in identifiers.values() for pair in combinations(sorted(ids), 2)}
     values = sorted(amounts)
     for face, ids in amounts.items():
         for paid in values[bisect_left(values, face - min(100, face // 20)):bisect_right(values, face)]:
@@ -271,6 +299,9 @@ def statement_for(detail, selected):
         return True
     if detail.merchant:
         return False
+    if rows and Counter((r.get("date"), r.get("amount_cents")) for r in rows) == Counter(
+            (str(p.event_date), p.valid_paid_amount) for _, p in selected):
+        return True
     dates = {str(p.event_date) for _, p in selected}
     if rows:
         return dates <= {r.get("date") for r in rows} and any(
@@ -280,7 +311,7 @@ def statement_for(detail, selected):
             ("充值" in title and "充值" in (p.item_title or "")) for _, p in selected)
 
 
-def group_plans(groups, standalone_details=None, include_order_group=None):
+def group_plans(groups, standalone_details=None, include_order_group=None, transport_owners=()):
     """Keep payable transactions separate, including partially bound trip originals."""
     debits = [(t, p) for t in groups if (p := _payment_parts(t))]
     pools = [(t, p) for t, p in debits if not by_role(t, "invoice") and not by_role(t, "itinerary")]
@@ -288,16 +319,16 @@ def group_plans(groups, standalone_details=None, include_order_group=None):
     trips = [(t, trip) for t in groups for trip in by_role(t, "itinerary") if trip_rows(trip)]
     carriers = {row.get("provider") or trip.provider for _, trip in trips for row in trip_rows(trip)}
     for trip_tx, trip in trips:
-        for invoice_tx, invoice in bills:
-            if not trip_invoice(trip, invoice):
-                continue
-            sellers = {name for name in carriers if name and name in (invoice.merchant or "")}
+        matching = [(t, f) for t, f in bills if trip_invoice(trip, f) and
+                    not any(other.sha256 != trip.sha256 for other in by_role(t, "itinerary"))]
+        for invoice_tx, invoice in matching or [(None, None)]:
+            sellers = {name for name in carriers if invoice and name and name in (invoice.merchant or "")}
             trip_carriers = {r.get("provider") or trip.provider for r in trip_rows(trip)}
             if sellers and not trip_carriers & sellers:
                 continue
-            anchors = {t.id: t for t in (trip_tx, invoice_tx)}
+            anchors = {t.id: t for t in (trip_tx, invoice_tx) if t}
             evidence = [f for t in anchors.values() for f in t.files]
-            if len(invoice_index(evidence)) != 1 or sum(f.role == "itinerary" for f in evidence) != 1:
+            if len(invoice_index(evidence)) != int(invoice is not None) or sum(f.role == "itinerary" for f in evidence) != 1:
                 continue
             available = [(t, p) for t, p in debits if t.id in anchors or
                          (not by_role(t, "invoice") and not by_role(t, "itinerary"))]
@@ -307,25 +338,35 @@ def group_plans(groups, standalone_details=None, include_order_group=None):
             by_id = {t.id: t for t, _ in available}
             parts = {key: by_id[key] for key in sequence}
             parts.update(anchors)
+            if not invoice and len({t.expense_id for t in parts.values()}) == 1:
+                continue
             yield ("trip", list(parts.values()),
                    dict(rows=[dict(date=r["date"], amount_cents=r["amount_cents"], transaction_id=key)
                               for r, key in zip(trip_rows(trip), sequence)],
-                        evidence=["行程日期、逐行实付与票面合计相符"], missing=[], delta_cents=0,
-                        paid_cents=trip.amount_cents, invoice_cents=invoice.invoice.amount_cents))
+                        evidence=["行程日期与逐行实付相符"], missing=[] if invoice else ["待补发票"],
+                        paid_cents=trip.amount_cents, **({"invoice_cents":invoice.invoice.amount_cents, "delta_cents":0} if invoice else {})))
 
-    invoices = [(t, f) for t, f in bills if not by_role(t, "payment") and not by_role(t, "itinerary")]
+    pools = [(t, p) for t, p in pools if t.expense_id not in transport_owners and not transport_evidence(t.files)]
+    invoices = [(t, f) for t, f in bills if not by_role(t, "payment") and
+                t.expense_id not in transport_owners and not transport_evidence(t.files)]
     details = [t for t in groups if len(t.files) == 1 and t.files[0].role == "detail" and
                (standalone_details is None or t.id in standalone_details)]
+    invoiced_details = set()
     for invoice_tx, invoice in invoices:
         face = invoice.invoice.amount_cents
-        eligible = [(t, p) for t, p in pools if same_merchant(p.merchant, invoice.merchant)
-                    and in_invoice_window(p.event_date, invoice)]
+        refs = {normalize_order(v) for v in labeled_orders(invoice.remarks)}
+        refs.update(normalize_order(v) for f in invoice.extracted_facts if f.get("field") == "invoice_order_refs"
+                    for v in f["value"])
+        eligible = [(t, p) for t, p in pools if in_invoice_window(p.event_date, invoice)
+                    and (bool(refs & order_numbers(p)) if refs else same_merchant(p.merchant, invoice.merchant))]
         if any(p.valid_paid_amount == face for _, p in eligible):
             continue
-        eligible = [(t, p) for t, p in eligible if order_numbers(p) and p.valid_paid_amount < face]
+        eligible = [(t, p) for t, p in eligible if (order_numbers(p) or p.payment_no) and p.valid_paid_amount < face]
         first_plan = None
         for selected in _subsets(eligible, face):
-            if any(not same_merchant(x.merchant, y.merchant) or order_numbers(x) & order_numbers(y)
+            if refs and refs != set().union(*(order_numbers(p) for _, p in selected)):
+                continue
+            if any((not refs and not same_merchant(x.merchant, y.merchant)) or order_numbers(x) & order_numbers(y)
                    for (_, x), (_, y) in combinations(selected, 2)):
                 continue
             extra = [t for t in details if any(statement_for(f, selected) for f in t.files)]
@@ -337,11 +378,29 @@ def group_plans(groups, standalone_details=None, include_order_group=None):
                 break
             total = sum(p.valid_paid_amount for _, p in selected)
             first_plan = ("multi_order", parts,
-                          dict(evidence=["同一商户、不同订单", "实付合计与票面核对"],
+                          dict(evidence=["发票列明订单号" if refs else "同一商户的独立支付", "实付合计与票面核对"],
                                missing=[] if extra or by_role(invoice_tx, "detail") else ["未配套账单明细"],
                                paid_cents=total, invoice_cents=face, delta_cents=face - total))
         if first_plan:
+            invoiced_details.update(t.id for t in first_plan[1] if t in details)
             yield first_plan
+    for detail_tx in details:
+        if detail_tx.id in invoiced_details:
+            continue
+        detail = detail_tx.files[0]
+        rows = [f["value"] for f in detail.extracted_facts if f.get("field") == "statement_row"]
+        if len(rows) < 2 or not all(isinstance(r, dict) and r.get("date") and r.get("amount_cents") for r in rows):
+            continue
+        counts = Counter((r["date"], r["amount_cents"]) for r in rows)
+        selected = [(t, p) for t, p in pools if (order_numbers(p) or p.payment_no)
+                    and (str(p.event_date), p.valid_paid_amount) in counts
+                    and (not detail.merchant or same_merchant(detail.merchant, p.merchant))]
+        if Counter((str(p.event_date), p.valid_paid_amount) for _, p in selected) != counts:
+            continue
+        parts = [t for t, _ in selected] + [detail_tx]
+        if len({t.expense_id for t in parts}) > 1 and (not include_order_group or include_order_group(parts)):
+            yield "multi_order", parts, dict(evidence=["账单逐行日期与实付相符"], missing=["待补发票"],
+                                            paid_cents=sum(p.valid_paid_amount for _, p in selected))
 
 
 def transaction_fingerprint(t):
@@ -356,6 +415,10 @@ def duplicate_payment_warnings(transactions):
             if f.role == "payment":
                 links[f.sha256].append(t)
     warnings = {}
+    for group in ambiguous_payments(f for t in transactions for f in t.files):
+        owners = {t.id for f in group for t in links[f.sha256]}
+        if len(owners) > 1:
+            warnings.update(dict.fromkeys(owners, "同一订单的支付流水不明，请核对各笔实付"))
     for group in payment_groups(f for t in transactions for f in t.files):
         claims = [(t, t.allocations.get(f.sha256)) for f in group for t in links[f.sha256]]
         if len({t.id for t, _ in claims}) < 2:
@@ -384,10 +447,13 @@ def transaction_payment(files, allocated, *, legacy=False, conflicts=frozenset()
             warnings.extend(w for w in f.payment_exceptions if w in {
                 "交易方向或状态不符合已支付支出", "非人民币交易", "金额单位非货币", "支付金额证据冲突"})
     groups = list(payment_groups(files))
-    unidentified = set()
+    if ambiguous_payments(files):
+        warnings.append("同一订单的支付流水不明，请核对各笔实付")
     for group in groups:
         for f in group:
             warnings.extend(f.payment_exceptions)
+            if any(fact.get("field") == "legacy_identifier" for fact in f.extracted_facts):
+                warnings.append("旧凭据的单号类型不明，请重读原件并核对实付")
         originals = {f.valid_paid_amount for f in group}
         shares = {allocated[f.sha256] for f in group if f.sha256 in allocated}
         if None in originals:
@@ -399,10 +465,8 @@ def transaction_payment(files, allocated, *, legacy=False, conflicts=frozenset()
             if shares and (len(shares) != 1 or None in shares or max(shares) > original):
                 warnings.append("支付凭证分摊待核对")
                 continue
-            if not order_numbers(group[0]):
-                if original in unidentified or (not legacy and len(groups) > 1):
-                    warnings.append("多张支付凭证缺少交易号，请核对")
-                unidentified.add(original)
+            if not group[0].payment_no and not order_numbers(group[0]) and len(groups) > 1:
+                warnings.append("多张支付凭证缺少交易号，请核对")
             amounts.append(next(iter(shares), original))
     total = sum(amounts) if amounts else None
     if total is not None and invoices and total > sum(r["amount_cents"] or 0 for r in invoices.values()):
@@ -412,12 +476,12 @@ def transaction_payment(files, allocated, *, legacy=False, conflicts=frozenset()
 
 def lock_evidence(payments):
     evidence = sorted((s.sha256, s.role, s.status, s.paid_amount_cents, s.payment_exceptions,
-                       s.order_no, s.valid_paid_amount) for s in payments)
+                       s.order_no, s.valid_paid_amount, *((s.payment_no,) if s.payment_no else ())) for s in payments)
     return sha256(json.dumps(evidence).encode()).hexdigest() if evidence else ""
 
 
-def reconcile_expense(item: ExpenseItem, groups, conflicts, payment_warnings=None):
-    files = [f for t in groups for f in t.files]
+def reconcile_expense(item: ExpenseItem, groups, conflicts, payment_warnings=None, shared=()):
+    files = [f for t in groups for f in t.files] + list(shared)
     payments = [f for f in files if f.role == "payment"]
     warnings, amounts = [], []
     for t in groups:
@@ -430,6 +494,13 @@ def reconcile_expense(item: ExpenseItem, groups, conflicts, payment_warnings=Non
     total = sum(amounts) if groups and len(amounts) == len(groups) else None
     if len(groups) > 1 and total is None:
         warnings.append("部分交易缺少有效支付依据")
+    if shared:
+        _, shared_issues = transaction_payment(shared, {}, conflicts=conflicts)
+        warnings.extend(shared_issues)
+        bills = invoice_index(files)
+        if (total is not None and invoice_index(shared)
+                and total > sum(r["amount_cents"] or 0 for r in bills.values())):
+            warnings.append("实付合计高于票面，请核对")
     confirmed = None
     reference = item.manual_amount_cents
     origin = "manual" if reference is not None and not item.auto_created else "estimated"
@@ -462,7 +533,7 @@ def reconcile_expense(item: ExpenseItem, groups, conflicts, payment_warnings=Non
                   payment_state=state, payment_warning="；".join(dict.fromkeys(warnings)))
     if item.auto_created and files and not item.sealed:
         if not item.title_locked:
-            fields["title"] = expense_draft_title(groups, item.reason)
+            fields["title"] = expense_draft_title(groups, item.reason) if groups else draft_title(shared, item.reason)
         if not item.category_locked:
             transport = any(f.role == "itinerary" or any(fact.get("field") == "category"
                             and fact.get("value") == "transport" for fact in f.extracted_facts) for f in files)

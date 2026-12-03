@@ -1,12 +1,13 @@
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 from backend.core.bundler import draft_title
-from backend.core.models import ExpenseItem, SourceFile
+from backend.core.models import ORDER_LABEL, PAYMENT_LABEL, ExpenseItem, SourceFile
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 _TEXT_LLM_CACHE = """
 CREATE TABLE IF NOT EXISTS text_llm_cache (
     text_sha256 TEXT NOT NULL, prompt_version TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL,
@@ -38,6 +39,11 @@ CREATE TABLE IF NOT EXISTS attachments (
     copy_hash TEXT, copy_mode TEXT,
     PRIMARY KEY(expense_id, sha256)
 );
+CREATE TABLE IF NOT EXISTS ignored_candidates (
+    expense_id TEXT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL REFERENCES sources(sha256) ON DELETE CASCADE,
+    PRIMARY KEY(expense_id, sha256)
+);
 CREATE TABLE IF NOT EXISTS retired_copies (digest TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS payout_reconciliations (
     idempotency_key TEXT PRIMARY KEY NOT NULL,
@@ -56,6 +62,16 @@ WHEN OLD.copy_hash IS NOT NULL BEGIN
 END;
 CREATE INDEX IF NOT EXISTS attachments_by_copy ON attachments(copy_hash);
 CREATE INDEX IF NOT EXISTS attachments_by_file ON attachments(sha256);
+CREATE TRIGGER IF NOT EXISTS invalidate_statement_summary AFTER UPDATE OF title,expense_date ON expenses
+WHEN OLD.title IS NOT NEW.title OR OLD.expense_date IS NOT NEW.expense_date BEGIN
+    UPDATE attachments SET copy_hash=NULL,copy_mode=NULL WHERE expense_id=NEW.id AND copy_mode='standalone';
+END;
+CREATE TRIGGER IF NOT EXISTS invalidate_moved_statement AFTER UPDATE OF expense_id ON attachments
+WHEN OLD.expense_id != NEW.expense_id AND NEW.copy_hash IS NOT NULL AND
+    (NEW.copy_mode='standalone' OR EXISTS (SELECT 1 FROM attachments
+        WHERE expense_id=NEW.expense_id AND copy_mode='standalone')) BEGIN
+    UPDATE attachments SET copy_hash=NULL,copy_mode=NULL WHERE expense_id=NEW.expense_id AND sha256=NEW.sha256;
+END;
 CREATE TABLE IF NOT EXISTS transactions (
     id TEXT PRIMARY KEY, expense_id TEXT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
     legacy INTEGER NOT NULL DEFAULT 0
@@ -236,7 +252,7 @@ class Database:
                              OR OLD.submitted_amount_cents IS NOT NEW.submitted_amount_cents
                            BEGIN UPDATE expenses SET amount_version=amount_version+1 WHERE id=NEW.id; END""")
                 for table in ("sources", "recognition_jobs", "attachments", "expenses", "captures",
-                              "transactions", "bundle_rejections", "bundle_group_rejections", "payout_reconciliations"):
+                              "ignored_candidates", "transactions", "bundle_rejections", "bundle_group_rejections", "payout_reconciliations"):
                     for event in ("INSERT", "UPDATE", "DELETE"):
                         db.execute(f"""CREATE TRIGGER IF NOT EXISTS revision_{table}_{event} AFTER {event} ON {table}
                                        BEGIN UPDATE workspace_revision SET revision=revision+1 WHERE id=1; END""")
@@ -259,6 +275,23 @@ class Database:
 
 def source_from_row(row) -> SourceFile:
     record = SourceFile.model_validate_json(row["parse_json"])
+    if record.role in ("payment", "detail") and "payment_no" not in record.model_fields_set and record.order_no:
+        # Earlier receipts stored both kinds under order_no. Recover only identifiers
+        # whose original OCR label survives. Keep unclassified values for manual review.
+        facts = []
+        ids = {}
+        for fact in record.extracted_facts:
+            if fact.get("field") == "order_no":
+                label = str(fact.get("snippet", "")).split(" ", 1)[0]
+                key = ("payment_no" if re.fullmatch(PAYMENT_LABEL, label) else
+                       "order_no" if re.fullmatch(ORDER_LABEL, label) else "legacy_identifier")
+                fact = {**fact, "field": key}
+                ids.setdefault(key, fact.get("value"))
+            facts.append(fact)
+        if not ids:
+            facts.append(dict(field="legacy_identifier", value=record.order_no))
+        record = record.model_copy(update={"order_no": ids.get("order_no"), "payment_no": ids.get("payment_no"),
+                                           "extracted_facts": facts})
     # A different stored role is evidence of an edit in the original schema.
     if row["role"] != record.role or record.manual_role:
         return record.model_copy(update={"role": row["role"], "manual_role": True, "role_review_required": False})

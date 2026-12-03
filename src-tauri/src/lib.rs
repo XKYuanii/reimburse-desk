@@ -376,10 +376,13 @@ fn launch() -> Result<(), String> {
                 let _ = win.emit_to("main", "desktop-drop-hover", false);
             }
             WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) => {
-                let granted =
-                    win.state::<Selection>()
-                        .drop_files(paths.clone(), position.x, position.y);
-                let _ = win.emit_to("main", "desktop-file-drop", granted);
+                let window = win.clone();
+                let paths = paths.clone();
+                let (x, y) = (position.x, position.y);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let granted = window.state::<Selection>().drop_files(paths, x, y);
+                    let _ = window.emit_to("main", "desktop-file-drop", granted);
+                });
             }
             _ => {}
         })

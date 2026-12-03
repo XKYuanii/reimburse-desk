@@ -1,6 +1,6 @@
 import { RoleSelect } from './components/RoleSelect'
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { ApiError, errorText, get, mutate, progressNames, request, type Expense, type Orientation, type SourceFile } from './api'
+import { ApiError, canPreview, errorText, get, mutate, progressNames, request, type Expense, type Orientation, type SourceFile } from './api'
 
 import { isDesktop, localWorkspace, openOriginalFile, openUprightFile } from './desktop/bridge'
 
@@ -19,6 +19,32 @@ function releasePreview(url: string) {
   if (url) window.setTimeout(()=>URL.revokeObjectURL(url), 1500)
 }
 
+export function FileOriginal({file, close}: {file: SourceFile; close: (viewed: boolean) => void}) {
+  const [url, setUrl] = useState('')
+  const [xml, setXml] = useState('')
+  const [error, setError] = useState('')
+  useEffect(() => {
+    const abort = new AbortController()
+    let objectUrl = ''
+    async function load() {
+      const data = await (await request('/files/' + file.sha256 + '/original', {signal: abort.signal})).blob()
+      const content = file.format === 'xml' ? await data.text() : ''
+      if (!abort.signal.aborted) {
+        objectUrl = URL.createObjectURL(data)
+        setUrl(objectUrl); setXml(content)
+      }
+    }
+    void load().catch(e => { if (!abort.signal.aborted) setError(errorText(e)) })
+    return () => { abort.abort(); if (objectUrl) window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500) }
+  }, [file.sha256, file.format])
+  return <Modal title={file.original_name} wide onClose={() => close(!!xml)}><div className="form-body">
+    {xml && <pre className="original-xml">{xml}</pre>}
+    {error ? <p className="error" role="alert">{error}</p> : url ?
+      <a className="text-button" href={url} download={file.original_name} onClick={() => close(true)}>下载原件</a> :
+      <p role="status">正在读取原件…</p>}
+  </div></Modal>
+}
+
 interface PreviewProps {
   file: SourceFile; label: string; refresh: () => Promise<void>; locked?: boolean; thumbnail?: boolean; inline?: boolean
 }
@@ -32,9 +58,9 @@ export function PreviewProvider({ files, items, refresh, children }: {
   const [selected,setSelected] = useState<SelectedPreview|null>(null)
   const file = selected && files.find(f=>f.sha256 === selected.digest)
   return <PreviewContext.Provider value={setSelected}>{children}
-    {selected && file && <PreviewDialog key={file.sha256} file={file} label={selected.label}
+    {selected && file && (canPreview(file) ? <PreviewDialog key={file.sha256} file={file} label={selected.label}
       seed={selected.seed} refresh={refresh} close={()=>setSelected(null)}
-      locked={selected.locked || items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===file.sha256))}/>}
+      locked={selected.locked || items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===file.sha256))}/> : <FileOriginal file={file} close={()=>setSelected(null)}/>)}
   </PreviewContext.Provider>
 }
 
@@ -92,7 +118,7 @@ function PreviewTrigger({ file, label, refresh, locked=false, thumbnail=false, i
   const select = useContext(PreviewContext)
   const {asset,error} = usePreviewAsset('/files/'+file.sha256,file.rotation_version ?? 0,thumbnail || inline,0,refresh)
   return <button type="button" className={inline?'inline-original':thumbnail?'thumb-button':'text-button'} aria-label={label}
-    onClick={()=>select?.({digest:file.sha256,label,seed:asset,locked})}>{inline || thumbnail ? error || previewContent(asset,label,false) : label}
+    onClick={()=>select?.({digest:file.sha256,label:label==='查看原件' ? file.original_name : label,seed:asset,locked})}>{inline || thumbnail ? error || previewContent(asset,label,false) : label}
     {inline && <span className="expand-original"><Icon name="expand" size={13}/>放大</span>}</button>
 }
 
@@ -236,10 +262,10 @@ export function WorkspaceEmpty({ icon, title, description, className = 'empty-st
     {title && <strong>{title}</strong>}{description && <p>{description}</p>}</div>
 }
 export function Status({ item }: { item: Expense }) {
-  if (item.legacy_sealed) return <span className="badge protected">历史封板·进度待确认</span>
-  if (item.progress==='submitted' || item.progress==='reimbursed') return <span className="badge protected">{progressNames[item.progress]}</span>
-  const ready = item.status.light === 'green'
-  return <span className={'badge ' + (ready ? 'green' : 'red')}><i />{ready ? '可申报' : item.status.materials_complete ? (item.payment_warning ? '材料齐套·待核对' : '材料齐套·待确认实付') : '待补齐'}</span>
+  if (item.legacy_sealed) return <span className="badge progress-legacy">历史封板·进度待确认</span>
+  const next = item.status.light === 'green' ? '可申报' : item.payment_warning || item.status.materials_complete ? '待核对' : '待补齐'
+  return <span className={'badge progress-' + item.progress}>{progressNames[item.progress]}
+    {item.progress==='unsubmitted' && <span className="progress-hint">· {next}</span>}</span>
 }
 export async function copyText(text: string): Promise<boolean> {
   try {

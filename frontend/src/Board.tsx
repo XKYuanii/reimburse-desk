@@ -1,9 +1,10 @@
 import { useLayoutEffect, useState, type ReactNode } from 'react'
 import { PayoutReconcileModal } from './components/PayoutReconcileModal'
+import { ExportRange } from './components/ExportDialogs'
 import { BundleSuggestions } from './components/BundleSuggestions'
 import { ProgressBadge, useExpenseContextMenu } from './components/ExpenseMenu'
 import { ProgressControl } from './components/ProgressControl'
-import { confirmedClaim, displayClaim, progressNames, amountLabel, mutate, type BundleSuggestion, type SourceFile, categoryNames, errorText, issues, money, yuan, type Expense } from './api'
+import { confirmedClaim, displayClaim, progressNames, amountLabel, mutate, type BundleSuggestion, type SourceFile, categoryNames, errorText, issues, reasonIssue, money, yuan, type Expense } from './api'
 import { Icon, ListCheck, PaperArt, WorkspaceEmpty } from './ui'
 
 export function Summary({ items }: { items: Expense[] }) {
@@ -32,7 +33,9 @@ export function byProgress(items:Expense[], progress:string) {
 export function readyForSubmission(items:Expense[]) {
   return items.filter(i=>i.progress==='unsubmitted' && !i.sealed && i.status.light==='green')
 }
-export function Board({ review, items, files, ids, setSelected, notify, suggestions, analyze, refresh, inspect, current, onCurrent, onExport, onDelete }: {
+export function Board({ children, review, items, files, ids, setSelected, notify, suggestions, analyze, refresh, inspect, current, onCurrent, onExport, onDelete, editReason, newExpense, rangeOpen, setRangeOpen }: {
+  children?: ReactNode; newExpense: () => void; rangeOpen: boolean; setRangeOpen: (value:boolean) => void
+  editReason: (item: Expense) => void
   analyze?: () => Promise<string>
   onDelete:(items:Expense[])=>void; review: ReactNode; ids: string[]; setSelected: (ids: string[]) => void
   onCurrent: (id: string) => void
@@ -53,7 +56,6 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
 
   const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
-  const [exporting, setExporting] = useState(false)
   const [error, setError] = useState('')
   const [progress,setProgress] = useState('all')
   const pool = byProgress(items,progress)
@@ -76,27 +78,27 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
     const others = ids.filter(id => !shown.some(item => item.id === id))
     setSelected(allShown ? others : [...others, ...shown.map(item => item.id)])
   }
-  async function download() {
-    setError(''); setExporting(true)
-    try { await onExport(ids) }
-    catch (e) { setError(errorText(e)) } finally { setExporting(false) }
-  }
   async function change(path: string, message: string, body?: object) {
     setActing(true); setError('')
     try { await mutate(path, 'POST', body); await refresh(); notify(message) }
     catch (e) { setError(errorText(e)); await refresh() } finally { setActing(false) }
   }
-  return <>{analyze && <div className="bundle-analyze"><button className="btn secondary" disabled={analyzing}
+  return <><div className="page-heading"><div><h1>报销单工作台</h1></div><div className="actions">
+    <button className="btn primary" onClick={()=>ids.length ? void onExport(ids) : setRangeOpen(true)}><Icon name="download" size={16}/>
+      {ids.length ? '导出所选（'+ids.length+'）' : '导出报销包'}</button>
+    <button className="btn secondary" onClick={()=>setPayout(true)}>到账核对</button>
+    <button className="text-button" onClick={newExpense}><Icon name="plus" size={16}/>新建事项</button>
+  </div></div>
+    {rangeOpen && <ExportRange rows={shown} ready={ready} close={()=>setRangeOpen(false)} confirm={chosen=>{setRangeOpen(false);void onExport(chosen)}}/>}
+    {payout && <PayoutReconcileModal ids={ids} close={()=>setPayout(false)} refresh={refresh} notify={notify}/>}
+    {children}
+    {analyze && <div className="bundle-analyze"><button className="btn secondary" disabled={analyzing}
     onClick={()=>void analyzeOnce()}><Icon name="spark" size={15}/>{analyzing ? '正在分析…' : '大模型分析未归集事项'}</button></div>}
     <BundleSuggestions cards={suggestions} files={files} refresh={refresh} notify={notify}/>
     <div className="workbench"><section className="card board-list">
     <div className="section-head"><div className="heading-icon"><Icon name="list" size={19} /><h2>报销事项</h2></div>
       <div className="actions">{ids.length > 1 && <button className="btn secondary" disabled={acting || items.some(i => ids.includes(i.id) && i.sealed)}
-        title="保留最先选择的事项" onClick={() => void change('/expenses/merge', '已合并事项', {expense_ids: ids})}>合并事项</button>}
-      <button className="btn secondary payout-trigger" onClick={()=>setPayout(true)}>到账核对</button>
-      {items.length>0 && <button className="btn secondary export" disabled={!ids.length || exporting} onClick={download}><Icon name="download" size={16} />
-        {exporting ? '正在导出…' : '导出所选'}</button>}</div></div>
-    {payout && <PayoutReconcileModal ids={ids} close={()=>setPayout(false)} refresh={refresh} notify={notify}/>}
+        title="保留最先选择的事项" onClick={() => void change('/expenses/merge', '已合并事项', {expense_ids: ids})}>合并事项</button>}</div></div>
     {items.length > 0 && <div className="list-tools"><div className="segments" aria-label="齐套状态筛选">
       {([['all', '全部', pool.length], ['green', '可申报', green], ['red', '待补齐', pool.length - green]] as const).map(([v, label, count]) =>
         <button key={v} aria-pressed={filter === v} className={filter === v ? 'active' : ''} onClick={() => setFilter(v)}>{label}<span>{count}</span></button>)}
@@ -115,13 +117,16 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
           onChange={() => setSelected(ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id])} /></td>
         <td className="item-name"><a href={'#expense/' + item.id} onClick={e=>{if(inspect){e.preventDefault();inspect(item.id)}}}>{item.title}</a>{description(item) && <small>{description(item)}</small>}<small>{item.expense_date || '未填写日期'} · {item.attachments.length} 份材料</small></td>
         <td className="category">{categoryNames[item.category]}</td><td className="claim">{money(displayClaim(item))}{amountLabel(item) && <small>{amountLabel(item)}</small>}</td>
-        <td className="status-cell"><ProgressBadge item={item} />{issues(item) && <small>{issues(item)}</small>}</td>
+        <td className="status-cell"><ProgressBadge item={item} />
+          {!item.sealed && reasonIssue(item) && <button type="button" className="text-button reason-issue"
+            onClick={() => { onCurrent(item.id); editReason(item) }}>{reasonIssue(item)}</button>}
+          {issues(item, item.sealed) && <small>{issues(item, item.sealed)}</small>}</td>
         <td className="row-link"><a href={'#expense/' + item.id} aria-label={'查看' + item.title}><Icon name="chevron" size={16} /></a></td>
       </tr>)}</tbody></table></div> :
       items.length > 0 ? <div className="empty-state"><Icon name="receipt" size={28}/><strong>没有匹配的报销事项</strong>
         <button className="text-button" onClick={() => { setFilter('all'); setSearch(''); setProgress('all') }}>清除筛选</button></div> :
       <WorkspaceEmpty icon="receipt" title="暂无报销事项" description="拖入报销材料可自动创建草稿，也可点击「新建事项」。" />}
-    {(shown.length > 0 || ids.length > 0) && <div className="table-foot"><span>已选择 <b>{ids.length}</b> 项</span>{ids.length>0 && <><ProgressControl items={selectedItems} refresh={refresh}/><button className="text-button danger" onClick={()=>onDelete(selectedItems)}>删除所选</button></>}<button className="text-button" disabled={!ready.length || exporting} onClick={() => setSelected(ready.map(i => i.id))}>全选可申报项</button></div>}
+    {(shown.length > 0 || ids.length > 0) && <div className="table-foot"><span>已选择 <b>{ids.length}</b> 项</span>{ids.length>0 && <><ProgressControl items={selectedItems} refresh={refresh}/><button className="text-button danger" onClick={()=>onDelete(selectedItems)}>删除所选</button></>}<button className="text-button" disabled={!ready.length} onClick={() => setSelected(ready.map(i => i.id))}>全选可申报项</button></div>}
     {error && <p className="error inset" role="alert">{error}</p>}
   </section>{review}</div></>
 }

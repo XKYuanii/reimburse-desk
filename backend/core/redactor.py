@@ -5,9 +5,10 @@ import re
 from unicodedata import normalize
 
 from .ocr_text import _CURRENCY_ONLY, _DEBIT, _PAID, _lines
+from .models import ORDER_LABEL, PAYMENT_LABEL
 
 
-_ORDER = r"商户订单号|商家订单号|交易订单号|订单编号|订单号码?|商户单号|交易单号|交易号|支付单号|流水号|行程单号"
+_ORDER = ORDER_LABEL + "|" + PAYMENT_LABEL
 _INVOICE = r"发票号码?|Invoice\s*(?:No\.?|Number)"
 _LABEL = re.compile(rf"({_ORDER}|{_INVOICE})\s*[:#]?\s*", re.I)
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{3,95}(?![a-zA-Z0-9_-])")
@@ -101,6 +102,7 @@ class RedactedText:
     originals: tuple[str, ...] = field(repr=False)
     visible: dict[str, str] = field(repr=False)
     placeholders: dict[str, str] = field(repr=False)
+    order_fields: dict[str, set[str]] = field(default_factory=dict, repr=False)
 
 
 def redact(text: str, max_input_chars: int = 4000) -> RedactedText:
@@ -116,17 +118,21 @@ def redact(text: str, max_input_chars: int = 4000) -> RedactedText:
     projected = []
     private_values = _shipping_values(text)
 
-    def alias(kind, value):
+    order_fields = {}
+    def alias(kind, value, label):
         key = (kind, value)
         if key not in aliases:
             counters[kind] += 1
             aliases[key] = f"[{kind}_{counters[kind]}]"
             originals[aliases[key]] = value
+        if kind == "ORD":
+            name = "payment_no" if re.fullmatch(PAYMENT_LABEL, label) else "order_no"
+            order_fields.setdefault(aliases[key], set()).add(name)
         return aliases[key]
 
     for index, line in enumerate(lines, 1):
         labels = list(_LABEL.finditer(line))
-        kind = pending
+        kind, id_label = pending or (None, "")
         pending = None
         # Never trust placeholders already printed on a receipt. Only this pass can mint one.
         if labels:
@@ -137,13 +143,13 @@ def redact(text: str, max_input_chars: int = 4000) -> RedactedText:
                 parts.append(label[1])
                 token = _ID.match(re.sub(r"(?<=\d) +(?=\d)", "", tail))
                 if token and (kind == "ORD" or re.fullmatch(r"\d{20}", token[0])):
-                    parts.append(alias(kind, token[0]))
+                    parts.append(alias(kind, token[0], label[1]))
                 elif not tail and i == len(labels)-1:
-                    pending = kind
+                    pending = kind, label[1]
             safe = " ".join(parts)
             private_continuation = None
         elif (kind and _ID.fullmatch(line.replace(" ", "")) and (kind == "ORD" or re.fullmatch(r"\d{20}", line.replace(" ", "")))) or re.fullmatch(r"\d{20}", line):
-            safe = alias(kind or "INV", line.replace(" ", ""))
+            safe = alias(kind or "INV", line.replace(" ", ""), id_label)
             private_continuation = None
         else:
             private = next((name for name, pattern in _PRIVATE if pattern.search(line)), None)
@@ -191,4 +197,5 @@ def redact(text: str, max_input_chars: int = 4000) -> RedactedText:
         visible[f"L{index}"] = safe
     outbound = "\n".join(numbered)
     referenced = set(_REFERENCE.findall(outbound))
-    return RedactedText(outbound, lines, visible, {k: v for k, v in originals.items() if k in referenced})
+    return RedactedText(outbound, lines, visible, {k: v for k, v in originals.items() if k in referenced},
+                        {k: v for k, v in order_fields.items() if k in referenced})

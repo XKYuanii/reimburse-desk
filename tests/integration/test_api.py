@@ -4,10 +4,12 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import BytesIO
+from threading import Event
 from zipfile import ZipFile
 from urllib.parse import unquote
 
 from openpyxl import load_workbook
+from pypdf import PdfReader
 from backend.core.matcher import content_hash
 
 
@@ -61,7 +63,7 @@ def test_invoice_conflict_visible_even_if_second_source_unlinked(api, xml, numbe
             assert "manifest.json" not in archive.namelist()
             wb = load_workbook(BytesIO(archive.read("报销清单.xlsx")))
             assert wb.sheetnames == ["报销事项"]
-            assert list(wb.active.values) == [("项目", "申报金额"), ("服务（待核对）", None), ("申报合计", 0)]
+            assert list(wb.active.values) == [("项目", "申报金额"), ("服务（待核对）", None), ("申报合计", "待核对")]
     assert api.request("GET", item).json()["status"] == {"light": "red", "missing": [], "conflicts": [number], "materials_complete": False, "payment_confirmed": False}
     api.request("PATCH", f"/api/files/{second}/role", body={"role": "other"})
     assert api.request("GET", item).json()["status"]["light"] == "green"
@@ -83,7 +85,7 @@ def test_export_only_selected_expenses(api, xml):
         assert "manifest.json" not in names
         wb = load_workbook(BytesIO(archive.read("报销清单.xlsx")))
         rows = list(wb["报销事项"].values)
-        assert rows[1:] == [("第一笔（待核对）", None), ("第三笔（待核对）", None), ("申报合计", 0)]
+        assert rows[1:] == [("第一笔（待核对）", None), ("第三笔（待核对）", None), ("申报合计", "待核对")]
         assert [content_hash(archive.read(n)) for n in names if "/" in n and not n.endswith("/")] == [included]
     assert api.request("GET", f"/api/export?item_id={first}&item_id=missing").status == 404
 
@@ -131,6 +133,147 @@ def test_reason_change_invalidates_itinerary_copy(api, pdf, xml, font_path):
     api.request("PATCH", item, body={"reason": "客户现场安装"})
     status = api.request("GET", item).json()["status"]
     assert status["light"] == "red" and "itinerary_copy" in status["missing"]
+
+
+def test_standalone_switch_image_preview_export_and_restore(api, pdf, xml, tmp_path):
+    from backend.infra.backup import create_backup, restore_backup
+    from backend.infra.db import Database
+    from backend.infra.filestore import FileStore
+    from test_capture_api import long_png
+
+    item = api.expense("样件验收交通费", 7000, category="transport", expense_date="2026-11-25")
+    source_pdf = pdf(["出行行程单", "2026-11-25", "合计 70.00元"])
+    trip = api.add("行程单.pdf", source_pdf)
+    trip_path = api.attach(item, trip)
+    api.attach(item, api.add("发票.xml", xml()))
+    api.attach(item, api.add("支付.png", "支付成功\n实付70.00".encode()))
+    save = item + "/itineraries/reason"
+    reason = "现场核对合成样件"
+    body = {"reason": reason, "expected_reason": "", "mode": "overlay", "expected_itineraries": [trip]}
+    initial = api.request("POST", save, body=body)
+    assert initial.status == 200 and api.request("GET", item).json()["status"]["light"] == "green"
+    old_hash = initial.json()[trip]["sha256"]
+
+    raw = long_png()
+    scan = api.add("扫描行程单.png", raw)
+    assert api.request("PATCH", "/api/files/" + scan + "/role", body={"role": "itinerary"}).status == 200
+    scan_path = api.attach(item, scan)
+    before = api.request("GET", item).json()
+    assert set(before["status"]["missing"]) == {"multiple_itineraries", "itinerary_copy"}
+    body.update(reason="样件复验", expected_reason=reason)
+    assert api.request("POST", save, body=body).status == 409
+    body["expected_itineraries"].append(scan)
+    assert api.request("POST", save, body=body).status == 422
+    assert api.request("GET", item).json() == before
+    assert api.request("GET", trip_path + "/preview?copy_hash=" + old_hash).status == 200
+
+    db = Database(tmp_path / "data/reimburse.sqlite3")
+    def counts():
+        with db.transaction() as conn:
+            return [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    for table in ("sources", "transactions", "recognition_jobs")]
+    baseline = counts()
+    result = api.request("POST", save, body=body | {"mode": "standalone"})
+    assert result.status == 200 and counts() == baseline
+    copies = result.json()
+    assert set(copies) == {trip, scan} and all(c["mode"] == "standalone" for c in copies.values())
+    assert api.request("GET", item).json()["status"]["missing"] == ["multiple_itineraries"]
+    assert api.request("GET", trip_path + "/preview?copy_hash=" + old_hash).status == 409
+    statement = copies[scan]["sha256"]
+    url = scan_path + "/preview?copy_hash=" + statement
+    assert api.request("HEAD", url).status == 204
+    data = api.request("GET", url).data
+    text = PdfReader(BytesIO(data)).pages[0].extract_text()
+    assert all(value in text for value in ("出行事由说明", "样件验收交通费", "2026-11-25", "样件复验"))
+    blocked = api.request("GET", "/api/export")
+    assert blocked.status == 422 and "按行程单拆分" in blocked.json()["detail"]
+    assert api.request("DELETE", scan_path).status == 204
+    assert api.request("GET", item).json()["status"]["light"] == "green"
+    other = api.expense("扫描行程样件", 0, category="transport", expense_date="2026-11-25")
+    scan_path = api.attach(other, scan)
+    separate = api.request("POST", other + "/itineraries/reason", body={
+        "reason": "复核扫描行程", "expected_reason": "", "mode": "standalone", "expected_itineraries": [scan]})
+    assert separate.status == 200
+    statement = separate.json()[scan]["sha256"]
+    data = api.request("GET", scan_path + "/preview?copy_hash=" + statement).data
+    pdf_statement = api.request("GET", trip_path + "/preview?copy_hash=" + copies[trip]["sha256"]).data
+    with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as z:
+        explanations = [name for name in z.namelist() if "出行事由说明" in name.rsplit("/", 1)[-1]]
+        assert len(explanations) == 2
+        pairs = {}
+        for name in explanations:
+            folder, filename = name.rsplit("/", 1)
+            assert filename == "出行事由说明.pdf"
+            original, = [n for n in z.namelist() if n.rsplit("/", 1)[0] == folder and "（原件）" in n]
+            pairs[z.read(original)] = z.read(name)
+        assert pairs == {raw: data, source_pdf: pdf_statement}
+        assert not any("（事由副本）" in n for n in z.namelist())
+    restored = tmp_path / "restored"
+    restore_backup(create_backup(tmp_path / "data", tmp_path / "sample.zip"), restored)
+    with Database(restored / "reimburse.sqlite3").transaction() as conn:
+        assert tuple(conn.execute("SELECT copy_hash,copy_mode FROM attachments WHERE sha256=?", (scan,)).fetchone()) == (statement, "standalone")
+    assert FileStore(restored).copy(statement) == data
+
+    assert api.request("DELETE", scan_path).status == 204
+    updated = api.request("POST", save, body={"reason": "样件复验", "expected_reason": "样件复验", "mode": "appendix"})
+    assert updated.status == 200 and updated.json()[trip]["mode"] == "appendix"
+    assert api.request("GET", trip_path + "/preview?copy_hash=" + copies[trip]["sha256"]).status == 409
+
+
+def test_failed_second_publication_preserves_reason_copies_and_storage(api, pdf, tmp_path, monkeypatch):
+    from backend.infra.filestore import FileStore
+
+    path = api.expense("合成交通费", 0, category="transport", reason="初次验收")
+    for index in range(2):
+        api.attach(path, api.add(f"行程{index}.pdf", pdf(["行程单", f"2026-11-{24 + index}"])))
+    save = path + "/itineraries/reason"
+    assert api.request("POST", save, body={"expected_reason": "初次验收"}).status == 200
+    before = api.request("GET", path).json()
+    area = tmp_path / "data/derived"
+    blobs = set(area.glob("*/*"))
+    original_put = FileStore.put
+    published = []
+    def fail_second(store, folder, data):
+        if folder == store.derived and published:
+            raise ValueError("模拟存储失败")
+        digest = original_put(store, folder, data)
+        published.append(digest)
+        return digest
+    monkeypatch.setattr(FileStore, "put", fail_second)
+    result = api.request("POST", save, body={"expected_reason": "初次验收", "reason": "现场复核", "mode": "standalone"})
+    assert result.status == 422 and len(published) == 1
+    assert api.request("GET", path).json() == before and set(area.glob("*/*")) == blobs
+
+
+def test_itinerary_replaced_during_render_cannot_publish(api, pdf, monkeypatch):
+    from backend.infra import service
+
+    item = api.expense("合成行程", 0, category="transport", reason="现场验收")
+    original = api.add("行程单.pdf", pdf(["出行行程单"]))
+    link = api.attach(item, original)
+    save = item + "/itineraries/reason"
+    old = api.request("POST", save, body={"expected_reason": "现场验收"}).json()[original]
+    replacement = api.add("新行程单.pdf", pdf(["出行行程单", "合计 12.00元"]))
+    render = service.annotate_pdf
+    started, resume = Event(), Event()
+    def paused(*args, **kwargs):
+        started.set()
+        assert resume.wait(5)
+        return render(*args, **kwargs)
+    monkeypatch.setattr(service, "annotate_pdf", paused)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(api.request, "POST", save, body={"reason": "修改事由", "expected_reason": "现场验收"})
+        try:
+            assert started.wait(5)
+            assert api.request("DELETE", link).status == 204
+            api.attach(item, replacement)
+        finally:
+            resume.set()
+        assert pending.result().status == 409
+    current = api.request("GET", item).json()
+    assert current["reason"] == "现场验收" and "itinerary_copy" in current["status"]["missing"]
+    assert current["attachments"][0]["derived"] is None
+    assert api.request("GET", link + "/preview?copy_hash=" + old["sha256"]).status == 404
 
 
 def test_optional_static_hosting(server, tmp_path):

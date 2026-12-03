@@ -45,7 +45,7 @@ def test_ambiguous_equal_amount_discount_window_and_permanent_block():
     p = material("payment", "alpha", paid_amount_cents=7000)
     q = material("payment", "beta", paid_amount_cents=7000)
     invoice = material("invoice", "bill", invoice=InvoiceRecord(invoice_no="0"*20, amount_cents=7000))
-    assert relation(tx(p),tx(q),set()) == "combine"
+    assert relation(tx(p),tx(q),set()) is None
     assert relation(tx(p),tx(invoice),set()) == "bind"
     discounted = p.model_copy(update={"paid_amount_cents":6990, "event_date": DAY-timedelta(days=180)})
     assert relation(tx(discounted),tx(invoice),set()) == "bind"
@@ -118,12 +118,48 @@ def test_rereads_need_agreement_and_cannot_override_an_exception_or_shop_role():
     assert reconcile_debit_reads(initial, [debit]).paid_amount_cents is None
 
 
-def test_distinct_numbered_payments_and_transitive_aliases_in_existing_transaction():
-    p = material("payment", "platform", order_no="TXN001", paid_amount_cents=7000)
-    q = material("payment", "merchant", order_no="SHOP01", paid_amount_cents=7000)
-    assert transaction_payment([p, q], {}) == (14000, [])
-    bridge = material("payment", "both", order_no="SHOP01", paid_amount_cents=7000,
-                      extracted_facts=[{"field": "order_no", "value": "ｔｘｎ 001"}])
-    for order in permutations([p, q, bridge]):
-        assert transaction_payment(order, {}) == (7000, [])
+def test_one_order_counts_each_channel_debit_once_in_every_arrival_order():
+    p = material("payment", "first", order_no="SHOP01", payment_no="TXN001", paid_amount_cents=7000)
+    q = material("payment", "second", order_no="SHOP01", payment_no="TXN002", paid_amount_cents=7000)
+    copy = material("payment", "copy", payment_no="ｔｘｎ 001", paid_amount_cents=7000)
+    for order in permutations([p, q, copy]):
+        assert transaction_payment(order, {}) == (14000, [])
+    assert transaction_payment([p, q.model_copy(update={"payment_no":None})], {})[0] is None
+    assert transaction_payment([p, copy.model_copy(update={"paid_amount_cents":7010})], {})[0] is None
 
+
+def test_cross_itinerary_strong_order_is_not_a_match():
+    a, b = [material("itinerary", label, order_no="RIDE0001") for label in ("first", "second")]
+    assert relation(tx(a), tx(b), set()) is None
+
+
+def test_legacy_identifier_needs_original_label():
+    from backend.infra.db import source_from_row
+    import json
+    p = material("payment", "archive", order_no="TEST0001", paid_amount_cents=900)
+    old = p.model_dump(mode="json", exclude={"payment_no"})
+    def restore(facts):
+        return source_from_row({"role":"payment", "parse_json":json.dumps(old | {"extracted_facts":facts})})
+    uncertain = restore([])
+    assert uncertain.order_no is None and transaction_payment([uncertain], {})[0] is None
+    labeled = restore([dict(field="order_no", value="TEST0001", snippet="交易单号 TEST0001")])
+    assert labeled.order_no is None and labeled.payment_no == "TEST0001"
+    assert transaction_payment([labeled], {}) == (900, [])
+
+
+
+def test_shared_evidence_preserves_payment_blockers_and_cannot_fund_a_missing_debit():
+    item = ExpenseItem(id="test", title="合成事项", claim_amount_cents=0)
+    debits = [tx(material("payment", str(i), cents, paid_amount_cents=cents, order_no=f"TEST{i:04d}"))
+              for i, cents in enumerate([3000, 3000, 990])]
+    detail = material("detail", "statement", None)
+    invoice = material("invoice", "invoice", invoice=InvoiceRecord(invoice_no="0"*20, amount_cents=7000))
+    def result(groups, extra=(), conflicts=()):
+        return reconcile_expense(item, groups, set(conflicts), shared=[detail, invoice, *extra])
+    assert result(debits).confirmed_amount_cents == 6990
+    assert result(debits + [tx(material("detail", "separate purchase"))]).confirmed_amount_cents is None
+    refund = detail.model_copy(update={"extracted_facts": [
+        {"field": "payment_exception", "value": "交易方向或状态不符合已支付支出"}]})
+    assert result(debits, [refund]).confirmed_amount_cents is None
+    assert result(debits, conflicts=[invoice.invoice.invoice_no]).confirmed_amount_cents is None
+    assert result([*debits, tx(material("payment", "over", 11, paid_amount_cents=11))]).confirmed_amount_cents is None

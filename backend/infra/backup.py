@@ -82,6 +82,9 @@ def _check_integrity(db):
 def _index(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     _check_version(version)
+    if version >= 18:
+        db.execute("SELECT expense_id,sha256 FROM ignored_candidates LIMIT 0")
+        db.execute("SELECT transaction_id FROM attachments LIMIT 0")
     if version >= 16:
         # Progress and payout history live entirely in the SQLite snapshot.
         db.execute("""SELECT progress,legacy_sealed,sealed,submitted_amount_cents,submitted_at,

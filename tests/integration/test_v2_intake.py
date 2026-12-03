@@ -51,7 +51,7 @@ def test_auto_queued_receipt_and_duplicate_during_ocr(server):
         with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
             assert "manifest.json" not in archive.namelist()
             rows = list(load_workbook(BytesIO(archive.read("报销清单.xlsx")))["报销事项"].values)
-            assert rows[1] == ("试验弹簧", 69.90) and rows[-1] == ("申报合计", 69.90)
+            assert rows[1] == ("试验弹簧", 69.90) and rows[-1] == ("已核定小计（2 笔待核对）", 69.90)
             assert rows[2:4] == [("报销事项02（待核对）", None), ("报销事项03（待核对）", None)]
 
 
@@ -213,7 +213,7 @@ def assert_locked_reference_only(api, warning):
         assert "manifest.json" not in archive.namelist()
         sheet = load_workbook(BytesIO(archive.read("报销清单.xlsx")))["报销事项"]
         assert sheet["A2"].value.endswith("（待核对）") and sheet["B2"].value is None
-        assert list(sheet.values)[-1] == ("申报合计", 0)
+        assert list(sheet.values)[-1] == ("申报合计", "待核对")
 
 
 def test_manual_lock_on_discount_only_receipt(api):

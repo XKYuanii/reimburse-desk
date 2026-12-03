@@ -12,7 +12,7 @@ Category = Literal["general", "transport"]
 Progress = Literal["unsubmitted", "submitted", "reimbursed"]
 Version = Annotated[int, Field(strict=True, ge=0)]
 Rotation = Annotated[int, Field(strict=True, ge=0, le=270, multiple_of=90)]
-Mode = Literal["overlay", "appendix"]
+Mode = Literal["overlay", "appendix", "standalone"]
 Cents = Annotated[int, Field(strict=True, ge=0, le=999_999_999_999)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 InvoiceNo = Annotated[str, StringConstraints(pattern=r"^[0-9]{20}$")]
@@ -47,6 +47,8 @@ class InvoiceRecord(Model):
 # Width folding is deliberately narrower than NFKC, which also folds U+202F.
 MONEY_WIDTHS = str.maketrans("０１２３４５６７８９，．", "0123456789,.")
 PAYMENT_BLOCKERS = frozenset({"交易方向或状态不符合已支付支出", "非人民币交易", "金额单位非货币", "支付金额证据冲突"})
+ORDER_LABEL = r"商户单号|商家订单号|商户订单号|交易订单号|订单编号|订单号码?|行程单号"
+PAYMENT_LABEL = r"(?:支付宝|微信)?交易单号|(?:支付宝|微信)?交易号|支付订单号|支付单号|(?:支付|交易|银行)?流水号"
 
 
 class VisionCandidate(Model):
@@ -83,6 +85,7 @@ class ParseResult(Model):
     item_title: str | None = None
     remarks: str | None = None
     order_no: str | None = None
+    payment_no: str | None = None
     paid_amount_cents: Cents | None = None
     list_amount_cents: Cents | None = None
     discount_amount_cents: Cents | None = None
@@ -93,7 +96,7 @@ class ParseResult(Model):
         if self.status != "parsed" or self.role != previous.role or self.role_review_required:
             return False
         for key in ("amount_cents", "paid_amount_cents", "list_amount_cents", "discount_amount_cents",
-                    "order_no", "event_date", "provider", "merchant", "item_title",
+                    "order_no", "payment_no", "event_date", "provider", "merchant", "item_title",
                     "paid_at", "paid_at_precision", "ordered_at", "ordered_at_precision"):
             value = getattr(previous, key)
             if value is not None and getattr(self, key) != value:
@@ -107,7 +110,7 @@ class ParseResult(Model):
         return (facts(self, "payment_exception") == facts(previous, "payment_exception")
                 and facts(self, "multiple_order_numbers") == facts(previous, "multiple_order_numbers")
                 and all(facts(previous, key) <= facts(self, key) for key in
-                        ("order_no", "category", "trip_row", "trip_rows_verified", "statement_row", "invoice_order_refs")))
+                        ("order_no", "payment_no", "category", "trip_row", "trip_rows_verified", "statement_row", "invoice_order_refs")))
 
 
 class SourceFile(ParseResult):
@@ -206,6 +209,7 @@ class PayoutConfirm(PayoutQuery):
 
 
 class ExpenseAttachment(Model):
+    transaction_id: str | None = None
     expense_id: str
     sha256: Digest
     allocation_cents: Cents | None = None

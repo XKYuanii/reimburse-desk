@@ -136,7 +136,15 @@ function receipt(kind,title,price,index) {
   }
   return canvas.toDataURL('image/jpeg',.90).split(',')[1]
 }
-const records=[['会议资料装订',12800],['市内调研交通费',8650],['档案收纳用品',24500],['实验耗材采购',48600],['项目文献印刷',16800]]
+const records=[
+  ['会议资料装订',12800,['payment','detail','invoice']],
+  ['市内调研交通费',8650,['invoice','itinerary']],
+  ['实验耗材明细',24500,['detail','invoice']],
+  ['实验耗材付款',24500,['payment']],
+  ['项目文献印刷',16800,['payment','detail','invoice']],
+]
+const fileCount=records.reduce((count,[,,roles])=>count+roles.length,0)
+const allLibraryRows='document.querySelectorAll(".library-row").length==='+fileCount
 const bundleRows=[
   ['装订','payment',1300],['装订','payment',1700],['装订','invoice',3000],
   ['墨盒','payment',3000],['墨盒','payment',3000],['墨盒','payment',990],['墨盒','detail',7000],['墨盒','invoice',7000],
@@ -176,10 +184,9 @@ def pdf_image(image, itinerary=False):
     page[NameObject("/Contents")] = pdf._add_object(content)
     buf=io.BytesIO();pdf.write(buf);return buf.getvalue()
 def seed():
-    for i, (title, cents) in enumerate(records):
+    for i, (title, cents, roles) in enumerate(records):
         day = f"2026-11-{24+(1 if i==3 else max(0,i-1)):02d}"
-        item = service.create(ExpenseFields(title=title,category='transport' if i==1 else 'general',claim_amount_cents=cents,expense_date=day,reason="课题项目材料"))
-        roles = ["payment","detail","invoice"] if i % 2 == 0 else (["invoice","itinerary"] if i==1 else ["payment"])
+        item = service.create(ExpenseFields(title=title,category='transport' if i==1 else 'general',claim_amount_cents=cents,expense_date=day))
         for role in roles:
             image=(root.parent/f"{i}-{role}.jpg").read_bytes()
             data=pdf_image(image, role=="itinerary") if role in ("invoice","itinerary") else image
@@ -188,6 +195,7 @@ def seed():
             name={"payment":"支付回单","invoice":"电子发票","detail":"订单详情","itinerary":"行程单"}[role]
             record=SourceFile(sha256=digest,role=role,format=ext,original_name=f"{title}－{name}.{ext}",
                 item_title=title,merchant="示例采购服务",event_date=day,status="parsed",amount_cents=cents,
+                order_no="QA-MATERIAL-24500" if i in (2,3) else None,
                 paid_amount_cents=cents if role=="payment" else None,
                 invoice=InvoiceRecord(invoice_no=f"{i+1:020d}",amount_cents=cents,issue_date=day) if role=="invoice" else None)
             with service.db.transaction(write=True) as db:
@@ -270,6 +278,7 @@ function installNative(info) {
       }
       if(cmd==='open_upright_file'){window.qaUpright=args;return}
       if(cmd==='open_original_file'){window.qaOpened=args.digest;return}
+      if(cmd==='reveal_path_in_explorer'){window.qaRevealed=args.path;return}
       if(cmd==='plugin:window|is_visible')return true
       if(cmd==='get_desktop_runtime_info')return info
     }
@@ -383,7 +392,7 @@ async function capture() {
     await change('[aria-label="搜索材料"]','无匹配材料')
     await wait('document.querySelector(".library-empty button")')
     await click('.library-empty button')
-    await wait('document.querySelectorAll(".library-row").length===12')
+    await wait(allLibraryRows)
   }
   async function appearance() {
     await go('settings?tab=appearance','document.querySelector(".theme-fields:not([disabled]) .preset[aria-pressed=true]")')
@@ -480,7 +489,7 @@ async function capture() {
     const snapshot=condition=>wait('fetch('+JSON.stringify(source)+').then(r=>r.json()).then(s=>'+condition+')')
     server.stdin.write('missing-title\n')
     await snapshot('s.file.item_title===null')
-    await go('materials','document.querySelector(".product-name-action") && document.querySelectorAll(".library-row").length===12')
+    await go('materials','document.querySelector(".product-name-action") && '+allLibraryRows)
     for (const [width,height] of [[1240,800],[1024,768],[390,844]]) {
       await viewport(width,height,width===390)
       const rows=await evaluate(`[...document.querySelectorAll('.library-row')].map(row=>{
@@ -659,6 +668,9 @@ async function capture() {
   await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'light'}]})
   if (aboutOnly) return about()
   await go('board','document.querySelector(".board-list .empty-state") && document.querySelector(".review-empty")')
+  const headingButtons='.page-heading .actions button'
+  assert.deepEqual(await evaluate('[...document.querySelectorAll('+JSON.stringify(headingButtons)+')].map(b=>b.textContent)'),
+    ['导出报销包','到账核对','新建事项'])
   if (!inboxStatesOnly && !appearanceMaterialsOnly) {
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state strong")?.textContent'),'暂无报销事项')
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state p")?.textContent'),'拖入报销材料可自动创建草稿，也可点击「新建事项」。')
@@ -690,7 +702,7 @@ async function capture() {
   server.stdin.write('seed\n')
   await wait(`fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.length===${records.length})`)
   // The final original is attached after its expense is created.
-  await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length===12)")
+  await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length==="+fileCount+")")
   await wait("fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.at(-1)?.attachments.length===3)")
   if (appearanceMaterialsOnly || !focusedRun) {
     await checkScheduledAppearance()
@@ -700,7 +712,7 @@ async function capture() {
   if (emptyStatesOnly || inboxStatesOnly) {
     if (!inboxStatesOnly) {
       await appearance()
-      await go('materials','document.querySelectorAll(".library-row").length===12')
+      await go('materials',allLibraryRows)
       await clearMaterialFilter()
     }
     await seedLongList()
@@ -711,6 +723,23 @@ async function capture() {
   }
   await go('board','document.querySelector(".inline-original img")?.naturalWidth && document.querySelector(".inline-original iframe")')
   await wait('document.querySelector(".bundle-card .bundle-compare")')
+  assert.equal(await evaluate('document.querySelector(".bundle-heading h3").textContent'),'同笔交易归集')
+  const compare='.bundle-card .bundle-compare'
+  assert.equal(await evaluate('document.querySelectorAll(".bundle-compare .bundle-evidence").length'),2)
+  const previewButtons=compare+' .bundle-original button[aria-label="查看原件"]'
+  const previewCount=await evaluate('document.querySelectorAll('+JSON.stringify(previewButtons)+').length')
+  assert.equal(previewCount,3)
+  for (let i=0;i<previewCount;i++) {
+    const label=await evaluate(`(() => {
+      const button=document.querySelectorAll(${JSON.stringify(previewButtons)})[${i}]
+      button.click()
+      return button.previousElementSibling.textContent.split(' · ')[1]
+    })()`)
+    await wait('document.querySelector("dialog[open] h2")?.textContent==='+JSON.stringify(label))
+    await wait(label.endsWith('.pdf') ? 'document.querySelector("dialog iframe")?.src.endsWith("&view=FitH")'
+      : 'document.querySelector("dialog img")?.naturalWidth>0')
+    await click('dialog .modal-head button')
+  }
   await afterLayout()
   await boardSpace('1240x800 expanded suggestion','flow')
   await equalEdges('board expanded suggestion',boardCards)
@@ -780,13 +809,24 @@ async function capture() {
   await viewport(1240,800)
   await change('[aria-label="搜索事项"]',records[1][0])
   await checkSlots(true);await invoiceFrame()
+  await clickText('.status-cell .reason-issue','缺出行事由')
+  await wait('document.querySelector(".reason-form") && document.querySelector("dialog .primary").disabled')
+  await change('.reason-form textarea','市内调研走访')
+  await clickText('dialog .modal-foot button','保存')
+  await wait('!document.querySelector("dialog[open],.status-cell .reason-issue") && document.querySelector(".slot-reason button")?.textContent==="查看事由文件"')
+  const trip=(await localApi('/expenses')).find(i=>i.title===records[1][0])
+  assert.equal(trip.reason,'市内调研走访')
+  assert.deepEqual(trip.status.missing,[])
+  // The scanned itinerary fills the page, so its annotated copy needs an appendix.
+  assert.equal(trip.attachments.filter(a=>a.derived?.mode==='appendix').length,1)
+  assert.equal(await evaluate('document.querySelector(".status-cell .badge").textContent'),'未提交· 待核对')
   await evaluate('document.querySelector(".review-body").scrollTop=0');await afterLayout()
   await shot('board-transport.png',1240,800)
   await viewport(1024,768);await checkSlots(true);await boardToolbar()
   await viewport(1240,800)
   await change('[aria-label="搜索事项"]','')
   if (layoutOnly) {
-    await go('materials','document.querySelectorAll(".library-row").length===12')
+    await go('materials',allLibraryRows)
     await sidebarEdge('.library')
     await viewport(1240,800)
     await longBoardLayout()
@@ -796,10 +836,16 @@ async function capture() {
     await sidebarEdge('.inbox-panel')
     return
   }
+  await clickText(headingButtons,'导出报销包')
+  await wait('document.querySelector("dialog .export-range")')
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".export-range input:checked")].map(e=>e.parentElement.textContent.split(" · ")[0]).sort()'),
+    [records[0][0],records.at(-1)[0]].sort())
+  await clickText('dialog .modal-foot button','取消')
   await change('[aria-label="搜索事项"]',records.at(-1)[0])
   await wait('document.querySelectorAll(".expense-table tbody tr").length===1')
   await equalEdges('board one visible item',boardCards)
   await click('.expense-table tbody input')
+  assert.equal(await evaluate('document.querySelector(".page-heading .primary").textContent'),'导出所选（1）')
   await change('[aria-label="搜索事项"]','无匹配事项')
   await wait('document.querySelector(".board-list .empty-state button") && document.querySelector(".table-foot b")?.textContent==="1"')
   await click('.board-list .empty-state button')
@@ -823,12 +869,22 @@ async function capture() {
   await click('.evidence-slot[data-role=invoice] .inline-original')
   await wait("document.querySelector('dialog .original-lightbox iframe')?.src.endsWith('&view=FitH')")
   await click('dialog .modal-head button')
-  assert.equal(await evaluate("document.querySelectorAll('.detail-workbench .progress-control').length"),1)
+  assert.equal(await evaluate("document.querySelectorAll('.detail-main .page-heading .progress-control').length"),1)
+  async function exportDialog(message) {
+    await wait('document.querySelector("dialog[open] .modal-head h2")?.textContent==="导出完成"')
+    const copy=await evaluate('document.querySelector("dialog .form-body").textContent')
+    assert.ok(copy.includes(message) && copy.includes('1 笔未提交事项'),copy)
+    assert.equal(await evaluate('document.activeElement.textContent'),'暂不标记')
+  }
+  async function submitExport() {
+    assert.equal((await localApi('/expenses/'+expense.id)).progress,'unsubmitted')
+    await clickText('dialog .modal-foot button','标记为已提交')
+    await wait("!document.querySelector('dialog[open]') && document.querySelector('.detail-summary .badge')?.textContent==='已提交' && document.querySelector('.toast')?.textContent.includes('1 笔事项标记为已提交')")
+  }
   await click('.detail-main .page-heading .btn.primary')
-  await wait("document.querySelector('.toast')?.textContent.includes('已开始下载') && document.querySelector('.toast .reveal')")
-  await click('.toast .reveal')
-  await wait("document.querySelector('.detail-summary .badge')?.textContent==='已提交'")
-  await click('.toast .icon-button')
+  await exportDialog('已开始下载报销材料')
+  await submitExport()
+  await wait('!document.querySelector(".toast")')
   await go('board','document.querySelector(".board-list .list-tools")')
   await change('[aria-label="按报销进度筛选"]','submitted')
   await wait("document.querySelectorAll('.expense-table tbody tr').length===1 && document.querySelector('.table-foot > .text-button:last-child')?.disabled")
@@ -850,7 +906,7 @@ async function capture() {
     await wait("!document.querySelector('dialog[open]') && document.querySelector('.detail-summary .badge')?.textContent==="+JSON.stringify(status))
   }
   await transition('撤销到账','已提交')
-  await transition('撤回未提交','可申报')
+  await transition('撤回未提交','未提交· 可申报')
   await go('settings/phone','document.querySelector(".setting-tabs button[aria-pressed=true]")?.textContent==="手机与网络" && document.querySelector(".capture-card")')
   await shot('settings-network.png',1240,800)
   await about()
@@ -861,9 +917,31 @@ async function capture() {
   await go('settings?tab=models','document.querySelectorAll(".model-card").length===2')
   await equalEdges('model cards','.settings-grid>.model-card')
   await shot('settings-models.png',1240,800)
-  await click('.model-card .disclosure')
+  const modelCards='.settings-grid>.model-card'
+  for (const id of ['vision-options','text-model-options']) {
+    const panel='#'+id
+    await click('[aria-controls="'+id+'"]')
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll('${panel} [name=api_protocol] option')].map(o=>o.value)`),
+      ['chat_completions','responses'])
+    const base='https://model.example.test/v1'
+    await change(panel+' [name=base_url]',base)
+    for (const [protocol,path] of [['chat_completions','chat/completions'],['responses','responses']]) {
+      await change(panel+' [name=api_protocol]',protocol)
+      await wait(`document.querySelector('${panel} output')?.textContent===${JSON.stringify(base+'/'+path)}`)
+    }
+    await click(panel+' details summary')
+    await change(panel+' [name=proxy_url]','http://127.0.0.1:8080')
+    await click(panel+' details input[role=switch]')
+    assert.ok(await evaluate(`document.querySelector('${panel} details input[role=switch]').checked`))
+  }
+  async function modelWidths() {
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll('${modelCards}')].map(card=>
+      Math.max(...[card,...card.querySelectorAll('fieldset,.model-fields,details')].map(e=>e.scrollWidth-e.clientWidth)))`),[0,0])
+  }
+  await modelWidths()
   await equalEdges('model cards expanded','.settings-grid>.model-card')
   await viewport(1024,768)
+  await modelWidths()
   await equalEdges('1024px model cards','.settings-grid>.model-card')
   await shot('settings-models-1024.png',1024,768)
   await viewport(1240,800)
@@ -1136,19 +1214,26 @@ async function capture() {
   const save='.detail-main .page-heading .btn.primary'
   await click(save)
   await wait("window.qaSaveCalls===1 && !document.querySelector('.detail-main .page-heading .btn.primary').disabled")
-  assert.equal(await evaluate("!!document.querySelector('.toast .reveal')"),false)
+  assert.equal(await evaluate("!!document.querySelector('dialog[open],.toast .reveal')"),false)
   await evaluate("window.qaSaveFailure=true")
   await click(save)
   await wait("document.querySelector('.toast')?.textContent.includes('未能保存文件')")
-  assert.equal(await evaluate("!!document.querySelector('.toast .reveal')"),false)
+  assert.equal(await evaluate("!!document.querySelector('dialog[open],.toast .reveal')"),false)
   await evaluate("window.qaSaveFailure=false;window.qaSavePath='示例导出目录/报销材料.zip'")
   await click(save)
+  await exportDialog('报销材料已保存')
+  await clickText('dialog .modal-foot button','打开所在目录')
+  assert.equal(await evaluate('window.qaRevealed'),await evaluate('window.qaSavePath'))
+  await submitExport()
+  // Exporting the submitted snapshot again only displays the timed save notification.
+  await click(save)
   await wait("document.querySelector('.toast')?.textContent.includes('报销材料已保存') && document.querySelector('.toast .reveal')")
-  await click('.toast .reveal')
-  await wait("document.querySelector('.detail-summary .badge')?.textContent==='已提交'")
+  assert.equal(await evaluate('!!document.querySelector("dialog[open]")'),false)
+  await wait('!document.querySelector(".toast")')
+  assert.equal((await localApi('/expenses/'+expense.id)).progress,'submitted')
   console.log('progress and orientation: browser download, desktop cancel/failure/save, frozen submission, undo, rotation and original/copy IPC verified')
-  await go('board','document.querySelector(".payout-trigger")')
-  await click('.payout-trigger')
+  await go('board','document.querySelector(".board-list")')
+  await clickText(headingButtons,'到账核对')
   await wait("document.querySelector('.payout-candidates')?.children.length===1")
   const actual='.payout-inputs input', scope='.payout-inputs select'
   await change(actual,'128.00')
@@ -1168,7 +1253,7 @@ async function capture() {
   await wait("!document.querySelector('dialog[open]') && document.querySelector('.toast')?.textContent.includes('已登记到账')")
   const settled=await localApi('/expenses/'+expense.id)
   assert.equal(settled.progress,'reimbursed')
-  await click('.payout-trigger')
+  await clickText(headingButtons,'到账核对')
   await wait("document.querySelector('.payout-body')?.textContent.includes('没有已提交事项') && !!document.querySelector('.payout-candidates')")
   assert.equal(await evaluate("!!document.querySelector('[aria-label=\"会议资料装订的匹配约束\"]')"),false)
   await click('dialog .modal-head button')
@@ -1214,7 +1299,7 @@ async function capture() {
   await shot('progress-menu.png',1240,800)
   await choose('标记已提交');await waitState(paper,'已提交')
   await click('.review-heading .progress-badge')
-  await choose('撤回到未提交');await waitState(paper,'待补齐')
+  await choose('撤回到未提交');await waitState(paper,'未提交· 待补齐')
   assert.equal(await evaluate("location.hash"),'#board')
   assert.ok(await evaluate(`(() => {
     const context=el=>el.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}))
@@ -1242,15 +1327,20 @@ async function capture() {
   await wait('!'+q(menu))
   assert.deepEqual(await selected(),checked)
   await rightClick(row(folder))
+  const exportedFolder=await localApi('/expenses/'+folder.id)
   const exports=[]
   const watchExport=({data})=>{const e=JSON.parse(data);if(e.method==='Network.requestWillBeSent'){
-    const url=new URL(e.params.request.url);if(url.pathname==='/api/export')exports.push(url.searchParams.getAll('item_id'))
+    const request=e.params.request
+    if(new URL(request.url).pathname==='/api/export') exports.push([request.method,JSON.parse(request.postData)])
   }}
   socket.addEventListener('message',watchExport)
   await choose('导出')
-  await wait("document.querySelector('.toast')?.textContent.includes('报销材料已保存')")
+  await exportDialog('报销材料已保存')
   socket.removeEventListener('message',watchExport)
-  assert.deepEqual(exports,[[folder.id]])
+  assert.deepEqual(exports,[['POST',[{id:folder.id,expected_progress:exportedFolder.progress,
+    expected_state_version:exportedFolder.state_version,expected_amount_version:exportedFolder.amount_version}]]])
+  await clickText('dialog .modal-foot button','暂不标记')
+  assert.equal((await localApi('/expenses/'+folder.id)).progress,'unsubmitted')
   await rightClick(row(folder))
   await choose('删除')
   await wait('document.activeElement.textContent==="取消"')

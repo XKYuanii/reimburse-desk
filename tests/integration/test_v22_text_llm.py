@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import socket
+import ssl
 from threading import Event
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -13,11 +15,12 @@ from backend.infra import backup
 from backend.infra.db import SCHEMA_VERSION, source
 from backend.infra.ocr import llm_vision
 from backend.infra.service import Service
+from backend.infra.settings import LLMSettings, SettingsStore, TextLLMSettings
 from test_backup_and_settings import Registry, SECRET
 from test_capture_api import REMOTE, scan_pdf
 
 
-BASE = "https://text.example.com"
+BASE = "https://text.example.com/v1"
 TEXT_ENDPOINT = {"base_url": BASE, "model": "synthetic-text"}
 RECEIPT = "账单详情\n本次扣款:12.34\n品名:合成纸张\n商户单号:QA001"
 CHOICE = dict(role="payment", paid_line_id="L2", item_title="合成纸张", order_placeholder="[ORD_1]")
@@ -95,7 +98,7 @@ def test_failure_keeps_local_evidence_and_receipt(tmp_path, failure):
     service = setup_service(tmp_path, send)
     service.settings.update({"text_llm": {"enabled": True, "api_key": SECRET}})
     result, receipt = intake(service, "账单详情\n支付金额:6.78\n支付日期:2026-01-23\n交易单号:QA0099")
-    assert result.valid_paid_amount == 678 and result.order_no == "QA0099" and str(result.event_date) == "2026-01-23"
+    assert result.valid_paid_amount == 678 and result.payment_no == "QA0099" and result.order_no is None and str(result.event_date) == "2026-01-23"
     assert service.items(receipt.expense_id)[0]["confirmed_amount_cents"] == 678
     assert receipt.job_status == "done" and receipt.job_error and SECRET not in receipt.job_error
     usage = service.text_assistant.usage()
@@ -121,7 +124,7 @@ def test_api_draft_secret_binding_and_test_budget(server):
         assert api.request("POST", path).status == 200
         second = "https://synthetic.example.com"
         assert api.request("POST", path, body={"base_url": second, "expected_base_url": BASE}).status == 200
-        assert seen == [(BASE + "/chat/completions", "Bearer " + SECRET), (second + "/chat/completions", None)]
+        assert seen == [(BASE + "/chat/completions", "Bearer " + SECRET), (second + "/v1/chat/completions", None)]
         for url in ("http://synthetic.example.com", "https://127.0.0.1", "https://[::1]", "https://test.internal"):
             assert api.request("POST", path, body={"base_url": url}).status == 422
         stale = {"api_key": SECRET, "expected_base_url": second}
@@ -219,7 +222,7 @@ def test_duplicate_debit_and_manual_locks_after_assist(tmp_path):
         assert result.valid_paid_amount == 1234 and result.order_no == "QA001"
     for owner in (first, second):
         item = service.items(owner)[0]
-        assert "跨事项重复实付" in item["payment_warning"] and item["confirmed_amount_cents"] is None
+        assert "支付流水不明" in item["payment_warning"] and item["confirmed_amount_cents"] is None
     item = service.items(first)[0]
     assert (item["claim_amount_cents"], item["title"], item["category"]) == (800, "甲事项", "general")
     receipt, _ = service.capture_file((RECEIPT + "\n收货人:合成丙").encode(), "sealed.png", uuid4().hex,
@@ -358,7 +361,7 @@ def test_disabled_historical_http_endpoint_is_isolated_from_text_settings(server
         path.write_text(json.dumps(saved))
         assert api.request("PATCH", "/api/settings", body=patch).status == 422
         assert api.request("POST", "/api/settings/text-llm/test").status == 422
-    assert sent == [(BASE + "/chat/completions", "Bearer synthetic-text-key"), ("https://draft.example.com/chat/completions", None)]
+    assert sent == [(BASE + "/chat/completions", "Bearer synthetic-text-key"), ("https://draft.example.com/v1/chat/completions", None)]
 
 
 def test_provider_cache_namespace_and_restore_of_unattributable_v11_cache(tmp_path):
@@ -398,3 +401,133 @@ def test_provider_cache_namespace_and_restore_of_unattributable_v11_cache(tmp_pa
     restored.settings.update({"text_llm": {**TEXT_ENDPOINT, "enabled": True}})
     fresh, _ = intake(restored, RECEIPT.replace("QA001", "QA008"))
     assert fresh.item_title == "合成纸张" and len(sent) == 5
+
+def responses_reply(value):
+    return json.dumps({"output": [{"type": "reasoning", "summary": []}, {"type": "message", "role": "assistant",
+        "content": [{"type": "output_text", "text": json.dumps(value)}]}]}).encode()
+
+
+def test_protocol_endpoint_and_legacy_root(tmp_path):
+    for base, expected in [("https://MODEL.example.com:443", "/v1"), ("https://model.example.com/v1/", "/v1"),
+                           ("https://model.example.com/gateway/v1/responses/", "/gateway/v1"),
+                           ("https://model.example.com/chat/completions", "")]:
+        for protocol, suffix in [("responses", "/responses"), ("chat_completions", "/chat/completions")]:
+            config = LLMSettings(base_url=base, api_protocol=protocol)
+            assert config.request_endpoint == "https://model.example.com" + expected + suffix
+    store = SettingsStore(tmp_path)
+    store.path.write_text(json.dumps({"llm": {"base_url": "https://model.example.com"}}))
+    saved = store.update({"llm": {"model": "sample"}})
+    assert saved.llm.api_protocol == "chat_completions"
+    assert store.load().llm.request_endpoint == "https://model.example.com/chat/completions"
+
+
+def test_protocol_switch_isolates_text_cache_and_reuses_equivalent_endpoint(tmp_path):
+    sent = []
+    def send(request, timeout):
+        body = json.loads(request.data)
+        sent.append(request.full_url)
+        if "messages" in body:
+            assert "input" not in body
+            return envelope(CHOICE)
+        assert body["store"] is False and body["text"]["format"]["type"] == "json_object"
+        assert [m["role"] for m in body["input"]] == ["system", "user"]
+        assert body["input"][1]["content"][0]["type"] == "input_text"
+        return responses_reply(CHOICE)
+
+    service = setup_service(tmp_path, send)
+    for i, (protocol, url) in enumerate([("chat_completions", BASE), ("responses", BASE),
+                                         ("responses", BASE + "/responses")]):
+        service.settings.update({"text_llm": {"enabled": True, "api_protocol": protocol, "base_url": url}})
+        result, _ = intake(service, RECEIPT.replace("QA001", f"QA{i:03d}"))
+        assert result.valid_paid_amount == 1234
+    assert sent == [BASE + "/chat/completions", BASE + "/responses"]
+    assert service.text_assistant.usage()["cache_hits"] == 1
+
+
+def test_responses_image_and_amountless_review():
+    config = LLMSettings(base_url=BASE, model="synthetic", api_protocol="responses")
+    detail = {"role": "detail", "amount": None, "invoice_no": None, "date": None}
+    def send(request, timeout):
+        body = json.loads(request.data)
+        image = body["input"][1]["content"][0]
+        assert image == {"type": "input_image", "image_url": "data:image/png;base64,YWJj"}
+        assert body["input"][1]["content"][1]["type"] == "input_text"
+        assert body["store"] is False and "messages" not in body and body["max_output_tokens"] > 0
+        return responses_reply(detail)
+    result = llm_vision.recognize(config, b"abc", "image/png", send)
+    assert result.role == "detail" and result.amount_cents is None and result.role_review_required
+    for role in ("payment", "invoice"):
+        with pytest.raises(ValueError, match="无效"):
+            llm_vision.parse_response({**detail, "role": role})
+
+
+@pytest.mark.parametrize("wire", [
+    envelope({"ok": True}), b'{"output_text":"{}"}', b"x" * 65537,
+    b'{"output":[],"output":[]}', responses_reply({"ok": True}).replace(b'assistant', b'user'),
+    responses_reply({"ok": True}).replace(b'output_text', b'refusal'),
+    responses_reply({"ok": True}).replace(b'true}', br'true, \"ok\": true}'),
+], ids=["chat-envelope", "top-level-text", "over-64-kib", "duplicate-envelope-field", "user-output", "refusal", "duplicate-json-field"])
+def test_responses_rejects_ambiguous_or_wrong_envelope(wire):
+    config = TextLLMSettings(base_url=BASE, model="synthetic", api_protocol="responses")
+    with pytest.raises(llm_vision.VisionError):
+        llm_vision.test_connection(config, lambda *_: wire)
+
+
+@pytest.mark.parametrize("code,hint", [(401, "鉴权"), (403, "鉴权"), (404, "端点路径")])
+def test_probe_classifies_http_errors(code, hint):
+    def fail(*_):
+        raise HTTPError(BASE, code, SECRET, {}, None)
+    with pytest.raises(llm_vision.VisionError, match=hint) as exc:
+        llm_vision.test_connection(TextLLMSettings(**TEXT_ENDPOINT), fail)
+    assert SECRET not in str(exc.value)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254",
+                                 "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"])
+def test_proxy_and_virtual_mode_never_allow_private_target(monkeypatch, host):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", (ip, 443)) for ip in ("8.8.8.8", host)])
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("unexpected connection"))
+    for allow in (False, True):
+        for proxy in ("", "http://localhost:8888"):
+            with pytest.raises(llm_vision.VisionError, match="非公网"):
+                llm_vision._connect_public(("model.example.com", 443), 1, allow_virtual_ip=allow, proxy_url=proxy)
+
+
+def test_virtual_opt_in_and_dns_error(monkeypatch):
+    def unresolved(*args, **kwargs):
+        raise socket.gaierror()
+    monkeypatch.setattr(socket, "getaddrinfo", unresolved)
+    with pytest.raises(llm_vision.VisionError, match="DNS"):
+        llm_vision._connect_public(("model.example.com", 443), 1)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("198.18.0.1", 443))])
+    monkeypatch.setattr(socket, "create_connection", lambda address, *_: address)
+    with pytest.raises(llm_vision.VisionError, match="高级连接设置"):
+        llm_vision._connect_public(("model.example.com", 443), 1)
+    assert llm_vision._connect_public(("model.example.com", 443), 1, allow_virtual_ip=True) == ("198.18.0.1", 443)
+
+
+def test_local_proxy_connect_pins_target_and_preserves_tls_name(monkeypatch):
+    for proxy in ("https://localhost:8000", "http://10.0.0.1:8000", "http://name@localhost:80",
+                  "http://localhost:0", "http://localhost:65536", "http://localhost:80/path"):
+        with pytest.raises(ValueError):
+            LLMSettings(proxy_url=proxy)
+    client, proxy = socket.socketpair()
+    def via_loopback(address, *_):
+        assert address == ("127.0.0.1", 8000)
+        return client
+    monkeypatch.setattr(socket, "create_connection", via_loopback)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("8.8.8.8", 443))])
+    config = LLMSettings(proxy_url="http://localhost:8000")
+    conn = llm_vision._PublicHTTPS("model.example.com", timeout=2, authorize=nullcontext, config=config)
+    assert conn._context.check_hostname and conn._context.verify_mode == ssl.CERT_REQUIRED
+    tls_names = []
+    def handshake(sock, *, server_hostname):
+        tls_names.append(server_hostname)
+        return sock
+    monkeypatch.setattr(conn._context, "wrap_socket", handshake)
+    with proxy, client:
+        proxy.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        conn.connect()
+        assert proxy.recv(1024) == b"CONNECT 8.8.8.8:443 HTTP/1.1\r\nHost: 8.8.8.8:443\r\n\r\n"
+        assert tls_names == ["model.example.com"]
+        conn.close()

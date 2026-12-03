@@ -6,7 +6,7 @@ from itertools import combinations
 import json
 
 from backend.core.bundler import (by_role, duplicate_payment_warnings, group_plans, order_numbers,
-                                  payment_groups, transaction_fingerprint, transaction_payment)
+                                  payment_groups, transaction_fingerprint, transaction_payment, transport_evidence)
 from backend.core.matcher import completeness, in_invoice_window, invoice_index, merchant_key, reference_pair
 from backend.core.models import ExpenseItem
 from . import bundles
@@ -58,6 +58,8 @@ class Candidates:
     transactions: dict
     versions: dict
     owner_sizes: dict
+    ignored: set
+    transport: set
 
     @classmethod
     def read(cls, db):
@@ -72,10 +74,17 @@ class Candidates:
         owners = defaultdict(list)
         for t in groups:
             owners[t.expense_id].append(t)
-        selected, versions = {}, {}
+        protected = bundles.protected_owners(db) | bundles.shared_files(db).keys()
+        selected, versions, transport = {}, {}, set()
         for row in db.execute("SELECT * FROM expenses WHERE NOT sealed ORDER BY id"):
+            if row["id"] in protected:
+                continue
             parts = owners[row["id"]]
             files = [f for t in parts for f in t.files]
+            if row["category"] == "transport" or transport_evidence(files):
+                transport.add(row["id"])
+            if len(parts) > 1 and any(f.role == "itinerary" for f in files):
+                continue
             if not files or any(f.sha256 in excluded or f.status != "parsed" or f.role_review_required
                                 or f.role == "other" or f.payment_exceptions for f in files):
                 continue
@@ -91,7 +100,8 @@ class Candidates:
             for t in parts:
                 selected[t.id] = t
                 versions[t.id] = owner_version
-        return cls(selected, versions, {owner: len(parts) for owner, parts in owners.items()})
+        ignored = set(map(tuple, db.execute("SELECT expense_id,sha256 FROM ignored_candidates")))
+        return cls(selected, versions, {owner: len(parts) for owner, parts in owners.items()}, ignored, transport)
 
     def projection(self):
         aliases, rows, merchants = {}, [], {}
@@ -121,7 +131,7 @@ class Candidates:
             if not isinstance(group, dict) or group.keys() != {"kind", "ids", "reason"}:
                 continue
             kind, ids, reason = group["kind"], group["ids"], group["reason"]
-            if (kind not in ("bind", "combine", "multi_invoice") or not isinstance(reason, str) or reason not in REASONS
+            if (kind not in ("bind", "multi_invoice") or not isinstance(reason, str) or reason not in REASONS
                     or not isinstance(ids, list) or not all(isinstance(i, str) and i in aliases for i in ids)):
                 continue
             plan = self.proposal(kind, [aliases[i] for i in ids], reason)
@@ -135,6 +145,8 @@ class Candidates:
         if len(ids) < 2 or len(ids) != len(set(ids)) or not all(i in self.transactions for i in ids):
             return None
         parts = [self.transactions[i] for i in sorted(ids)]
+        if any((a.expense_id, h) in self.ignored for a in parts for b in parts if a.expense_id != b.expense_id for h in b.hashes):
+            return None
         files = [f for t in parts for f in t.files]
         pays = [f for f in files if f.role == "payment"]
         bills = invoice_index(files)
@@ -145,7 +157,8 @@ class Candidates:
             return None
         face = sum(b["amount_cents"] for b in bills.values()) if bills else None
         delta = face - paid if face is not None and paid is not None else None
-        sides = ((), ())
+        if len({f.sha256 for f in files if f.role == "itinerary"}) > 1:
+            return None
         if kind == "bind":
             if len(parts) != 2:
                 return None
@@ -168,11 +181,7 @@ class Candidates:
             # A common debit/order across two transactions can never fund two rows.
             if any(a.keys & b.keys for a, b in combinations(pay_parts, 2)):
                 return None
-            if kind == "combine":
-                if len(parts) != 2 or len(pay_parts) != 2 or bills:
-                    return None
-                sides = ([parts[0]], [parts[1]])
-            elif kind == "multi_invoice":
+            if kind == "multi_invoice" and all(t.expense_id not in self.transport for t in parts):
                 invoices = [f for f in files if f.role == "invoice"]
                 if (len(invoices) != 1 or delta is None or not 0 <= delta <= min(500, face // 20)
                         or any(f.role == "itinerary" for f in files)
@@ -188,4 +197,4 @@ class Candidates:
             if len(amounts) == 1:
                 info["delta_cents"] = amounts.pop() - paid
         key = fingerprint(("llm", kind, [(t.id, self.versions[t.id]) for t in parts]))
-        return bundles.Proposal(kind, parts, key, info, sides)
+        return bundles.Proposal(kind, parts, key, info)

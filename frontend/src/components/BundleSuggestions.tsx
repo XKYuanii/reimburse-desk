@@ -1,15 +1,22 @@
 import { useState } from 'react'
-import { canPreview, errorText, money, mutate, roleNames, type BundleSuggestion, type SourceFile, type Transaction } from '../api'
+import { errorText, money, mutate, roleNames, type BundleSuggestion, type SourceFile, type Transaction } from '../api'
 import { Icon, OriginalPreview } from '../ui'
 
-function Evidence({ tx, files }: { tx: Transaction; files: SourceFile[] }) {
-  const detail = files.find(f => tx.source_hashes.includes(f.sha256) && f.amount_cents !== null)
+type EvidenceFiles = { files: SourceFile[]; refresh: () => Promise<void> }
+function Originals({ files, refresh }: EvidenceFiles) {
+  return <>{files.map(f=><div className="bundle-original" key={f.sha256}><span>{roleNames[f.role]} · {f.original_name}</span>
+    <OriginalPreview file={f} refresh={refresh} locked label="查看原件"/></div>)}</>
+}
+
+function Evidence({ tx, files, refresh }: EvidenceFiles & { tx: Transaction }) {
+  const detail = files.find(f => f.amount_cents !== null)
   return <div className="bundle-evidence"><small>{tx.roles.map(r => roleNames[r]).join(' / ')} · {tx.date || '日期未知'}</small>
     <b>{tx.title}</b>{tx.merchant && <span>{tx.merchant}</span>}
     <div>{tx.paid_cents !== null && <strong>本笔计入实付 {money(tx.paid_cents)}</strong>}
       {tx.original_paid_cents !== tx.paid_cents && <span>原凭证实付 {money(tx.original_paid_cents)}</span>}
       {tx.invoice_cents !== null && <strong>票面 {money(tx.invoice_cents)}</strong>}
-      {tx.paid_cents === null && tx.invoice_cents === null && detail && <strong>明细 {money(detail.amount_cents)}</strong>}</div></div>
+      {tx.paid_cents === null && tx.invoice_cents === null && detail && <strong>明细 {money(detail.amount_cents)}</strong>}</div>
+    <Originals files={files} refresh={refresh}/></div>
 }
 
 function GroupEvidence({card, files, refresh}: {
@@ -23,13 +30,12 @@ function GroupEvidence({card, files, refresh}: {
       {card.kind==='trip' && <th>行程金额</th>}<th>实付</th></tr></thead>
       <tbody>{card.members.filter(t=>t.roles.includes('payment')).map(t=>{
         const row=rows.get(t.id)
-        const order=files.find(f=>t.source_hashes.includes(f.sha256) && f.role==='payment' && f.order_no)?.order_no
+        const payments=files.filter(f=>t.source_hashes.includes(f.sha256) && f.role==='payment')
         return <tr key={t.id}><td>{row?.date || t.date || '日期未知'}</td><td>{t.merchant || t.title}
-          {order && <small>订单尾号 {order.slice(-6)}</small>}</td>
+          <Originals files={payments} refresh={refresh}/></td>
           {card.kind==='trip' && <td>{money(row?.amount_cents ?? null)}</td>}<td>{money(t.paid_cents)}</td></tr>
       })}</tbody></table>
-    {supporting.map(f=><div className="bundle-original" key={f.sha256}><span>{roleNames[f.role]} · {f.item_title || f.original_name}</span>
-      {canPreview(f) && <OriginalPreview file={f} refresh={refresh} label={f.role==='detail' ? '查看明细截图' : '查看原件'}/>}</div>)}
+    <Originals files={supporting} refresh={refresh}/>
   </div>
 }
 
@@ -80,13 +86,14 @@ export function BundleSuggestions({ cards, files, refresh, notify }: {
       <small>{index+1} / {cards.length}</small>
       <button className="icon-button pager" disabled={busy || index+1>=cards.length} aria-label="下一条建议" onClick={()=>setPage(index+1)}><Icon name="chevron"/></button></div>}</div>
     {grouped ? <GroupEvidence card={card} files={files} refresh={refresh}/> :
-      <div className="bundle-compare">{members.map(tx=><Evidence key={tx.id} tx={tx} files={files}/>)}</div>}
+      <div className="bundle-compare">{members.map(tx=><Evidence key={tx.id} tx={tx} files={files.filter(f=>tx.source_hashes.includes(f.sha256))} refresh={refresh}/>)}</div>}
     <div className="bundle-proof">
       {(grouped || card.source === 'llm') && <strong>实付合计 {money(card.paid_cents ?? null)}
         {card.invoice_cents != null && ' · 发票票面 ' + money(card.invoice_cents)}</strong>}
       {card.delta_cents !== undefined && <span>差额 {money(card.delta_cents)}{card.delta_cents > 0 && ' · 按实付申报'}</span>}
       <small>{card.evidence.join(' · ')}</small>{card.missing.length > 0 && <small>{card.missing.join(' · ')}</small>}</div>
-    <div className="bundle-foot">{error && <span role="alert" className="error">{error}</span>}<div className="actions">
+    <div className="bundle-foot"><small>确认归集涉及 {card.payment_count ?? members.filter(t=>t.roles.includes('payment')).length} 笔支付、{new Set(members.map(t=>t.expense_id)).size} 个事项</small>
+      {error && <span role="alert" className="error">{error}</span>}<div className="actions">
       <button className="btn secondary" disabled={busy} onClick={()=>void decide(false)}>不是同一组</button>
       <button className="btn primary" disabled={busy} onClick={()=>void decide(true)}>确认归集</button></div></div>
   </section>

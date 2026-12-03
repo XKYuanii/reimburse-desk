@@ -39,18 +39,26 @@ def test_role_change_repairs_locally_and_reconciles_pending_capture(tmp_path, mo
     service = Service(tmp_path, ocr, None)
     service.initialize()
     receipt, _ = service.capture_file(png(), "review.png", "role-repair", device_id=None, group_mode="auto")
+    with service.db.transaction() as db:
+        intake = source(db, receipt.sha256)
     assert service.process_next_job()
+    with service.db.transaction() as db:
+        recognized = source(db, receipt.sha256)
+    assert recognized.role == "payment" and recognized.role_version == intake.role_version + 1
     assert service.items()[0]["confirmed_amount_cents"] == 1235
     def no_upload(*args):
         pytest.fail("role review attempted external recognition")
     monkeypatch.setattr(service, "_enhance_image", no_upload)
     monkeypatch.setattr(service, "_enhance_text", no_upload)
     ocr.texts[0] = "交易成功\n订单信息\n申请售后\n实付款 ¥16 明细"
-    r = service.set_role(receipt.sha256, "detail", 0)
+    with pytest.raises(StateConflict):
+        service.set_role(receipt.sha256, "detail", intake.role_version)
+    r = service.set_role(receipt.sha256, "detail", recognized.role_version)
+    assert r.role_version == recognized.role_version + 1
     assert r.manual_role and r.paid_amount_cents is None
     assert service.items()[0]["confirmed_amount_cents"] is None
     with pytest.raises(StateConflict):
-        service.set_role(r.sha256, "payment", 0)
+        service.set_role(r.sha256, "payment", recognized.role_version)
     assert service.process_next_job()
     with service.db.transaction() as db:
         saved = source(db,r.sha256)
@@ -469,6 +477,8 @@ def test_direction_trial_keeps_ready_expense_and_shared_lock(server, xml):
         ocr.texts[0] = "订单详情\n实付金额 70.00\n商品名称 合成纸张"
         digest = api.add("order.png", png([[15]]))
         api.attach(item, digest)
+        shared = api.expense("其他事项", 0)
+        api.attach(shared, digest)
         api.attach(item, api.add("invoice.xml", xml()))
         original = api.request("GET", item+"?accounting=true").json()
         assert original["status"]["light"] == "green"
@@ -476,8 +486,6 @@ def test_direction_trial_keeps_ready_expense_and_shared_lock(server, xml):
         change = {"rotation":90, "expected_rotation_version":0}
         assert "已保留" in api.request("POST", endpoint, body=change).json()["notice"]
         assert api.request("GET", item+"?accounting=true").json() == original
-        shared = api.expense("其他事项", 0)
-        api.attach(shared, digest)
         assert api.request("PUT", shared+"/seal", body={"sealed":True}).status == 200
         assert api.request("POST", endpoint, body=change).status == 409
 

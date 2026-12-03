@@ -71,35 +71,39 @@ export const getExportDir = () => command<string | null>('get_export_dir', null)
 export const pickExportDir = () => command<string | null>('pick_export_dir', null)
 export const clearExportDir = () => command<void>('clear_export_dir', undefined)
 
-export const pickImportFiles = () => command<string[]>('pick_import_files', [])
+interface ImportSelection { materials: string[]; limited: boolean }
+export const pickImportFiles = (folder = false) => command<ImportSelection>('pick_import_files', {materials: [], limited: false}, {folder})
 export const pickThemeImage = () => command<string | null>('pick_theme_image', null)
 
 export const setAppIcon = (assetId: string) => command<void>('set_app_icon', undefined, { assetId })
 export const resetAppIcon = () => command<void>('reset_app_icon', undefined)
 
-export async function readSelectedFile(path: string): Promise<File | null> {
+export async function readSelectedFile(path: string, backup = false): Promise<File | null> {
   if (!isDesktop()) return null
   const name = path.split(/[\\/]/).pop() || path
-  const bytes = await invoke<ArrayBuffer>('read_selected_file', { path })
+  const bytes = await invoke<ArrayBuffer>('read_selected_file', { path, backup })
   return new File([bytes], name)
 }
 
-interface DroppedFiles { materials: string[]; backup: string | null; x: number; y: number }
+interface DroppedFiles extends ImportSelection { backup: string | null; x: number; y: number }
 export function onFileDrop(handler: (drop: DroppedFiles) => void): Promise<UnlistenFn> {
   return isDesktop()
     ? listen<DroppedFiles>('desktop-file-drop', e => handler(e.payload), { target: 'main' })
     : Promise.resolve(() => {})
 }
 
-export async function saveExportFile(response: Response, filename = '报销材料.zip'): Promise<string | null> {
-  if (isDesktop()) return invoke<string | null>('save_export_file', await response.arrayBuffer(), {
-    headers: { 'X-Export-Filename': encodeURIComponent(filename) },
-  })
+export async function saveExportFile(response: Response, filename = '报销材料.zip'): Promise<{path:string|null} | null> {
+  if (isDesktop()) {
+    const path = await invoke<string | null>('save_export_file', await response.arrayBuffer(), {
+      headers: { 'X-Export-Filename': encodeURIComponent(filename) },
+    })
+    return path ? {path} : null
+  }
   const url = URL.createObjectURL(await response.blob())
   const link = Object.assign(document.createElement('a'), { href: url, download: filename })
   document.body.append(link)
   link.click()
   link.remove()
   window.setTimeout(() => URL.revokeObjectURL(url), 60000)
-  return null
+  return {path:null}
 }

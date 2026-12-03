@@ -123,7 +123,7 @@ def _direction_score(text, result, *, candidate=False):
                             r"\b(?:paid|total|invoice|order|date|merchant)\b", text.lower()))
     if not labels:
         return 0
-    fields = sum(bool(v) for v in (result.event_date, result.order_no, result.invoice, result.item_title))
+    fields = sum(bool(v) for v in (result.event_date, result.order_no or result.payment_no, result.invoice, result.item_title))
     amount = result.paid_amount_cents if result.role == "payment" else result.amount_cents
     if (amount is None or candidate) and not fields:
         return 0
@@ -165,7 +165,7 @@ def _inspect_raster(ocr, path, info, state, collect, requested_role=None):
     probe = getattr(ocr, "probe_orientations", None)
     clear_payment = result.role == "payment" and result.status == "parsed" and result.paid_amount_cents is not None
     half_turn = getattr(ocr, "probe_upside_down", None)
-    if (half_turn and oriented and clear_payment and result.event_date and result.order_no
+    if (half_turn and oriented and clear_payment and result.event_date and (result.order_no or result.payment_no)
             and not any(f.get("field") == "payment_exception" for f in result.extracted_facts)
             and state.rotation_source == "auto" and not rotation
             and not info.reason and _payment_layout(text) == -1):
@@ -337,7 +337,7 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
         if role not in ("other", result.role) or (previous.manual_role and role != result.role):
             conflicts.append("role")
         known_amount = previous.valid_paid_amount if previous.valid_paid_amount is not None else local.amount_cents
-        if known_amount is not None and known_amount != result.amount_cents:
+        if known_amount is not None and result.amount_cents is not None and known_amount != result.amount_cents:
             conflicts.append("amount")
         known_invoice = previous.invoice or local.invoice
         if known_invoice and (not result.invoice or result.invoice.invoice_no != known_invoice.invoice_no
@@ -366,6 +366,8 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
         # Keep nested InvoiceRecord typed when copying into the stored model.
         updates = {name: getattr(result, name) for name in result.model_fields_set
                    if name not in {"provider", "rotation", "rotation_source", "rotation_version"}}
+        if result.amount_cents is None:
+            updates.pop("amount_cents", None)
         if local.role != "other" and not local.role_review_required:
             updates = {name: value for name, value in updates.items()
                        if name in ("amount_cents", "event_date", "invoice", "item_title")

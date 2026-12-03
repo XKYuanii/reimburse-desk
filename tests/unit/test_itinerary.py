@@ -6,7 +6,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (ArrayObject, DecodedStreamObject, IndirectObject, NameObject,
                            RectangleObject, StreamObject, read_object)
 
-from backend.core.itinerary import annotate_pdf
+from backend.core.itinerary import A4, annotate_pdf, standalone_pdf
 
 
 def dictionary(raw):
@@ -120,6 +120,16 @@ def test_long_appendix_and_font_validation(font_path, tmp_path):
         annotate_pdf(data, " ", font_path=font_path)
     with pytest.raises(ValueError, match="OFL"):
         annotate_pdf(data, "验收", font_path=tmp_path / "missing.ttf")
+
+
+def test_standalone_paginates_searchable_chinese_on_a4(font_path):
+    body = "现场验收合成样件。" * 300
+    result = standalone_pdf(body, title="测试事项", travel_date="2026-11-25", font_path=font_path)
+    pages = PdfReader(BytesIO(result.data), strict=True).pages
+    assert result.mode == "standalone" and len(pages) > 1
+    assert all((float(p.mediabox.width), float(p.mediabox.height)) == pytest.approx(A4) for p in pages)
+    text = "".join(p.extract_text().replace("\n", "") for p in pages)
+    assert text == "出行事由说明事项：测试事项出行日期：2026-11-25出行事由：" + body
 
 
 @pytest.mark.parametrize("restriction", ["license", "embedding"])

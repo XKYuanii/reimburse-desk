@@ -6,10 +6,15 @@ export const roleNames = {
 export type Role = keyof typeof roleNames
 export const categoryNames = { general: '一般报销', transport: '交通费' }
 export type Category = keyof typeof categoryNames
-export interface TextModelSettings {
+export interface ModelConnection {
+  base_url: string
+  api_protocol: 'chat_completions' | 'responses'
+  proxy_url: string
+  allow_virtual_ip: boolean
+}
+export interface TextModelSettings extends ModelConnection {
   enabled: boolean
   bundle_assist_enabled: boolean
-  base_url: string
   model: string
   timeout_seconds: number
   monthly_max_calls: number
@@ -17,8 +22,7 @@ export interface TextModelSettings {
   has_api_key: boolean
   usage: { month: string; calls: number; cache_hits: number; successes: number; failures: number; estimated_tokens: number }
 }
-export type Mode = 'overlay' | 'appendix'
-export const modeNames = { overlay: '叠加', appendix: '附页' }
+export type Mode = 'overlay' | 'appendix' | 'standalone'
 export const parseNames = {
   parsed: '已解析', unrecognized: '待人工核对', failed: '识别失败', encrypted: '文件已加密', invalid: '格式异常', limited: '超出解析范围',
 }
@@ -81,6 +85,7 @@ export interface SourceFile extends Pick<Orientation, 'rotation' | 'rotation_ver
   merchant: string | null
   item_title: string | null
   order_no: string | null
+  payment_no: string | null
   paid_amount_cents: number | null
   list_amount_cents: number | null
   discount_amount_cents: number | null
@@ -106,12 +111,14 @@ export interface ExpenseFields {
 }
 export interface Copy { sha256: string; mode: Mode }
 export interface Attachment {
+  transaction_id: string | null
   expense_id: string
   sha256: string
   allocation_cents: number | null
   derived: Copy | null
 }
 export interface Transaction {
+  payment_warning?: string
   auto_bound_hashes?: string[]
   id: string
   expense_id: string
@@ -130,6 +137,7 @@ export interface BundleSuggestion {
   left: Transaction; right: Transaction; members: Transaction[]
   left_transactions: Transaction[]; right_transactions: Transaction[]
   evidence: string[]; missing: string[]; paid_cents?: number | null; invoice_cents?: number | null; delta_cents?: number
+  payment_count?: number
   rows?: {date: string; amount_cents: number; transaction_id: string}[]
 }
 export interface BundleAssistState { available: boolean; suggestions: BundleSuggestion[] }
@@ -158,6 +166,8 @@ export interface Expense extends ExpenseFields {
   reimbursed_at: string | null
   state_version: number
   amount_version: number
+  review_amount_cents: number | null
+  invoice_total_cents: number | null
   transactions: Transaction[]
   excel_project?: string
   sealed: boolean
@@ -172,7 +182,7 @@ export interface Expense extends ExpenseFields {
   manual_amount_cents: number | null
   payment_state: 'missing' | 'review' | 'confirmed'
   payment_warning: string
-  status: { materials_complete: boolean; payment_confirmed: boolean; light: 'red' | 'green'; missing: (Role | 'reason' | 'invoice_amount' | 'invoice_coverage' | 'itinerary_copy')[]; conflicts: string[] }
+  status: { materials_complete: boolean; payment_confirmed: boolean; light: 'red' | 'green'; missing: (Role | 'reason' | 'invoice_amount' | 'invoice_coverage' | 'itinerary_copy' | 'multiple_itineraries')[]; conflicts: string[] }
   attachments: Attachment[]
 }
 
@@ -186,7 +196,10 @@ export function expenseSnapshot(i:Expense) {
   return {id:i.id, expected_progress:i.progress, expected_state_version:i.state_version, expected_amount_version:i.amount_version}
 }
 export function progressRequest(target: Progress, items: Expense[]) {
-  return mutate('/expenses/progress','POST',{target_progress:target, items:items.map(expenseSnapshot)})
+  return updateProgressSnapshot(target, items.map(expenseSnapshot))
+}
+export function updateProgressSnapshot(target: Progress, items: ReturnType<typeof expenseSnapshot>[]) {
+  return mutate('/expenses/progress','POST',{target_progress:target, items})
 }
 export function amountLabel(item: Expense) {
   if (item.progress === 'submitted' || item.progress === 'reimbursed') return item.submitted_amount_cents === null ? '提交时金额待核对' : ''
@@ -226,10 +239,18 @@ const requestFailures: Record<number, string> = {
 }
 export const expensePath = (id: string) => '/expenses/' + encodeURIComponent(id)
 export const attachmentPath = (id: string, digest: string) => expensePath(id) + '/attachments/' + digest
-export function issues(item: Expense) {
+export function reasonIssue(item: Expense) {
+  if (item.category !== 'transport') return ''
+  if (item.status.missing.includes('reason')) return '缺出行事由'
+  return item.status.missing.includes('itinerary_copy') ? '事由文件待生成' : ''
+}
+export function issues(item: Expense, includeReason = true) {
   const result: string[] = item.payment_warning ? [friendlyMessage(item.payment_warning, '请核对支付记录与实付金额')] : []
-  if (item.status.missing.length) {
-    result.push('缺少' + item.status.missing.map(key => key === 'reason' ? '事由' : key === 'invoice_amount' ? '发票未解析出金额' : key === 'invoice_coverage' ? '足额发票' : key === 'itinerary_copy' ? '需重新生成行程单事由副本' : roleNames[key as Role]).join('、'))
+  if (item.status.missing.includes('multiple_itineraries')) result.push('含多份行程单，请按行程单拆分事项')
+  const missing = item.status.missing.filter(key => key !== 'reason' && key !== 'itinerary_copy' && key !== 'multiple_itineraries')
+  if (includeReason && reasonIssue(item)) result.unshift(reasonIssue(item))
+  if (missing.length) {
+    result.push('缺少' + missing.map(key => key === 'invoice_amount' ? '发票未解析出金额' : key === 'invoice_coverage' ? '足额发票' : roleNames[key]).join('、'))
   }
   if (item.status.conflicts.length) result.push('票面金额冲突 · ' + item.status.conflicts.join('、'))
   return result.join(' ｜ ')
@@ -351,17 +372,19 @@ export async function authorizeLink(code: string) {
   }
   storeToken(await redeemCode(code))
 }
-export async function exportSelected(ids: string[], saved?: (path: string) => void) {
-  if (!ids.length) throw new Error('请先选择报销事项')
-  const search = new URLSearchParams()
-  ids.forEach(id => search.append('item_id', id))
-  const path = await saveExportFile(await request('/export?' + search), '报销材料.zip')
-  if (path) saved?.(path)
-  return !isDesktop() || path !== null
+export async function exportSelected(items: Expense[]) {
+  if (!items.length) throw new Error('请先选择报销事项')
+  const snapshot = items.map(expenseSnapshot)
+  const pending = items.filter(i=>i.progress==='unsubmitted' && !i.sealed).map(i=>({
+    version:expenseSnapshot(i), title:i.title, pendingAmount:i.confirmed_amount_cents===null,
+  }))
+  const response = await mutate('/export','POST',snapshot)
+  const saved = await saveExportFile(response, '报销材料.zip')
+  if (!saved) return null
+  return {...saved, pending, message: saved.path ? '报销材料已保存' : '已开始下载报销材料'}
 }
 export async function downloadZip(response: Response, filename: string) {
-  const path = await saveExportFile(response, filename)
-  return !isDesktop() || path !== null
+  return !!await saveExportFile(response, filename)
 }
 export async function uploadCapture(form: FormData): Promise<CaptureReceipt> {
   const response = await request('/capture', {

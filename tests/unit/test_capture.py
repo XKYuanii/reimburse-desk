@@ -66,16 +66,24 @@ def test_manual_move_rolls_back_confirmation_receipt_and_revision(service, monke
     old_id = service.get_capture(receipt.capture_id).expense_id
     target = service.create(ExpenseFields(title="目标", claim_amount_cents=0))
     revision = service.sync_state()["revision"]
+    with service.db.transaction() as db:
+        before = source(db, receipt.sha256)
+    assert before.role_review_required
+
     def fail(db):
+        assert source(db, receipt.sha256).manual_role
+        assert db.execute("SELECT expense_id FROM captures WHERE capture_id=?", (receipt.capture_id,)).fetchone()[0] == target.id
+        assert [row[0] for row in db.execute("SELECT expense_id FROM attachments")] == [target.id]
         raise RuntimeError("writeback")
-    monkeypatch.setattr(service, "_recalculate_all", fail)
+
+    monkeypatch.setattr(service, "_reconcile", fail)
     with pytest.raises(RuntimeError, match="writeback"):
         service.attach(ExpenseAttachment(expense_id=target.id, sha256=receipt.sha256), expected_role="detail")
     assert service.sync_state()["revision"] == revision
     assert service.get_capture(receipt.capture_id).expense_id == old_id
     with service.db.transaction() as db:
         assert [row[0] for row in db.execute("SELECT expense_id FROM attachments")] == [old_id]
-        assert source(db, receipt.sha256).role_review_required
+        assert source(db, receipt.sha256) == before
 
 
 def test_capture_origin_survives_device_removal_and_local_imports(service, monkeypatch):

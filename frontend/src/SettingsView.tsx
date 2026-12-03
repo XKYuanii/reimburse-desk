@@ -1,14 +1,13 @@
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ApiError, downloadZip, errorText, friendlyMessage, get, mutate, readRoute, request, type TextModelSettings } from './api'
+import { ApiError, downloadZip, errorText, friendlyMessage, get, mutate, readRoute, request, type ModelConnection, type TextModelSettings } from './api'
 import { ThemeSettings } from './theme/ThemeSettings'
 import { DeviceManager } from './components/DeviceManager'
 import { getExportDir,pickExportDir,clearExportDir,getAutostart,getDesktopRuntimeInfo,isDesktop,onFileDrop,openDataDir,readSelectedFile,setAutostart } from './desktop/bridge'
 import { copyText, formProblem, Icon, type IconName } from './ui'
 
 interface NetworkSettings { listen_lan: boolean; port: number }
-interface ModelOptions {
+interface ModelOptions extends ModelConnection {
   enabled: boolean
-  base_url: string
   model: string
   timeout_seconds: number
   send_payment_images: boolean
@@ -108,6 +107,50 @@ const privacyOptions = [
   { key: 'send_invoice_images', label: '图片发票', hint: '含票号、购销方及税额' },
 ] as const
 
+function connectionOptions({base_url, api_protocol, proxy_url, allow_virtual_ip}: ModelConnection): ModelConnection {
+  return {base_url, api_protocol, proxy_url, allow_virtual_ip}
+}
+
+function requestAddress(connection: ModelConnection, savedBase: string) {
+  try {
+    const value = connection.base_url
+    const parts = /^https:\/\/([^/@]+)(\/.*)?$/i.exec(value)
+    if (!parts || /[^\x21-\x7e]|[\\?#%]/.test(value)) return ''
+    const url = new URL(value)
+    // Keep the literal gateway path, including dot segments, as sent by the backend.
+    const host = parts[1].replace(/:\d*$/, '').toLowerCase()
+    let path = (parts[2] || '').replace(/\/+$/, '')
+    if (!path && connection.base_url.replace(/\/+$/, '') !== savedBase) path = '/v1'
+    path = path.replace(/\/(chat\/completions|responses)$/, '')
+    return 'https://' + host + (url.port ? ':' + url.port : '') + path
+      + (connection.api_protocol === 'responses' ? '/responses' : '/chat/completions')
+  } catch { return '' }
+}
+
+function ConnectionFields({draft, savedBase, change, required}: {
+  draft: ModelConnection; savedBase: string; required?: boolean
+  change: (patch: Partial<ModelConnection>) => void
+}) {
+  const address = requestAddress(draft, savedBase)
+  return <>
+    <label className="full-field">服务地址 <span>仅支持 HTTPS</span>
+      <input type="url" name="base_url" pattern="https://.+" title="请输入 https:// 开头的服务地址" required={required}
+        placeholder="https://api.example.com/v1" maxLength={2048} spellCheck={false} autoCapitalize="none"
+        value={draft.base_url} onChange={e => change({base_url: e.target.value})} /></label>
+    <label>接口协议<select name="api_protocol" value={draft.api_protocol}
+      onChange={e => change({api_protocol: e.target.value as ModelConnection['api_protocol']})}>
+      <option value="chat_completions">Chat Completions</option><option value="responses">Responses</option>
+    </select></label>
+    {address && <p className="full-field field-hint" style={{overflowWrap: 'anywhere'}}>最终请求地址 <output>{address}</output></p>}
+    <details className="full-field"><summary>高级连接设置</summary>
+      <label>本机 HTTP 代理<input name="proxy_url" value={draft.proxy_url} placeholder="http://127.0.0.1:端口"
+        spellCheck={false} autoComplete="off" onChange={e => change({proxy_url: e.target.value})} /></label>
+      <Toggle label="虚拟地址兼容" hint="允许模型域名解析到 198.18.0.0/15" checked={draft.allow_virtual_ip}
+        change={value => change({allow_virtual_ip: value})} />
+    </details>
+  </>
+}
+
 function modelOptions(settings: ModelSettings): ModelOptions {
   const { has_api_key: _hasKey, api_key_mask: _mask, ...options } = settings
   return options
@@ -136,9 +179,9 @@ function ModelCard({ saved, onSaved, describe }: {
   const endpointChanged = saved.base_url !== draft.base_url
   const dropsKey = saved.has_api_key && !key && (endpointChanged || clearKey)
 
-  function update<K extends keyof ModelOptions>(name: K, value: ModelOptions[K]) {
-    if (name === 'base_url') setKey('')
-    setDraft(previous => ({ ...previous, [name]: value }))
+  function update(patch: Partial<ModelOptions>) {
+    if ('base_url' in patch) setKey('')
+    setDraft(previous => ({ ...previous, ...patch }))
     setResult(null)
   }
   async function submit(mode: 'save' | 'test') {
@@ -175,16 +218,14 @@ function ModelCard({ saved, onSaved, describe }: {
     <form ref={form} noValidate onSubmit={e => { e.preventDefault(); void submit('save') }}>
       <fieldset className="settings-fields" disabled={!!action}>
         <Toggle label="启用视觉识图" hint="可分别设置允许发送的图片类型" checked={draft.enabled}
-          change={value => { update('enabled', value); if (value) setExpanded(true) }} />
+          change={value => { update({enabled: value}); if (value) setExpanded(true) }} />
         <FeedbackLine result={result} />
         <button className="disclosure" type="button" aria-expanded={expanded} aria-controls="vision-options"
           onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
         <div id="vision-options" hidden={!expanded}>
           <div className="model-fields">
-            <label className="full-field">服务地址 <span>仅支持 HTTPS</span>
-              <input type="url" pattern="https://.+" title="请输入 https:// 开头的服务地址" value={draft.base_url} onChange={e => update('base_url', e.target.value)}
-                placeholder="https://api.example.com/v1" maxLength={2048} spellCheck={false} autoCapitalize="none" /></label>
-            <label>模型名称<input value={draft.model} onChange={e => update('model', e.target.value)}
+            <ConnectionFields draft={draft} savedBase={saved.base_url} change={update} />
+            <label>模型名称<input value={draft.model} onChange={e => update({model: e.target.value})}
               placeholder="服务商提供的模型名" maxLength={256} spellCheck={false} autoCapitalize="none" /></label>
             <label>超时时间（秒）<input type="number" min="1" max="120" inputMode="numeric" required value={seconds}
               onChange={e => { setSeconds(e.target.value); setResult(null) }} /></label>
@@ -201,7 +242,7 @@ function ModelCard({ saved, onSaved, describe }: {
           </div>
           <fieldset className="privacy-list"><legend className="field-title">允许外发的图片</legend>
             {privacyOptions.map(({ key: name, label, hint }) => <Toggle key={name} label={label} hint={hint}
-              checked={draft[name]} change={value => update(name, value)} />)}
+              checked={draft[name]} change={value => update({[name]: value})} />)}
           </fieldset>
         </div>
         {(expanded || dirty) && <div className="model-actions">
@@ -229,9 +270,10 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
   const [clearKey, setClearKey] = useState(false)
   const form = useRef<HTMLFormElement>(null)
   const secret = useRef<HTMLInputElement>(null)
+  const [connection, setConnection] = useState<ModelConnection>(() => connectionOptions(saved))
   const [formEndpoint, setFormEndpoint] = useState(saved.base_url)
   if (formEndpoint !== saved.base_url) {
-    setFormEndpoint(saved.base_url); setEnabled(undefined); setAssist(undefined); setDirty(false); setClearKey(false)
+    setFormEndpoint(saved.base_url); setConnection(connectionOptions(saved)); setEnabled(undefined); setAssist(undefined); setDirty(false); setClearKey(false)
   }
 
   async function submit(mode: 'save' | 'test') {
@@ -243,7 +285,7 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
       return
     }
     const fields = new FormData(form.current)
-    const options = { enabled, bundle_assist_enabled: assist, base_url: String(fields.get('base_url')).trim(), model: String(fields.get('model')).trim(),
+    const options = { ...connection, enabled, bundle_assist_enabled: assist, model: String(fields.get('model')).trim(),
       timeout_seconds: Number(fields.get('timeout_seconds')), max_input_chars: Number(fields.get('max_input_chars')),
       monthly_max_calls: Number(fields.get('monthly_max_calls')) }
     if (mode === 'test' && (!options.base_url || !options.model)) {
@@ -275,7 +317,7 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
 
   return <section className="card setting-card model-card" aria-labelledby="text-model-title">
     <CardTitle icon="book" title="纯文本字段整理" id="text-model-title" />
-    <p className="model-description">仅向 OpenAI 兼容接口发送脱敏后的识别文本，用于补全商品名与金额。</p>
+    <p className="model-description">仅发送脱敏后的识别文本，用于整理字段或辅助归集。</p>
     <form ref={form} key={saved.base_url} noValidate onChange={() => { setDirty(true); setFeedback(null) }}
       onSubmit={event => { event.preventDefault(); void submit('save') }}>
       <fieldset className="settings-fields" disabled={!!busy}>
@@ -288,9 +330,10 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
         <button type="button" className="disclosure" aria-expanded={expanded} aria-controls="text-model-options"
           onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
         <div id="text-model-options" hidden={!expanded}><div className="model-fields">
-          <label className="full-field">服务地址 <span>仅支持 HTTPS</span>
-            <input name="base_url" type="url" pattern="https://.+" placeholder="https://api.example.com/v1" required={enabled} defaultValue={saved.base_url}
-              maxLength={2048} spellCheck={false} onChange={() => { if (secret.current) secret.current.value = '' }} /></label>
+          <ConnectionFields draft={connection} savedBase={saved.base_url} required={enabled} change={patch => {
+            if ('base_url' in patch && secret.current) secret.current.value = ''
+            setConnection(previous => ({...previous, ...patch}))
+          }} />
           <label>模型名称<input name="model" required={enabled} placeholder="服务商提供的模型名" maxLength={256} defaultValue={saved.model} spellCheck={false} /></label>
           <label>月度调用上限<input name="monthly_max_calls" type="number" min="0" max="100000" required defaultValue={saved.monthly_max_calls} /></label>
           <label>最长输入（字符）<input name="max_input_chars" type="number" min="1" max="32000" required defaultValue={saved.max_input_chars} /></label>
@@ -387,7 +430,7 @@ function BackupCard({ storage, describe, notify }: { storage: StorageStats; desc
     }
     inFlight.current = true; setVerifying(true); setReport(null)
     try {
-      const file = typeof source === 'string' ? await readSelectedFile(source) : source
+      const file = typeof source === 'string' ? await readSelectedFile(source, true) : source
       if (!file) throw new Error('无法读取备份包，请重新拖入文件')
       const body = new FormData()
       body.append('file', file)

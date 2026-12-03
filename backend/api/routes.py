@@ -16,9 +16,9 @@ from tempfile import TemporaryDirectory
 from backend.core.capture import DeviceName, GroupMode
 from backend.core.matcher import invoice_index
 from backend.core.models import (AutoOrientation, BatchDelete, Category, Cents, Digest, ExpenseAttachment, ExpenseFields,
-                                 ManualOrientation, OrientationRequest, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title, Version)
+                                 ExpectedProgress, ManualOrientation, OrientationRequest, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title, Version)
 from backend.infra.db import source, sources
-from backend.infra import clipboard
+from backend.infra import clipboard, material_archive
 from backend.core.itinerary import check_font_license
 from backend.infra.backup import MAX_ARCHIVE, backup_filename, create_backup, verify_backup
 from backend.infra.documents import PREVIEW_TYPES, system_font
@@ -254,7 +254,19 @@ class ExpensePatch(Model):
     expense_date: date | None = None
 
 
+class AmountConfirmation(Model):
+    paid_cents: Cents
+    expected_amount_version: Version
+
+
+class ScopeChange(Model):
+    transaction_id: str | None
+    expected_transaction_id: str | None
+
+
 class Allocation(Model):
+    target_role: Role | None = None
+    expected_role_version: Version | None = None
     allocation_cents: Cents | None = None
     expected_role: Role | None = None
 
@@ -262,6 +274,11 @@ class Allocation(Model):
 class Annotation(Model):
     expected_reason: Reason
     mode: Mode = "overlay"
+
+
+class ExpenseAnnotation(Annotation):
+    reason: Reason | None = None
+    expected_itineraries: list[Digest] | None = None
 
 
 class DeviceCreate(Model):
@@ -272,21 +289,44 @@ class PairingExchange(Model):
     code: str
 
 
+def _import_material(app, data, name, group_mode, device, media_type=None):
+    if group_mode == "auto":
+        receipt, _ = app.capture_file(data, name, uuid4().hex, device_id=device,
+                                      group_mode="auto", media_type=media_type)
+        return receipt, receipt.file_reused
+    record, created = app.import_file(data, name, media_type)
+    return record, not created
+
+
+@router.post("/files/import-archive")
+def import_archive(file: UploadFile, app: AppService, request: Request,
+                   group_mode: Literal["none", "auto"] = "none"):
+    if (file.filename or "").lower().endswith(".rar"):
+        raise HTTPException(415, material_archive.RAR_HINT)
+    if (file.filename or "").lower().endswith(".ofd"):
+        raise HTTPException(415, "请将 OFD 作为单份材料导入")
+    if file.size is not None and file.size > material_archive.MAX_ARCHIVE:
+        raise HTTPException(413, "材料 ZIP 上限为 128 MiB")
+    device = getattr(request.state, "device_id", None)
+    # Multipart parsing has already streamed this upload into a seekable spool.
+    return material_archive.import_archive(file.file, lambda data, name: _import_material(app, data, name, group_mode, device))
+
+
 @router.post("/files", status_code=201)
 def import_file(file: UploadFile, response: Response, app: AppService, request: Request,
                 group_mode: Literal["none", "auto"] = "none"):
+    name = file.filename or "未命名"
+    if name.lower().endswith(".rar"):
+        raise HTTPException(415, material_archive.RAR_HINT)
     data = file.file.read(MAX_UPLOAD + 1)
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, "单份材料上限为 32 MiB")
     if not data:
         raise HTTPException(422, "空文件")
-    if group_mode == "auto":
-        receipt, _ = app.capture_file(data, file.filename or "未命名", uuid4().hex,
-                                     device_id=getattr(request.state, "device_id", None),
-                                     group_mode="auto", media_type=file.content_type)
-        return receipt
-    record, created = app.import_file(data, file.filename or "未命名", file.content_type)
-    response.status_code = 201 if created else 200
+    if data.startswith(b"Rar!\x1a\x07"):
+        raise HTTPException(415, material_archive.RAR_HINT)
+    record, reused = _import_material(app, data, name, group_mode, getattr(request.state, "device_id", None), file.content_type)
+    response.status_code = 200 if group_mode == "none" and reused else 201
     return record
 
 
@@ -404,6 +444,11 @@ def get_expense(item_id: str, app: AppService, accounting: bool = False):
     return app.items(item_id)[0] if accounting else app.legacy_detail(item_id)
 
 
+@router.put("/expenses/{item_id}/confirm-amount")
+def confirm_amount(item_id: str, body: AmountConfirmation, app: AppService):
+    return app.confirm_paid_total(item_id, body.paid_cents, body.expected_amount_version)
+
+
 @router.patch("/expenses/{item_id}")
 def update_expense(item_id: str, body: ExpensePatch, app: AppService):
     return app.update(item_id, body.model_dump(exclude_unset=True, exclude={"expected_reason"}), body.expected_reason)
@@ -424,13 +469,39 @@ def batch_delete(body: BatchDelete, app: AppService):
 @router.put("/expenses/{item_id}/attachments/{digest}")
 def attach(item_id: str, digest: Digest, app: AppService, body: Allocation = Allocation()):
     return app.attach(ExpenseAttachment(expense_id=item_id, sha256=digest, allocation_cents=body.allocation_cents),
-                      expected_role=body.expected_role, replace_allocation="allocation_cents" in body.model_fields_set)
+                      expected_role=body.expected_role, target_role=body.target_role,
+                      expected_role_version=body.expected_role_version, replace_allocation="allocation_cents" in body.model_fields_set)
 
 
 @router.delete("/expenses/{item_id}/attachments/{digest}", status_code=204)
 def detach(item_id: str, digest: Digest, app: AppService):
     app.detach(item_id, digest)
     return Response(status_code=204)
+
+
+@router.get("/expenses/{item_id}/material-options")
+def material_options(item_id: str, app: AppService):
+    return app.material_options(item_id)
+
+
+@router.put("/expenses/{item_id}/attachments/{digest}/scope")
+def adjust_scope(item_id: str, digest: Digest, body: ScopeChange, app: AppService, preview: bool = False):
+    return app.adjust_scope(item_id, digest, body.transaction_id, body.expected_transaction_id, preview=preview)
+
+
+@router.get("/expenses/{item_id}/ignored-candidates")
+def ignored_candidates(item_id: str, app: AppService):
+    return app.ignored_candidates(item_id)
+
+
+@router.put("/expenses/{item_id}/ignored-candidates/{digest}")
+def ignore_candidate(item_id: str, digest: Digest, app: AppService):
+    app.ignore_candidate(item_id, digest, True)
+
+
+@router.delete("/expenses/{item_id}/ignored-candidates/{digest}")
+def restore_candidate(item_id: str, digest: Digest, app: AppService):
+    app.ignore_candidate(item_id, digest, False)
 
 
 @router.get("/expenses/{item_id}/candidates")
@@ -511,15 +582,27 @@ def seal(item_id: str, body: SealRequest, app: AppService):
 
 
 @router.post("/expenses/{item_id}/itineraries/reason")
-def annotate_all(item_id: str, body: Annotation, app: AppService):
-    return app.annotate_all(item_id, body.mode, body.expected_reason)
+def annotate_all(item_id: str, body: ExpenseAnnotation, app: AppService):
+    return app.annotate_all(item_id, body.mode, body.expected_reason, reason=body.reason,
+                            expected_itineraries=body.expected_itineraries)
+
+
+def export_response(data):
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="reimbursement.zip"; '
+                             + "filename*=UTF-8''" + quote("报销材料.zip")})
 
 
 @router.get("/export")
 def export(app: AppService, item_id: Annotated[list[str] | None, Query()] = None):
-    return Response(app.export(item_id), media_type="application/zip",
-                    headers={"Content-Disposition": 'attachment; filename="reimbursement.zip"; '
-                             + "filename*=UTF-8''" + quote("报销材料.zip")})
+    return export_response(app.export(item_id))
+
+
+@router.post("/export")
+def export_snapshot(items: list[ExpectedProgress], app: AppService):
+    if not items:
+        raise ValueError("请选择导出事项")
+    return export_response(app.export([item.id for item in items], expected=items))
 
 
 @router.get("/devices")

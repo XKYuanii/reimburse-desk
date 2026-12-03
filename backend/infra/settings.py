@@ -7,6 +7,7 @@ import re
 import subprocess
 from tempfile import NamedTemporaryFile
 from threading import RLock
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import ConfigDict, Field, ValidationError, ValidationInfo, field_validator, model_validator
@@ -27,15 +28,27 @@ class DesktopSettings(StrictSettings):
     port: int = Field(default=8000, ge=1, le=65535)
 
 
-def public_address(host):
+VIRTUAL_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+VIRTUAL_HINT = "端点解析到虚拟地址，请在高级连接设置开启虚拟地址兼容，或改用真实 DNS 解析后直连或使用本机代理"
+PROTOCOL_PATH = {"chat_completions": "/chat/completions", "responses": "/responses"}
+
+
+def public_address(host, allow_virtual_ip=False):
     ip = ipaddress.ip_address(host)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
+    if ip in VIRTUAL_NETWORK:
+        return allow_virtual_ip
+    if isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local:
+        return False
     return ip.is_global and not ip.is_multicast and not ip.is_reserved
 
 
 class ModelEndpoint(StrictSettings):
     enabled: bool = False
+    api_protocol: Literal["chat_completions", "responses"] = "chat_completions"
+    allow_virtual_ip: bool = False
+    proxy_url: str = ""
     base_url: str = Field(default="", max_length=2048)
     model: str = Field(default="", max_length=256)
     api_key: str = Field(default="", max_length=4096, repr=False)
@@ -57,13 +70,43 @@ class ModelEndpoint(StrictSettings):
                 or url.password is not None or url.port == 0):
             raise ValueError("端点须为无凭据的 HTTPS URL")
         try:
-            public = public_address(host)
+            ip = ipaddress.ip_address(host)
         except ValueError:
             public = bool(re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*", host, re.I))
             public &= not host.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+        else:
+            public = public_address(host, info.data.get("allow_virtual_ip", False))
+            if not public and ip in VIRTUAL_NETWORK:
+                raise ValueError(VIRTUAL_HINT)
         if not public:
             raise ValueError("端点须使用公网域名或地址")
-        return value.rstrip("/")
+        base = value.rstrip("/")
+        context = info.context or {}
+        if not url.path.strip("/") and not context.get("load_from_disk") and base != context.get(cls.__name__):
+            return base + "/v1"
+        return base
+
+    @field_validator("proxy_url")
+    @classmethod
+    def validate_proxy(cls, value):
+        if value and (not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):[0-9]{1,5}", value)
+                      or not 1 <= int(value.rsplit(":", 1)[1]) <= 65535):
+            raise ValueError("本机代理须为 http://127.0.0.1:端口 或 http://localhost:端口")
+        return value
+
+    @property
+    def request_endpoint(self):
+        url = urlsplit(self.base_url)
+        host = url.hostname or ""
+        authority = f"[{host}]" if ":" in host else host
+        if url.port and url.port != 443:
+            authority += f":{url.port}"
+        path = url.path.rstrip("/")
+        for suffix in PROTOCOL_PATH.values():
+            if path.endswith(suffix):
+                path = path[:-len(suffix)]
+                break
+        return url._replace(netloc=authority, path=path + PROTOCOL_PATH[self.api_protocol]).geturl()
 
     @field_validator("api_key")
     @classmethod
@@ -131,7 +174,8 @@ class Settings(StrictSettings):
             # A disabled, untouched vision endpoint can remain on disk until its
             # owner edits it. Editing or testing that group always requires HTTPS.
             preserve_legacy = "llm" not in changes and not self.llm.enabled
-            return Settings.model_validate(values, context={"read_legacy": preserve_legacy})
+            return Settings.model_validate(values, context={"read_legacy": preserve_legacy,
+                "LLMSettings": self.llm.base_url, "TextLLMSettings": self.text_llm.base_url})
         except ValidationError as exc:
             # Never echo submitted values (including keys) in API errors.
             message = exc.errors(include_input=False, include_context=False)[0]["msg"]
@@ -159,7 +203,7 @@ class SettingsStore:
         try:
             # Expose the old address for repair. Writes and the network boundary
             # separately enforce HTTPS, including when given this loaded object.
-            return Settings.model_validate_json(self.path.read_bytes(), context={"read_legacy": True})
+            return Settings.model_validate_json(self.path.read_bytes(), context={"read_legacy": True, "load_from_disk": True})
         except FileNotFoundError:
             return Settings()
         except ValidationError:

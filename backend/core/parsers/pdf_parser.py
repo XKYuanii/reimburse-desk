@@ -197,9 +197,9 @@ def parse_text(text: str, *, follows_order: bool = False) -> ParseResult:
 def combine_pdf_pages(results: list[ParseResult]) -> ParseResult:
     payments = [r for r in results if r.role == "payment"]
     if len(payments) > 1:
-        identities = {(r.order_no, r.paid_amount_cents) for r in payments}
+        identities = {(r.payment_no, r.paid_amount_cents) for r in payments}
         facts = [fact for r in payments for fact in r.extracted_facts]
-        if len(identities) != 1 or not payments[0].order_no:
+        if len(identities) != 1 or not payments[0].payment_no:
             facts.append(dict(field="payment_exception", value="多页支付需拆分核对", snippet="多条支付记录", source="pdf"))
             return ParseResult(role="payment", status="parsed", extracted_facts=facts)
         return payments[0].model_copy(update={"extracted_facts": facts})

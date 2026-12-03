@@ -44,16 +44,23 @@ use winreg::{
 
 const MATERIAL: &[&str] = &[
     "pdf", "ofd", "xml", "png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "tif", "tiff", "gif",
-    "avif",
+    "avif", "zip", "rar",
 ];
 const IMAGE: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
 #[derive(Clone, Serialize)]
 pub struct DroppedFiles {
-    materials: Vec<PathBuf>,
+    #[serde(flatten)]
+    selection: ImportSelection,
     backup: Option<PathBuf>,
     x: f64,
     y: f64,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct ImportSelection {
+    materials: Vec<PathBuf>,
+    limited: bool,
 }
 
 fn is_zip(path: &Path) -> bool {
@@ -73,33 +80,104 @@ impl Selection {
     }
 
     pub fn grant(&self, paths: Vec<PathBuf>, extensions: &[&str]) -> Vec<PathBuf> {
-        let mut allowed = self.readable.lock().unwrap();
         paths
             .into_iter()
-            .filter_map(|p| canonical(&p).ok())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|v| v.to_str())
-                        .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
-            })
-            .inspect(|p| {
-                allowed.insert(p.clone());
+            .filter_map(|path| {
+                let _pins = pin_directory(path.parent()?).ok()?;
+                self.grant_regular(&path, extensions)
             })
             .collect()
     }
-    pub fn drop_files(&self, paths: Vec<PathBuf>, x: f64, y: f64) -> DroppedFiles {
-        if paths.len() == 1 && is_zip(&paths[0]) {
-            return DroppedFiles {
-                materials: vec![],
-                backup: self.grant(paths, &["zip"]).pop(),
-                x,
-                y,
-            };
+    fn grant_regular(&self, path: &Path, extensions: &[&str]) -> Option<PathBuf> {
+        let ext = path.extension()?.to_str()?;
+        if !extensions.iter().any(|item| ext.eq_ignore_ascii_case(item)) {
+            return None;
         }
+        let _file = read_regular(path).ok()?;
+        let path = canonical(path).ok()?;
+        if !ext.eq_ignore_ascii_case("rar") {
+            self.readable.lock().unwrap().insert(path.clone());
+        }
+        Some(path)
+    }
+
+    fn collect(
+        &self,
+        path: &Path,
+        depth: usize,
+        visited: &mut usize,
+        result: &mut ImportSelection,
+    ) {
+        if *visited >= 1000 {
+            result.limited = true;
+            return;
+        }
+        *visited += 1;
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return;
+        }
+        if metadata.is_file() {
+            if depth != 0
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rar"))
+            {
+                return;
+            }
+            if let Some(file) = self.grant_regular(path, MATERIAL) {
+                result.materials.push(file);
+            }
+        } else if metadata.is_dir() {
+            if depth > 8 {
+                result.limited = true;
+                return;
+            }
+            let Ok(_pins) = pin_directory(path) else {
+                return;
+            };
+            if let Ok(entries) = fs::read_dir(path) {
+                for child in entries.flatten() {
+                    if *visited >= 1000 {
+                        result.limited = true;
+                        break;
+                    }
+                    self.collect(&child.path(), depth + 1, visited, result);
+                }
+            }
+        }
+    }
+
+    fn import_paths(&self, paths: Vec<PathBuf>) -> ImportSelection {
+        let mut result = ImportSelection::default();
+        let mut visited = 0;
+        for path in paths {
+            if visited >= 1000 {
+                result.limited = true;
+                break;
+            }
+            // Pin ancestors before inspecting even the root of a dropped selection.
+            if let Ok(_pins) = pin_directory(path.parent().unwrap_or(&path)) {
+                self.collect(&path, 0, &mut visited, &mut result);
+            }
+        }
+        result
+    }
+    pub fn drop_files(&self, paths: Vec<PathBuf>, x: f64, y: f64) -> DroppedFiles {
+        let explicit_zip = paths
+            .first()
+            .filter(|p| paths.len() == 1 && is_zip(p))
+            .map(|p| key(p));
+        let selection = self.import_paths(paths);
         DroppedFiles {
-            materials: self.grant(paths, MATERIAL),
-            backup: None,
+            backup: selection
+                .materials
+                .first()
+                .filter(|p| Some(key(p)) == explicit_zip)
+                .cloned(),
+            selection,
             x,
             y,
         }
@@ -173,8 +251,16 @@ fn dialog(
 pub fn pick_import_files(
     window: WebviewWindow,
     grants: State<Selection>,
-) -> Result<Vec<PathBuf>, String> {
-    Ok(grants.grant(dialog(&window, MATERIAL, true, None)?, MATERIAL))
+    folder: Option<bool>,
+) -> Result<ImportSelection, String> {
+    let paths = if folder == Some(true) {
+        folder_dialog(&window, "选择材料文件夹")?
+            .into_iter()
+            .collect()
+    } else {
+        dialog(&window, MATERIAL, true, None)?
+    };
+    Ok(grants.import_paths(paths))
 }
 #[tauri::command]
 pub fn pick_theme_image(
@@ -191,17 +277,20 @@ pub fn pick_theme_image(
 pub async fn read_selected_file(
     path: PathBuf,
     grants: State<'_, Selection>,
+    backup: Option<bool>,
 ) -> Result<Response, String> {
-    let path = canonical(&path)?;
     if !grants.readable.lock().unwrap().remove(&path) {
         return Err("请重新选择或拖入该文件".into());
     }
-    let (limit, hint) = if is_zip(&path) {
+    let _pins = pin_directory(path.parent().ok_or("文件路径无效")?).map_err(|e| e.to_string())?;
+    let (limit, hint) = if is_zip(&path) && backup == Some(true) {
         (512 * 1024 * 1024, "备份包上限为 512 MiB")
+    } else if is_zip(&path) {
+        (128 * 1024 * 1024, "材料 ZIP 上限为 128 MiB")
     } else {
         (32 * 1024 * 1024, "单份材料上限为 32 MiB")
     };
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let file = read_regular(&path)?;
     if file.metadata().map_err(|e| e.to_string())?.len() > limit {
         return Err(hint.into());
     }
@@ -496,12 +585,8 @@ pub fn clear_export_dir(state: State<Desktop>) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub fn pick_export_dir(
-    window: WebviewWindow,
-    state: State<Desktop>,
-) -> Result<Option<PathBuf>, String> {
-    let title = wide("选择报销材料的默认导出目录");
+fn folder_dialog(window: &WebviewWindow, title: &str) -> Result<Option<PathBuf>, String> {
+    let title = wide(title);
     let mut display = [0u16; 260];
     let options = BROWSEINFOW {
         hwndOwner: window.hwnd().map_err(|e| e.to_string())?.0.cast(),
@@ -533,7 +618,17 @@ pub fn pick_export_dir(
         }
     }
     let length = buffer.iter().position(|&c| c == 0).ok_or("目录路径过长")?;
-    let path = PathBuf::from(OsString::from_wide(&buffer[..length]));
+    Ok(Some(PathBuf::from(OsString::from_wide(&buffer[..length]))))
+}
+
+#[tauri::command]
+pub fn pick_export_dir(
+    window: WebviewWindow,
+    state: State<Desktop>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(path) = folder_dialog(&window, "选择报销材料的默认导出目录")? else {
+        return Ok(None);
+    };
     let _pins = check_export_dir(
         &path,
         &[&state.program_dir, &state.app_dir, &state.info.data_dir],
@@ -679,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_backup_is_exclusive_to_single_zip() {
+    fn only_a_single_explicit_zip_is_also_offered_to_backup_settings() {
         let dir = std::env::temp_dir().join(format!("reimburse-drop-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let zip = dir.join("backup.ZIP");
@@ -689,12 +784,62 @@ mod tests {
         let selection = Selection::default();
         let backup = selection.drop_files(vec![zip.clone()], 1.0, 2.0);
         assert_eq!(backup.backup, Some(canonical(&zip).unwrap()));
-        assert!(backup.materials.is_empty());
+        assert_eq!(backup.selection.materials, vec![canonical(&zip).unwrap()]);
         let mixed = selection.drop_files(vec![zip.clone(), png.clone()], 1.0, 2.0);
         assert!(mixed.backup.is_none());
-        assert_eq!(mixed.materials, vec![canonical(&png).unwrap()]);
+        assert_eq!(
+            mixed.selection.materials,
+            vec![canonical(&zip).unwrap(), canonical(&png).unwrap()]
+        );
         fs::remove_file(zip).unwrap();
         fs::remove_file(png).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_grants_stop_at_depth_and_skip_redirects() {
+        let dir = std::env::temp_dir().join(format!("reimburse-folder-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.join("selected");
+        let outside = dir.join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let secret = outside.join("outside.pdf");
+        fs::write(&secret, b"fixture").unwrap();
+        let link = root.join("link");
+        // A junction covers Windows installations without symlink privileges.
+        if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+        }
+        let mut nested = root.clone();
+        for _ in 0..8 {
+            nested = nested.join("child");
+        }
+        fs::create_dir_all(nested.join("deep")).unwrap();
+        let archive = nested.join("sample.ZIP");
+        fs::write(&archive, b"fixture").unwrap();
+        fs::write(nested.join("deep").join("deep.pdf"), b"fixture").unwrap();
+        fs::write(root.join("notes.txt"), b"fixture").unwrap();
+        let selection = Selection::default();
+        let result = selection.import_paths(vec![root.clone()]);
+        assert_eq!(result.materials, vec![canonical(&archive).unwrap()]);
+        assert!(result.limited);
+        assert!(!selection
+            .readable
+            .lock()
+            .unwrap()
+            .contains(&canonical(&secret).unwrap()));
+        let mut count = 999;
+        let mut last = ImportSelection::default();
+        selection.collect(&root, 0, &mut count, &mut last);
+        assert!(last.limited && last.materials.is_empty() && count == 1000);
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }

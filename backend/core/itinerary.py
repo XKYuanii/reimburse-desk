@@ -269,13 +269,59 @@ def _add_text(writer, page, lines, matrix, font_ref, cid_by_code, metrics):
                                                      writer._add_object(_stream(b"\nQ\n")), overlay])
 
 
-def annotate_pdf(data: bytes, reason: str, *, font_path: Path, mode: Mode = 'overlay') -> AnnotatedPDF:
+def _reason_text(reason):
     reason = reason.strip().replace('\r\n', '\n').replace('\r', '\n').replace('\t', ' ')
-    if not reason or len(reason) > 4000 or mode not in ('overlay', 'appendix'):
-        raise ValueError('请填写有效事由并选择生成模式')
+    if not reason or len(reason) > 4000:
+        raise ValueError('请填写有效的出行事由')
     if any(ord(c) < 32 and c != '\n' for c in reason):
         raise ValueError('事由含有无效控制字符')
-    text = '出行事由：' + reason
+    return reason
+
+
+def _a4_pages(writer, text, font_ref, metrics, codes, *, heading=''):
+    margin = 54 if heading else MARGIN
+    lines = _lines(text, metrics.advances, A4[0]-2*margin-metrics.left_pad-metrics.right_pad)
+    start = 0
+    while start < len(lines):
+        page = writer.add_blank_page(*A4)
+        top = A4[1] - margin
+        if heading and start == 0:
+            scale = 1.5
+            width = sum(metrics.advances[c] for c in heading) * scale
+            _add_text(writer, page, [heading], (scale, 0, 0, scale, (A4[0]-width)/2, top-30),
+                      font_ref, codes, metrics)
+            top -= 60
+        per_page = max(1, int((top-margin)//metrics.leading))
+        chunk = lines[start:start+per_page]
+        _add_text(writer, page, chunk, (1, 0, 0, 1, margin, top-len(chunk)*metrics.leading),
+                  font_ref, codes, metrics)
+        start += len(chunk)
+
+
+def _result(writer, mode):
+    output = BytesIO()
+    writer.write(output)
+    return AnnotatedPDF(output.getvalue(), mode)
+
+
+def standalone_pdf(reason: str, *, title: str, travel_date: str, font_path: Path) -> AnnotatedPDF:
+    heading = '出行事由说明'
+    text = f'事项：{title}\n出行日期：{travel_date or "未填写"}\n\n出行事由：{_reason_text(reason)}'
+    writer = PdfWriter()
+    try:
+        font_ref, metrics, codes = _font_objects(writer, font_path, heading + text)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError('无法嵌入字体，请配置 OFL 中文 TrueType 字体') from exc
+    _a4_pages(writer, text, font_ref, metrics, codes, heading=heading)
+    return _result(writer, 'standalone')
+
+
+def annotate_pdf(data: bytes, reason: str, *, font_path: Path, mode: Mode = 'overlay') -> AnnotatedPDF:
+    if mode not in ('overlay', 'appendix'):
+        raise ValueError('请选择有效的行程单副本模式')
+    text = '出行事由：' + _reason_text(reason)
     try:
         reader = PdfReader(BytesIO(data))
         if reader.is_encrypted or not reader.pages:
@@ -289,16 +335,8 @@ def annotate_pdf(data: bytes, reason: str, *, font_path: Path, mode: Mode = 'ove
             _add_text(writer, target, lines, matrix, font_ref, codes, metrics)
         else:
             mode = 'appendix'
-            lines = _lines(text, metrics.advances, A4[0]-2*MARGIN-metrics.left_pad-metrics.right_pad)
-            per_page = max(1, int((A4[1]-2*MARGIN)//metrics.leading))
-            for start in range(0, len(lines), per_page):
-                page = writer.add_blank_page(*A4)
-                chunk = lines[start:start+per_page]
-                matrix = (1, 0, 0, 1, MARGIN, A4[1]-MARGIN-len(chunk)*metrics.leading)
-                _add_text(writer, page, chunk, matrix, font_ref, codes, metrics)
-        output = BytesIO()
-        writer.write(output)
-        return AnnotatedPDF(output.getvalue(), mode)
+            _a4_pages(writer, text, font_ref, metrics, codes)
+        return _result(writer, mode)
     except ValueError:
         raise
     except Exception as exc:

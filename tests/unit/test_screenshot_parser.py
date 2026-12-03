@@ -275,3 +275,11 @@ def test_order_section_below_payment_header_and_above_recommendations():
     bought = parse_screenshot(header + "金属笔筒 ¥18.00 ×1\n" + ads)
     assert (bought.role, bought.paid_amount_cents, bought.item_title) == ("payment", 1800, "金属笔筒")
     assert parse_screenshot(header + ads).item_title is None
+
+
+@pytest.mark.parametrize("label", ["支付宝交易号", "微信交易单号", "支付单号", "支付流水号"])
+def test_business_order_and_channel_payment_are_separate(label):
+    result = parse_screenshot(f"账单详情\n实付 8.00\n{label}：PAY0001\n商户订单号：ORD0001")
+    assert (result.order_no, result.payment_no) == ("ORD0001", "PAY0001")
+    assert {(f["field"], f["value"]) for f in result.extracted_facts if f["field"].endswith("_no")} == {
+        ("order_no", "ORD0001"), ("payment_no", "PAY0001")}

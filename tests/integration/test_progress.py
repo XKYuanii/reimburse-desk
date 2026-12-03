@@ -100,6 +100,22 @@ def export_rows(api, item):
             workbook.close()
 
 
+def test_export_and_submit_use_same_versions_and_scope(api):
+    paths = [api.expense(name, 0) for name in ("导出样本甲", "导出样本乙", "其他事项")]
+    items = [get(api, path) for path in paths]
+    snapshot = [expected(i) for i in items[:2]]
+    result = api.request("POST", "/api/export", body=snapshot)
+    assert result.status == 200
+    with ZipFile(BytesIO(result.data)) as archive:
+        titles = [row[0] for row in list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)[1:-1]]
+        assert titles == ["导出样本甲（待核对）", "导出样本乙（待核对）"]
+    progress(api, "submitted", items[1])
+    assert api.request("POST", "/api/export", body=snapshot).status == 409
+    conflict = api.request("POST", "/api/expenses/progress", body={"target_progress":"submitted", "items":snapshot})
+    assert conflict.status == 409 and items[1]["title"] in conflict.json()["detail"]
+    assert [get(api, p)["progress"] for p in paths] == ["unsubmitted","submitted","unsubmitted"]
+
+
 def test_v15_backup_migrates_legacy_lock_without_inventing_submission(tmp_path):
     root = tmp_path / "old"
     service = Service(root, None, None)
@@ -157,7 +173,9 @@ def test_snapshots_survive_shared_payment_recalculation_and_reexport(api, number
     submitted = get(api, first)
     assert submitted["sealed"] and submitted["submitted_at"] and submitted["submitted_amount_cents"] == 7000
     assert not get(api, second + "/candidates") and not get(api, "/api/files/" + digest + "/candidates")
-    api.attach(second, digest)
+    assert api.request("PUT", second + "/attachments/" + digest).status == 409
+    # Explicit payment allocation remains available across items.
+    api.attach(second, digest, 7000)
     changed = get(api, first)
     assert changed["confirmed_amount_cents"] is None and changed["amount_version"] > submitted["amount_version"]
     assert changed["submitted_amount_cents"] == 7000
@@ -187,7 +205,7 @@ def test_snapshots_survive_shared_payment_recalculation_and_reexport(api, number
     assert api.request("PATCH", first, body={"title": "已撤回"}).status == 200
     other = get(api, second)
     assert other["confirmed_amount_cents"] == 7000 and other["submitted_amount_cents"] is None
-    assert export_rows(api, other) == [("第二笔（待核对）", None), ("申报合计", 0)]
+    assert export_rows(api, other) == [("第二笔（待核对）", None), ("申报合计", "待核对")]
 
 
 def test_batch_conflict_rolls_back_rows_versions_and_revision(api):

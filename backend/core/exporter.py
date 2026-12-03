@@ -10,8 +10,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from openpyxl import Workbook
 from openpyxl.styles import Alignment
 
-from .bundler import draft_title
-from .matcher import content_hash
+from .bundler import draft_title, payment_groups
+from .matcher import content_hash, mixed_itineraries
 from .models import ExpenseAttachment, ExpenseItem, Mode, SourceFile, yuan
 from .orientation import image_info
 
@@ -137,6 +137,9 @@ def _row(sheet, values):
 def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes],
                read_copy: Callable[[str], bytes], *, observations: Sequence[SourceFile] = (),
                read_upright=None) -> bytes:
+    for entry in items:
+        if mixed_itineraries(f.source for f in entry.files):
+            raise ValueError(f"「{entry.item.title}」含多份行程单，请按行程单拆分事项后导出")
     workbook = Workbook()
     expenses = workbook.active
     expenses.title = "报销事项"
@@ -145,6 +148,7 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
     expenses.column_dimensions["B"].width = 18
     _row(expenses, ["项目", "申报金额"])
     folders = set()
+    pending = 0
     claim_total = 0
     output = BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as archive:
@@ -157,6 +161,7 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
             folder = _take_name("", _clean(title), "", " " + folder_amount, folders, 80)
             archive.writestr(folder + "/", b"")
             if cents is None:
+                pending += 1
                 display += "（待核对）"
             else:
                 claim_total += cents
@@ -165,17 +170,30 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
             expenses.cell(expenses.max_row, 2).number_format = "0.00"
 
             by_source = {sha: n for n, tx in enumerate(entry.transactions, 1) for sha in tx["source_hashes"]}
+            debits = {}
+            sources = {f.source.sha256: f.source for f in entry.files}
+            for tx in entry.transactions:
+                groups = payment_groups(sources[h] for h in tx["source_hashes"] if h in sources)
+                if len(groups) > 1 and all(group[0].payment_no for group in groups):
+                    for sequence, group in enumerate(groups, 1):
+                        debits.update((f.sha256, sequence) for f in group)
             names = set()
+            statements = set()
             counts = Counter()
             for f in entry.files:
                 src = f.source
+                shared = "transaction_id" in f.link.model_fields_set and f.link.transaction_id is None
                 n = by_source.get(src.sha256, 1)
                 prefix = f"第{n:02d}笔－" if len(transaction_names) > 1 else ""
+                if shared:
+                    prefix = "本事项共用－"
                 role = _ROLE_NAMES.get(src.role, "其他材料")
+                if src.sha256 in debits:
+                    role += f"{debits[src.sha256]:02d}"
                 counts[n, role] += 1
                 if src.role == "other" or (src.role == "itinerary" and counts[n, role] > 1):
                     role += f"{counts[n, role]:02d}"
-                brief = transaction_names[n-1]
+                brief = "" if shared else transaction_names[n-1]
                 if src.role == "itinerary":
                     brief = _chinese(item.reason) or brief
                 if not brief and len(transaction_names) == 1 and (item.title_locked or not item.auto_created):
@@ -196,13 +214,20 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
                         raise ValueError("回正副本不是有效的 PNG 图片")
                     upright = _take_name(prefix + role, description, review + "（回正）", ".png", names, 96)
                     archive.writestr(folder + "/" + upright, _verified(png, sha, "回正副本"))
-                    archive.writestr(folder + "/原始文件/" + filename, raw)
+                    original_dir = folder if f.copy and f.copy.mode == "standalone" else folder + "/原始文件"
+                    archive.writestr(original_dir + "/" + filename, raw)
                 else:
                     archive.writestr(folder + "/" + filename, raw)
-                if f.copy:
+                if f.copy and f.copy.mode == "standalone":
+                    if f.copy.sha256 not in statements:
+                        name = _take_name("", "出行事由说明", "", ".pdf", names, 96)
+                        archive.writestr(folder + "/" + name, _verified(read_copy(f.copy.sha256), f.copy.sha256, "出行事由说明"))
+                        statements.add(f.copy.sha256)
+                elif f.copy:
                     copy = _take_name(prefix + role, description, review + "（事由副本）", ".pdf", names, 96)
                     archive.writestr(folder + "/" + copy, _verified(read_copy(f.copy.sha256), f.copy.sha256, "行程单副本"))
-        _row(expenses, ["申报合计", Decimal(yuan(claim_total))])
+        label = f"已核定小计（{pending} 笔待核对）" if 0 < pending < len(items) else "申报合计"
+        _row(expenses, [label, "待核对" if pending and pending == len(items) else Decimal(yuan(claim_total))])
         excel = BytesIO()
         workbook.save(excel)
         archive.writestr("报销清单.xlsx", excel.getvalue())

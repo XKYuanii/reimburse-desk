@@ -1,74 +1,91 @@
-import { useEffect, useRef, useState } from 'react'
-import { attachmentPath, errorText, expensePath, modeNames, mutate, request, type Attachment, type Copy, type Expense, type Mode, type SourceFile } from './api'
+import { useEffect, useState, type FormEvent } from 'react'
+import { attachmentPath, errorText, expensePath, mutate, request, type Attachment, type Expense, type Mode, type SourceFile } from './api'
 import { openDerivedCopy } from './desktop/bridge'
-import { Icon, Modal, OpenPreviewFile } from './ui'
+import { Modal, OpenPreviewFile } from './ui'
 
-export function ItineraryEditor({ item, file, link, close }: {
-  item: Expense; file: SourceFile; link: Attachment; close: () => void
+export function commonReasons(items: Expense[]) {
+  const counts = new Map<string, number>()
+  for (const item of [...items].reverse()) {
+    const reason = item.reason.trim()
+    if (item.category === 'transport' && reason) counts.set(reason, (counts.get(reason) ?? 0) + 1)
+  }
+  return [...counts.keys()].sort((a, b) => counts.get(b)! - counts.get(a)!).slice(0, 3)
+}
+
+export async function saveItineraryReason(item: Expense, trips: SourceFile[], reason: string, mode: Mode, refresh: () => Promise<void>) {
+  await mutate(expensePath(item.id) + '/itineraries/reason', 'POST', {
+    reason: reason.trim(), expected_reason: item.reason, mode, expected_itineraries: trips.map(f => f.sha256)
+  })
+  await refresh()
+}
+
+function ReasonPreview({ link, close }: { link: Attachment; close: () => void }) {
+  const [url, setUrl] = useState('')
+  const [error, setError] = useState('')
+  const hash = link.derived!.sha256
+  const path = attachmentPath(link.expense_id, link.sha256) + '/preview?copy_hash=' + hash
+  useEffect(() => {
+    const abort = new AbortController()
+    let objectUrl = ''
+    request(path, { signal: abort.signal }).then(r => r.blob()).then(blob => {
+      if (!abort.signal.aborted) {
+        objectUrl = URL.createObjectURL(blob)
+        setUrl(objectUrl)
+      }
+    }).catch(e => { if (!abort.signal.aborted) setError(errorText(e)) })
+    return () => { abort.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl) }
+  }, [path])
+  return <Modal title="事由文件" wide onClose={close}><div className="batch-preview">
+    {url ? <><div className="preview-head"><OpenPreviewFile url={url} label="单独打开"
+      open={() => openDerivedCopy(link.expense_id, link.sha256, hash)} /></div>
+      <iframe title="事由文件预览" src={url + '#toolbar=0&navpanes=0&view=FitH'} /></> :
+      error ? <p className="error" role="alert">{error}</p> : <p role="status">正在读取事由文件…</p>}
+  </div></Modal>
+}
+
+export function ReasonPreviewButton({ link }: { link: Attachment }) {
+  const [open, setOpen] = useState(false)
+  return <><button type="button" className="text-button" onClick={() => setOpen(true)}>查看事由文件</button>
+    {open && link.derived && <ReasonPreview key={link.derived.sha256} link={link} close={() => setOpen(false)} />}</>
+}
+
+export function ItineraryEditor({ item, trips, items, close, saved }: {
+  item: Expense; trips: SourceFile[]; items: Expense[]; close: () => void; saved: () => Promise<void>
 }) {
   const [reason, setReason] = useState(item.reason)
-  const [mode, setMode] = useState<Mode>(link.derived?.mode ?? 'overlay')
-  const [retry, setRetry] = useState(0)
-  const [phase, setPhase] = useState<'waiting' | 'working' | 'ready' | 'empty' | 'error'>('waiting')
+  const pdfOnly = trips.every(f => f.format === 'pdf')
+  const [mode, setMode] = useState<Mode>(() => !pdfOnly || item.attachments.some(a => a.derived?.mode === 'standalone')
+    ? 'standalone' : 'overlay')
+  const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [preview, setPreview] = useState<{ url: string; mode: Mode; hash: string } | null>(null)
-  const saved = useRef({ reason: item.reason, requestedMode: mode, copy: link.derived })
-  const queue = useRef(Promise.resolve())
-  const path = attachmentPath(item.id, file.sha256)
-  useEffect(() => {
-    let current = true
-    let blobUrl: string | undefined
-    setPreview(null)
+  const choices = commonReasons(items)
+  const preview = item.attachments.find(a => a.derived)
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (busy || !reason.trim()) return
+    setBusy(true)
     setError('')
-    setPhase('waiting')
-    const timer = window.setTimeout(() => {
-      // Serialize writes so a slow previous request cannot overwrite the newest reason or mode.
-      queue.current = queue.current.then(async () => {
-        if (!current) return
-        setPhase('working')
-        try {
-          const text = reason.trim()
-          if (saved.current.reason !== text) {
-            await mutate(expensePath(item.id), 'PATCH', { reason: text, expected_reason: saved.current.reason })
-            saved.current = { reason: text, requestedMode: mode, copy: null }
-          }
-          if (!current) return
-          if (!text) { setPhase('empty'); return }
-          let copy = saved.current.copy
-          if (!copy || saved.current.requestedMode !== mode) {
-            copy = await (await mutate(path + '/reason', 'POST', { mode, expected_reason: text })).json() as Copy
-            saved.current = { reason: text, requestedMode: mode, copy }
-          }
-          if (!current) return
-          const pdf = await (await request(path + '/preview?copy_hash=' + copy.sha256, { cache: 'no-store' })).blob()
-          if (!current) return
-          blobUrl = URL.createObjectURL(pdf)
-          setPreview({ url: blobUrl, mode: copy.mode, hash: copy.sha256 })
-          setPhase('ready')
-        } catch (e) {
-          if (current) { setPhase('error'); setError(errorText(e)); saved.current.copy = null }
-        }
-      })
-    }, 450)
-    return () => { current = false; clearTimeout(timer); if (blobUrl) URL.revokeObjectURL(blobUrl) }
-  }, [item.id, path, reason, mode, retry])
-  const busy = phase === 'waiting' || phase === 'working'
-  return <Modal title="行程单事由" wide onClose={close} busy={busy}>
-    <div className="editor-grid"><div className="editor-fields">
-      <h3>{file.original_name}</h3><p className="muted">{item.title}</p>
-      <label>出行事由<textarea maxLength={4000} rows={5} value={reason} onChange={e => setReason(e.target.value)} placeholder="填写本次出行的业务事由" /></label>
-      <div className="tags">{['拜访客户', '项目外出', '加班打车'].map(text => <button type="button" key={text} aria-pressed={reason === text} onClick={() => setReason(text)}>{text}</button>)}</div>
-      <fieldset className="modes"><legend>生成模式</legend>
-        {(['overlay', 'appendix'] as const).map(m => <label key={m}><input type="radio" name="mode" checked={mode === m} onChange={() => setMode(m)} />
-          <span><b>{modeNames[m]}模式</b><small>{m === 'overlay' ? '写在原页面的空白处' : '在文末新增事由页'}</small></span></label>)}</fieldset>
-      <p className="hint">编辑后自动保存事项事由，并更新当前行程单副本。</p>
-      {error && <div className="error" role="alert">{error} <button className="text-button" onClick={() => setRetry(n => n + 1)}>重试</button></div>}
-    </div><div className="preview-panel"><div className="preview-head"><strong>事由副本预览</strong>
-      {preview && <OpenPreviewFile url={preview.url} label="单独打开" open={()=>openDerivedCopy(item.id,file.sha256,preview.hash)}/>}</div>
-      {preview ? <iframe title="带事由的行程单 PDF" src={preview.url + '#toolbar=0&navpanes=0&view=FitH'} /> :
-        <div className="preview-placeholder" role="status"><Icon name="file" size={34} />
-          {busy ? '正在更新预览…' : phase === 'error' ? '副本预览暂不可用' : '填写事由后即可预览副本'}</div>}
-      {preview && <small role="status">{preview.mode !== mode ? '页面空间不足，已自动生成附页副本' : '已保存 · ' + modeNames[preview.mode] + '副本'}</small>}
-    </div></div>
-  </Modal>
+    try {
+      await saveItineraryReason(item, trips, reason, mode, saved)
+      close()
+    } catch (e) { setError(errorText(e)) } finally { setBusy(false) }
+  }
+  return <Modal title="出行事由" onClose={close} busy={busy}><form onSubmit={submit}>
+    <fieldset className="form-body reason-form" disabled={busy}>
+      <label>{item.title}<textarea data-initial-focus aria-label="出行事由" rows={3} maxLength={4000}
+        value={reason} onChange={e => setReason(e.target.value)} /></label>
+      {choices.length > 0 && <div className="tags" aria-label="常用事由">{choices.map(text =>
+        <button key={text} type="button" title={text} aria-pressed={reason === text} onClick={() => setReason(text)}>{text}</button>)}</div>}
+      {trips.length ? <fieldset className="modes"><legend>交付方式</legend>
+        <label className="check-row"><input type="radio" name="reason-mode" disabled={!pdfOnly} checked={mode === 'overlay'}
+          onChange={() => setMode('overlay')} />写入行程单副本</label>
+        <label className="check-row"><input type="radio" name="reason-mode" checked={mode === 'standalone'}
+          onChange={() => setMode('standalone')} />生成独立说明 PDF</label>
+      </fieldset> : <small>关联行程单后可生成事由文件。</small>}
+      {preview && <div><ReasonPreviewButton link={preview} /></div>}
+      {error && <p className="error" role="alert">{error}</p>}
+    </fieldset><div className="modal-foot">
+      <button className="btn secondary" type="button" disabled={busy} onClick={close}>取消</button>
+      <button className="btn primary" disabled={busy || !reason.trim()}>{busy ? '保存中…' : '保存'}</button>
+    </div></form></Modal>
 }

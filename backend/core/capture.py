@@ -113,7 +113,7 @@ def merge_background_parse(current: SourceFile, parsed: SourceFile, *, first_cap
         return current.model_copy(update={"vision_candidate": parsed.vision_candidate, "llm_error": parsed.llm_error,
                                           "ocr_error": parsed.ocr_error})
     semantics = {key: getattr(parsed, key) for key in (
-        "merchant", "item_title", "order_no", "remarks", "paid_amount_cents",
+        "merchant", "item_title", "order_no", "payment_no", "remarks", "paid_amount_cents",
         "list_amount_cents", "discount_amount_cents", "extracted_facts", "paid_at", "ordered_at",
         "paid_at_precision", "ordered_at_precision",
     ) if getattr(parsed, key) is not None and getattr(parsed, key) != []}

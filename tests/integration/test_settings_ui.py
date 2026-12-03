@@ -31,7 +31,8 @@ def test_saved_settings_survive_tab_switches(server, tmp_path):
     assert browser, "Set UI_AUDIT_BROWSER to a Chrome, Chromium or Edge executable"
 
     def model_reply(request, timeout):
-        return b'{"choices":[{"message":{"content":"{\\"ok\\":true}"}}]}'
+        assert request.full_url.endswith("/v1/responses")
+        return b'{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\\"ok\\":true}"}]}]}'
 
     with server(static_dir=site, start_worker=False, llm_transport=model_reply, autostart_registry=Registry()) as api:
         page = subprocess.run(

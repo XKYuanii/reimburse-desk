@@ -174,13 +174,13 @@ def test_order_followed_by_billing_summary_or_invoice_page(paginated_billing_cas
 ])
 def test_payment_pdf_retains_amount_and_identity_from_each_page(pdf, second_amount, second_id, paid):
     writer = PdfWriter()
-    for heading, amount, order in [("支付成功", "8.00", "交易单号 111111"), ("付款成功", second_amount, "订单号 " + second_id)]:
+    for heading, amount, order in [("支付成功", "8.00", "交易单号 111111"), ("付款成功", second_amount, "支付单号 " + second_id)]:
         writer.append(BytesIO(pdf([heading, "支付金额 " + amount, order])))
     output = BytesIO()
     writer.write(output)
     result = parse_pdf(output.getvalue())
     assert (result.role, result.paid_amount_cents, result.amount_cents) == ("payment", paid, paid)
-    by_page = [(f["page"], f["value"]) for f in result.extracted_facts if f["field"] == "order_no"]
+    by_page = [(f["page"], f["value"]) for f in result.extracted_facts if f["field"] == "payment_no"]
     assert by_page == [(1, "111111"), (2, second_id)]
     amounts = [(f["page"], f["value"]) for f in result.extracted_facts if f["field"] == "paid_amount_cents"]
     assert amounts == [(1, 800), (2, parse_cents(second_amount))]

@@ -11,6 +11,7 @@ from starlette.responses import JSONResponse
 
 from backend.infra.service import DeviceAuthError
 from backend.infra.backup import MAX_ARCHIVE
+from backend.infra import material_archive
 from backend.infra.themes import MAX_ICON_PNG, MAX_IMAGE
 
 MAX_UPLOAD = 32 * 1024 * 1024
@@ -53,7 +54,8 @@ class WorkspaceAccess:
         reprocess = bool(re.fullmatch(r"/api/files/[a-f0-9]{64}/reprocess", path))
         verify = path == "/api/backup/verify" and scope["method"] == "POST"
         theme_upload = path == "/api/theme/assets" and scope["method"] == "POST"
-        bounded = capture or reprocess or exchange or verify or theme_upload or path == "/api/files"
+        archive = path == "/api/files/import-archive"
+        bounded = capture or reprocess or exchange or verify or theme_upload or archive or path == "/api/files"
 
         async def reject(status, detail, **fields):
             response = JSONResponse({"detail": detail, **fields}, status_code=status, headers={"Cache-Control": "no-store"})
@@ -88,6 +90,8 @@ class WorkspaceAccess:
         limit = 4096 if exchange else (2 if capture else 1) * MAX_UPLOAD + 128 * 1024
         if verify:
             limit = MAX_ARCHIVE + 128 * 1024
+        if archive:
+            limit = material_archive.MAX_ARCHIVE + 128 * 1024
         if theme_upload:
             limit = MAX_IMAGE + MAX_ICON_PNG + 128 * 1024
         length = headers.get("content-length", "")

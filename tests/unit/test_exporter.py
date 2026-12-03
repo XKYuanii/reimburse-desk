@@ -50,7 +50,7 @@ def test_windows_names_and_shared_invoice_originals(number, pdf):
         wb = load_workbook(BytesIO(archive.read("报销清单.xlsx")))
         assert wb.sheetnames == ["报销事项"] and wb.active.sheet_state == "visible"
         assert list(wb.active.values) == [("项目", "申报金额"), ("=报销（待核对）", None),
-                                          (long_name, 69.9), (long_name, 69.9), ("申报合计", 139.8)]
+                                          (long_name, 69.9), (long_name, 69.9), ("已核定小计（1 笔待核对）", 139.8)]
         assert wb.active["A2"].data_type == "s"
         assert wb.active["B3"].data_type == "n" and wb.active["B3"].number_format == "0.00"
 
@@ -62,7 +62,7 @@ def test_transaction_names_roles_and_paired_copies():
     reason = "现场验收" * 42
     item = ExpenseItem(id="internal", title="实验耗材", reason=reason, claim_amount_cents=1000,
                        confirmed_amount_cents=0, title_locked=True)
-    for tx, (product, roles) in enumerate([("德力西（DELIXI）精密扳手", ["detail", "payment", "itinerary", "itinerary"]),
+    for tx, (product, roles) in enumerate([("德力西（DELIXI）精密扳手", ["detail", "payment", "itinerary"]),
                                            ("金属弹簧", ["invoice", "other"])], 1):
         hashes = []
         for i, role in enumerate(roles):
@@ -83,7 +83,7 @@ def test_transaction_names_roles_and_paired_copies():
         assert "第01笔－订单详情－德力西精密扳手.png" in paths
         assert "第01笔－支付记录－德力西精密扳手（待核对）.png" in paths
         assert "第02笔－发票－金属弹簧.xml" in paths and "第02笔－其他材料01－金属弹簧.png" in paths
-        for i, prefix in enumerate(["第01笔－行程单－", "第01笔－行程单02－"], 2):
+        for i, prefix in enumerate(["第01笔－行程单－"], 2):
             original, = [p for p in paths if p.startswith(prefix) and p.endswith("（原件）.pdf")]
             copy = original.replace("（原件）", "（事由副本）")
             assert len(copy.encode("utf-16-le")) // 2 <= 96
@@ -92,6 +92,25 @@ def test_transaction_names_roles_and_paired_copies():
         assert list(ws.values)[1:] == [("实验耗材（合报2笔）\n德力西精密扳手\n金属弹簧", 0), ("申报合计", 0)]
         assert ws["A2"].alignment.wrap_text
         assert all(not re.search("[A-Za-z]", value) for row in ws.values for value in row if isinstance(value, str))
+
+
+def test_legacy_mixed_itineraries_require_separate_folders_with_their_own_statement(pdf):
+    item = ExpenseItem(id="trip", title="合成交通费", category="transport", claim_amount_cents=0)
+    blobs, files = {}, []
+    for index, day in enumerate(["2026-11-25", "2026-11-25", "2026-11-26"]):
+        original = pdf(["行程单", str(index)])
+        statement = pdf(["出行事由说明", day])
+        sha, copy_hash = content_hash(original), content_hash(statement)
+        blobs.update({sha: original, copy_hash: statement})
+        src = SourceFile(role="itinerary", original_name="行程单.pdf", format="pdf", sha256=sha)
+        files.append(ExportFile(src, ExpenseAttachment(expense_id=item.id, sha256=sha), Copy(copy_hash, "standalone")))
+    with pytest.raises(ValueError, match="含多份行程单"):
+        export_zip([ExportItem(item, files)], blobs.__getitem__, blobs.__getitem__)
+    entries = [ExportItem(item.model_copy(update={"id":str(i)}), [f]) for i, f in enumerate(files)]
+    with ZipFile(BytesIO(export_zip(entries, blobs.__getitem__, blobs.__getitem__))) as z:
+        names = [n for n in z.namelist() if n.endswith("出行事由说明.pdf")]
+        assert len(names) == 3
+        assert [content_hash(z.read(n)) for n in names] == [f.copy.sha256 for f in files]
 
 
 def test_empty_export():

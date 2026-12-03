@@ -66,6 +66,38 @@ def test_shuffled_uploads_group_once(api, xml, order):
     assert not get(api, "/bundle/suggestions")
 
 
+def test_one_order_with_installments_and_duplicate_receipt_exports_once(api, xml):
+    order = "ORDER0099"
+    first = payment(3000, order) + "\n交易单号 FLOW0001".encode()
+    second = payment(4000, order) + "\n交易单号 FLOW0002".encode()
+    duplicate = second + b"\ncopy"
+    detail = ("订单详情\n订单编号 "+order+"\n商品总价 70.00").encode()
+    invoice = bill(xml, 7000, "8"*20, order)
+    for name, data in [("first.png", first), ("detail.png", detail), ("bill.xml", invoice),
+                       ("second.png", second), ("copy.png", duplicate)]:
+        upload(api, name, data)
+    item, = get(api)
+    assert item["confirmed_amount_cents"] == 7000 and item["status"]["light"] == "green"
+    with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
+        names = [n for n in archive.namelist() if n.endswith((".xml",".png"))]
+        assert len({n.split("/")[0] for n in names}) == 1
+        assert sorted(archive.read(n) for n in names) == sorted([first, second, duplicate, detail, invoice])
+        assert list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)[1:][0][1] == 70
+
+
+def test_independent_complete_orders_keep_two_folders_and_rows(api, xml):
+    for n in (1, 2):
+        order = f"ORDER000{n}"
+        suffix = ("\n商户名称 合成商户\n商品名称 合成纸盒").encode()
+        upload(api, "pay.png", payment(1600, order) + suffix)
+        upload(api, "detail.png", ("订单详情\n订单号 "+order+"\n商品总价 16.00").encode() + suffix)
+        upload(api, "bill.xml", bill(xml, 1600, str(n)*20, order))
+    assert len(get(api)) == 2 and not get(api, "/bundle/suggestions")
+    with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
+        assert len([n for n in archive.namelist() if n.endswith("/")]) == 2
+        assert [r[1] for r in list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)[1:]] == [16,16,32]
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_queue_drains_before_uniqueness_decision(tmp_path, xml, reverse):
     from backend.infra.service import Service
@@ -112,7 +144,10 @@ def test_multi_order_stale_and_actual_claim(api, xml):
     assert item["status"]["light"] == "green" and not item["payment_warning"]
     assert item["claim_amount_cents"] == item["confirmed_amount_cents"] == 6990
     assert sorted(t["paid_cents"] for t in item["transactions"]) == [990, 3000, 3000]
-    assert sum(t["invoice_cents"] or 0 for t in item["transactions"]) == 7000
+    assert item["invoice_total_cents"] == 7000
+    assert not any(t["invoice_cents"] for t in item["transactions"])
+    assert {a["sha256"] for a in item["attachments"] if a["transaction_id"] is None} == {
+        sha256(statement).hexdigest(), sha256(invoice).hexdigest()}
     with ZipFile(BytesIO(api.request("GET","/api/export").data)) as archive:
         assert list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)[-1][1] == 69.90
         assert {sha256(archive.read(n)).digest() for n in archive.namelist() if n.endswith((".xml", ".png"))} == {
@@ -135,6 +170,22 @@ def test_ambiguous_multi_order_shows_one_option_and_remembers_the_declined_membe
     assert not any(c["kind"] == "multi_order" for c in get(api, "/bundle/suggestions"))
 
 
+def test_statement_groups_verified_rows_before_the_shared_invoice_arrives(api, xml):
+    for n, cents in enumerate([1200, 800]):
+        upload(api, "pay.png", payment(cents, f"TEST000{n}") + "\n商户名称 合成商户".encode())
+    upload(api, "detail.png", "充值明细\n2026-11-25 充值 ¥12.00\n2026-11-25 充值 ¥8.00".encode())
+    first, = get(api, "/bundle/suggestions")
+    assert first["kind"] == "multi_order" and first["paid_cents"] == 2000
+    decide(api, first, "confirm")
+    upload(api, "bill.xml", xml("20.00").replace(b"</EInvoiceData>", "<SellerName>合成商户</SellerName></EInvoiceData>".encode()))
+    late, = get(api, "/bundle/suggestions")
+    assert late["payment_count"] == 2
+    decide(api, late, "confirm")
+    item, = get(api)
+    assert item["status"]["light"] == "green" and item["confirmed_amount_cents"] == 2000
+    assert len(item["transactions"]) == 2 and len(item["attachments"]) == 4
+
+
 def test_declined_group_stays_declined_after_duplicate_capture(api, xml):
     for i in (0, 1):
         upload(api, "pay.png", payment(3500, f"SYNTH000{i}") + "\n商户全称：合成供应商".encode())
@@ -149,7 +200,7 @@ def test_declined_group_stays_declined_after_duplicate_capture(api, xml):
 
 
 @pytest.mark.parametrize("cents", [[1330,1280,1130], [1099]])
-def test_trip_group_confirmation_and_duplicate_pdf(api, pdf, xml, cents):
+def test_trip_group_confirmation_and_duplicate_pdf(api, pdf, xml, cents, tmp_path):
     total = sum(cents)
     order = "TRIP0000" if len(cents) == 1 else None
     lines = ["滴滴行程单", "行程期间：2026-11-25 至 2026-11-25", f"共{len(cents)}笔行程 合计{total/100:.2f}元"]
@@ -174,9 +225,34 @@ def test_trip_group_confirmation_and_duplicate_pdf(api, pdf, xml, cents):
     owner = decide(api,card,"confirm")["expense_id"]
     item = get(api, "/expenses/"+owner)
     assert len(item["attachments"]) == len(cents)+2 and len(item["transactions"]) == len(cents)
-    assert item["confirmed_amount_cents"] == total and item["status"]["light"] == "green"
+    assert item["confirmed_amount_cents"] == total and item["status"]["light"] == "red"
+    assert set(item["status"]["missing"]) == {"reason", "itinerary_copy"}
     assert not get(api, "/bundle/suggestions")
     change(api, "/bundle/suggestions/"+card["id"]+"/confirm", status=409)
+    target = api.expense("合成候选事项", total, expense_date="2026-11-25")
+    hashes = {a["sha256"] for a in item["attachments"]}
+    assert hashes.isdisjoint(f["sha256"] for f in api.request("GET", target + "/candidates").json())
+    assert hashes.isdisjoint(r["file"]["sha256"] for r in api.request("GET", target + "/material-options").json())
+    for h in hashes:
+        assert api.request("PUT", target + "/attachments/" + h).status == 409
+    late = upload(api, "late.png", "订单详情\n订单编号 TRIP0000\n商品名称：合成补充材料".encode())
+    assert late != owner and {a["sha256"] for a in get(api, "/expenses/" + owner)["attachments"]} == hashes
+    assert all(owner not in {m["expense_id"] for m in c["members"]} for c in get(api, "/bundle/suggestions"))
+    from backend.infra.bundle_assist import Candidates
+    from backend.infra.db import Database
+    with Database(tmp_path / "data/reimburse.sqlite3").transaction() as db:
+        assert all(t.expense_id != owner for t in Candidates.read(db).transactions.values())
+    path = "/expenses/" + owner
+    change(api, path + "/itineraries/reason", {"reason": "样件验收", "expected_reason": "", "mode": "overlay"})
+    assert get(api, path)["status"]["light"] == "green"
+    change(api, path, {"reason": "样件复验"}, "PATCH")
+    assert get(api, path)["status"]["missing"] == ["itinerary_copy"]
+    assert api.request("PUT", target + "/attachments/" + sha256(trip).hexdigest()).status == 409
+    from test_progress import progress
+    progress(api, "submitted" if len(cents) == 1 else "reimbursed", get(api, path))
+    sealed = get(api, path)
+    change(api, path + "/itineraries/reason", {"reason": "新事由", "expected_reason": "样件复验"}, status=409)
+    assert get(api, path) == sealed and sealed["submitted_amount_cents"] == total
 
 
 def test_decision_merge_split_seal_and_export(api, xml):
@@ -195,9 +271,6 @@ def test_decision_merge_split_seal_and_export(api, xml):
     assert get(api,"/bundle/suggestions") == []
     change(api, "/expenses/merge", {"expense_ids":[owner, second]}, status=409)
     change(api, path + "/seal", {"sealed":False}, "PUT")
-    card, = get(api, "/bundle/suggestions")
-    assert card["kind"] == "combine"
-    decide(api,card,"reject")
     assert get(api,"/bundle/suggestions") == []
     change(api,"/expenses/merge",{"expense_ids":[owner, second]})
     item = get(api,path)
@@ -234,32 +307,30 @@ def test_cross_platform_batch_annotation(api, pdf, xml):
         originals[sha256(trip).hexdigest()] = trip
         upload(api,"ride.pdf",trip)
         upload(api,"bill.xml",bill(xml,cents,str(num+1).zfill(20),order))
-    card, = get(api,"/bundle/suggestions")
-    assert card["kind"] == "combine"
-    path = "/expenses/" + decide(api, card, "confirm")["expense_id"]
-    change(api,path,{"reason":"合成业务出行"},"PATCH")
-    copies = change(api,path+"/itineraries/reason",{"expected_reason":"合成业务出行","mode":"appendix"})
-    assert copies.keys() == originals.keys()
-    for digest, copy in copies.items():
-        preview = api.request("GET","/api"+path+"/attachments/"+digest+"/preview?copy_hash="+copy["sha256"])
+    assert not get(api, "/bundle/suggestions")
+    items = get(api)
+    assert len(items) == 2
+    conflict = change(api, "/expenses/merge", {"expense_ids":[i["id"] for i in items]}, status=409)
+    assert "不同行程单" in conflict["detail"]
+    copies = {}
+    for item in items:
+        path = "/expenses/" + item["id"]
+        generated = change(api, path + "/itineraries/reason",
+                           {"reason":"合成业务出行", "expected_reason":"", "mode":"appendix"})
+        digest, = generated
+        copies.update(generated)
+        preview = api.request("GET", "/api"+path+"/attachments/"+digest+"/preview?copy_hash="+generated[digest]["sha256"])
         assert "合成业务出行" in PdfReader(BytesIO(preview.data)).pages[-1].extract_text()
-        assert sha256(api.request("GET","/api/files/"+digest+"/preview").data).hexdigest() == digest
-    assert get(api,path)["confirmed_amount_cents"] == 4839 and get(api,path)["status"]["light"] == "green"
-    with ZipFile(BytesIO(api.request("GET","/api/export").data)) as z:
-        assert "manifest.json" not in z.namelist()
-        wb = load_workbook(BytesIO(z.read("报销清单.xlsx")))
-        project, total = list(wb.active.values)[1:]
-        assert project[0].count("合成业务出行") == 1 and "（合报2笔）" in project[0]
-        assert project[1] == total[1] == 48.39
-        exported_copies = {}
-        for name in z.namelist():
-            if name.endswith("（原件）.pdf"):
-                assert "笔－行程单－合成业务出行" in name
-                original = z.read(name)
-                digest = sha256(original).hexdigest()
-                assert original == originals[digest]
-                exported_copies[digest] = sha256(z.read(name.replace("（原件）", "（事由副本）"))).hexdigest()
-        assert exported_copies == {digest: copy["sha256"] for digest, copy in copies.items()}
+        assert get(api, path)["status"]["light"] == "green"
+    with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
+        rows = list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)
+        assert sorted(r[1] for r in rows[1:-1]) == [10.99, 37.40] and rows[-1][1] == 48.39
+        trips = [n for n in archive.namelist() if n.endswith("（原件）.pdf")]
+        assert len({n.split("/")[0] for n in trips}) == len(trips) == 2
+        for name in trips:
+            digest = sha256(archive.read(name)).hexdigest()
+            assert archive.read(name) == originals[digest]
+            assert sha256(archive.read(name.replace("（原件）","（事由副本）"))).hexdigest() == copies[digest]["sha256"]
 
 
 def test_late_strong_evidence_respects_seal_edit_and_split(api, xml):
@@ -340,8 +411,8 @@ def test_restored_v9_preserves_shared_allocations_and_user_fields(api, tmp_path)
 
 @pytest.mark.parametrize("operation", ["seal", "split"])
 def test_duplicate_payment_cannot_be_claimed_in_two_items(api, operation):
-    a = payment(7000, "ORDER001")
-    b = payment(7000, "order001") + "\n合成备注".encode()
+    a = payment(7000, "ORDER001") + "\n支付单号 FLOW0001".encode()
+    b = payment(7000, "order001") + "\n支付单号 FLOW0001".encode() + "\n合成备注".encode()
     owner = upload(api, "a.png", a)
     path = "/expenses/" + owner
     if operation == "seal":
@@ -361,7 +432,7 @@ def test_duplicate_payment_cannot_be_claimed_in_two_items(api, operation):
             rows = list(load_workbook(BytesIO(archive.read("报销清单.xlsx")))["报销事项"].values)
             assert len(rows[1:-1]) == len(expected_ids)
             assert all(title.endswith("（待核对）") and amount is None for title, amount in rows[1:-1])
-            assert rows[-1] == ("申报合计", 0)
+            assert rows[-1] == ("申报合计", "待核对")
             expected = {h for i in items if i["id"] in expected_ids for t in i["transactions"] for h in t["source_hashes"]}
             assert {sha256(archive.read(n)).hexdigest() for n in archive.namelist() if n.endswith(".png")} == expected
     assert api.request("DELETE", "/api/expenses/" + other).status == 204
@@ -411,23 +482,22 @@ def test_allocations_merge_and_transaction_export(api, xml, tmp_path):
                                  WHERE a.expense_id!=t.expense_id""").fetchall()
 
 
-def test_stale_combine_cannot_absorb_new_transactions(api):
-    a, b = [upload(api, "pay.png", payment(1000*n, f"ORDER00{n}")) for n in (1,2)]
+def test_stale_bind_cannot_absorb_new_transactions(api):
+    a = upload(api, "pay.png", payment(1000, "ORDER001"))
+    b = upload(api, "detail.png", "订单详情\n商品总价 10.00\n下单时间 2026-11-25".encode())
     old, = get(api, "/bundle/suggestions")
+    assert old["kind"] == "bind"
     c = upload(api, "pay.png", payment(3000, "ORDER003"))
     change(api, "/expenses/merge", {"expense_ids": [b,c]})
     change(api, "/bundle/suggestions/" + old["id"] + "/confirm", status=409)
-    assert {i["id"]: i["confirmed_amount_cents"] for i in get(api)} == {a:1000, b:5000}
-    fresh = get(api, "/bundle/suggestions")[0]
-    assert sorted(t["paid_cents"] for t in fresh["left_transactions"] + fresh["right_transactions"]) == [1000,2000,3000]
-    decide(api, fresh, "confirm")
-    assert get(api)[0]["confirmed_amount_cents"] == 6000
+    assert {i["id"] for i in get(api)} == {a, b}
 
 
 def test_shared_payment_preserves_rejection_scope(api):
     pay = payment(1000, "ORDER001")
     a = upload(api, "a.png", pay)
-    b = upload(api, "b.png", payment(2000, "ORDER002"))
+    supporting = "订单详情\n商品总价 10.00\n下单时间 2026-11-25".encode()
+    b = upload(api, "b.png", supporting)
     card, = get(api, "/bundle/suggestions")
     decide(api, card, "reject")
     second = upload(api, "second.png", payment(3000, "ORDER003"))
@@ -438,17 +508,17 @@ def test_shared_payment_preserves_rejection_scope(api):
     api.attach("/api/expenses/" + b, detail)
     items = {i["id"]: i for i in get(api)}
     assert len(items) == 3 and len(items[a]["transactions"]) == 2
-    assert items[b]["transactions"][0]["source_hashes"] == sorted((detail, sha256(payment(2000, "ORDER002")).hexdigest()))
+    assert items[b]["transactions"][0]["source_hashes"] == sorted((detail, sha256(supporting).hexdigest()))
     assert not get(api, "/bundle/suggestions")
 
 
 @pytest.mark.parametrize("labels", [("交易单号 TXN00001","商户单号 SHOP0001"), ("商户单号 SHOP0001","交易单号 TXN00001")])
-def test_all_order_numbers_strongly_match(api, labels):
+def test_business_order_links_support_regardless_of_label_order(api, labels):
     data = payment(7000) + ("\n" + " ".join(labels)).encode()
     upload(api, "pay.png", data)
     record = get(api, "/files/" + sha256(data).hexdigest())
-    assert record["order_no"] == labels[0].split()[1]
-    assert {f["value"] for f in record["extracted_facts"] if f["field"] == "order_no"} == {"TXN00001","SHOP0001"}
+    assert (record["order_no"], record["payment_no"]) == ("SHOP0001", "TXN00001")
+    assert {f["value"] for f in record["extracted_facts"] if f["field"] == "order_no"} == {"SHOP0001"}
     upload(api, "detail.png", "订单详情\n商户单号 SHOP0001".encode())
     item, = get(api)
     tx, = item["transactions"]
@@ -494,7 +564,7 @@ def test_delete_unattached_capture_shared_ocr_and_reimport(server, tmp_path):
 def test_delete_prunes_only_unedited_auto_draft_and_forgets_rejection(api):
     first = payment(1000, "ORDER001")
     first_id = upload(api, "a.png", first)
-    other = payment(2000, "ORDER002")
+    other = "订单详情\n商品总价 10.00\n下单时间 2026-11-25".encode()
     other_id = upload(api, "b.png", other)
     card, = get(api, "/bundle/suggestions")
     decide(api, card, "reject")
@@ -512,7 +582,7 @@ def test_delete_prunes_only_unedited_auto_draft_and_forgets_rejection(api):
 
 def test_delete_payment_recalculates_manual_item_and_other_order_claim(api, xml):
     first, other = [api.expense(title, 100) for title in ("手工事项", "另一事项")]
-    data = payment(7000, "SAMEORDER01")
+    data = payment(7000, "SAMEORDER01") + "\n支付单号 FLOW0001".encode()
     pay = api.add("pay.png", data)
     for digest in (pay, api.add("invoice.xml", xml()), api.add("detail.png", "订单详情".encode())):
         api.attach(first, digest)
@@ -624,3 +694,181 @@ def test_delete_refuses_redirected_shard_before_modifying_index(api, tmp_path):
     assert api.request("DELETE", "/api/files/" + digest).status == 422
     assert get(api, "/files/" + digest)["sha256"] == digest
     assert (outside / digest).read_bytes() == b"safe"
+
+
+def test_manual_shared_scope_amount_confirmation_export_and_split(api, xml):
+    path = api.expense("合成多笔事项", 0).removeprefix("/api")
+    pays = [api.add("pay.png", payment(cents, f"FAKEPAY{i:04}")) for i, cents in enumerate([3000, 3000, 990])]
+    invoice = api.add("sample.xml", xml())
+    detail = api.add("detail.png", "订单详情\n商品名称：合成充值明细".encode())
+    for sha in [*pays, invoice, detail]:
+        record = get(api, "/files/" + sha)
+        change(api, path + "/attachments/" + sha, {"expected_role": record["role"]}, "PUT")
+    item = get(api, path)
+    assert len(item["transactions"]) == 3 and len(item["attachments"]) == 5
+    assert {a["sha256"] for a in item["attachments"] if a["transaction_id"] is None} == {detail, invoice}
+    assert item["confirmed_amount_cents"] == item["review_amount_cents"] == 6990
+    assert item["invoice_total_cents"] == 7000 and item["status"]["light"] == "green"
+    payload = {"paid_cents": 6990, "expected_amount_version": item["amount_version"]}
+    confirm = path + "/confirm-amount"
+    change(api, confirm, payload | {"paid_cents": 7000}, "PUT", 409)
+    assert not get(api, path)["amount_locked"]
+    assert change(api, confirm, payload, "PUT")["confirmed_amount_cents"] == 6990
+    change(api, path, {"amount_locked": False}, "PATCH")
+    with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
+        shared = [n for n in archive.namelist() if "/本事项共用－" in n]
+        assert sorted(sha256(archive.read(n)).hexdigest() for n in shared) == sorted([detail, invoice])
+        assert len([n for n in archive.namelist() if n.endswith((".xml", ".png"))]) == 5
+    tx = next(t["id"] for t in item["transactions"] if t["paid_cents"] == 990)
+    adjust = path + "/attachments/" + detail + "/scope"
+    move = {"transaction_id": tx, "expected_transaction_id": None}
+    before = get(api, path)
+    assert change(api, adjust + "?preview=true", move, "PUT")["confirmed_amount_cents"] == 6990
+    assert get(api, path) == before
+    change(api, adjust, move, "PUT")
+    assert get(api, path)["status"]["light"] == "red"
+    change(api, adjust, move, "PUT", 409)
+    change(api, adjust, {"transaction_id": None, "expected_transaction_id": tx}, "PUT")
+    new = change(api, path + "/transactions/" + tx + "/split")["expense_id"]
+    assert get(api, "/expenses/" + new)["confirmed_amount_cents"] == 990
+    remaining = get(api, path)
+    assert remaining["confirmed_amount_cents"] == 6000 and len(remaining["transactions"]) == 2
+    assert {a["sha256"] for a in remaining["attachments"] if a["transaction_id"] is None} == {detail, invoice}
+    statement = change(api, path + "/attachments/" + detail + "/split")["expense_id"]
+    isolated = get(api, "/expenses/" + statement)
+    assert isolated["confirmed_amount_cents"] is None and isolated["attachments"][0]["transaction_id"] is not None
+    with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
+        rows = list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)
+        assert rows[-1] == ("已核定小计（1 笔待核对）", 69.90)
+
+
+def test_v17_orphan_preview_repair_and_backup_roundtrip(api, tmp_path, xml):
+    from backend.infra.service import Service
+
+    path = api.expense("合成旧事项", 0)
+    pays = [api.add(f"p{i}.png", payment(v, f"TESTV17{i}")) for i, v in enumerate([3000, 3000, 990])]
+    detail = api.add("detail.png", "订单详情\n商品名称：合成明细".encode())
+    invoice = api.add("invoice.xml", xml())
+    for h in [*pays, detail, invoice]:
+        api.attach(path, h)
+    owner = path.split("/")[-1]
+    root = tmp_path / "data"
+    with closing(sqlite3.connect(root / "reimburse.sqlite3")) as db, db:
+        first_tx = db.execute("SELECT transaction_id FROM attachments WHERE sha256=?", (pays[0],)).fetchone()[0]
+        db.execute("UPDATE attachments SET transaction_id=? WHERE sha256=?", (first_tx, invoice))
+        db.execute("INSERT INTO transactions VALUES ('orphan',?,0)", (owner,))
+        db.execute("UPDATE attachments SET transaction_id='orphan' WHERE sha256=?", (detail,))
+        db.executemany("INSERT INTO bundle_coverage VALUES (?,?)", [(p, invoice) for p in pays])
+        db.execute("DROP TABLE ignored_candidates")
+        db.execute("PRAGMA user_version=17")
+    dest = tmp_path / "restored"
+    archive = create_backup(root, tmp_path / "v17.zip")
+    assert restore_backup(archive, dest)["schema_version"] == 17
+    service = Service(dest, None, None)
+    service.initialize()
+    before, = service.items()
+    assert len(before["transactions"]) == 4 and before["confirmed_amount_cents"] is None
+    assert next(a for a in before["attachments"] if a["sha256"] == invoice)["transaction_id"] is None
+    assert service.adjust_scope(owner, detail, None, "orphan", preview=True).confirmed_amount_cents == 6990
+    assert service.items() == [before]
+    service.adjust_scope(owner, detail, None, "orphan", preview=False)
+    service.initialize()
+    after, = service.items()
+    assert len(after["transactions"]) == 3 and after["confirmed_amount_cents"] == 6990
+    assert verify_backup(create_backup(dest, tmp_path / "v18.zip"))["schema_version"] == 18
+
+
+@pytest.mark.parametrize("state", ["green", "submitted", "reimbursed", "sealed"])
+def test_protected_materials_unavailable_and_stale_attach_rolls_back(api, xml, state):
+    from test_progress import progress
+
+    target = api.expense("合成目标", 3000, expense_date="2026-11-25")
+    owner = api.expense("合成来源", 3000)
+    pay = api.add("sample.png", payment(3000, "FAKELOCK01"))
+    lookup = lambda path: api.request("GET", path).json()
+    assert pay in {r["file"]["sha256"] for r in lookup(target + "/material-options")}
+    assert pay in {r["sha256"] for r in lookup(target + "/candidates")}
+    api.attach(owner, pay)
+    if state == "green":
+        api.attach(owner, api.add("detail.png", "订单详情\n订单编号 FAKELOCK01".encode()))
+        api.attach(owner, api.add("invoice.xml", bill(xml, 3000, "3"*20, "FAKELOCK01")))
+        assert lookup(owner)["status"]["light"] == "green"
+    elif state == "sealed":
+        assert api.request("PUT", owner + "/seal", body={"sealed": True}).status == 200
+    else:
+        progress(api, state, lookup(owner))
+    other = upload(api, "second.png", payment(3100, "FAKELOCK02"))
+    before = lookup(owner)
+    digests = {a["sha256"] for a in before["attachments"]}
+    assert digests.isdisjoint(r["sha256"] for r in lookup(target + "/candidates"))
+    assert digests.isdisjoint(r["file"]["sha256"] for r in lookup(target + "/material-options"))
+    assert all(before["id"] not in {m["expense_id"] for m in c["members"]} for c in get(api, "/bundle/suggestions"))
+    for h in digests:
+        assert api.request("PUT", target + "/attachments/" + h).status == 409
+    assert lookup(owner) == before and lookup(target)["attachments"] == []
+    assert other != before["id"]
+
+
+def test_picker_reclassifies_and_absorbs_only_current_singleton(api):
+    target = api.expense("合成目标", 0)
+    owner = upload(api, "generic.png", "合成文档".encode())
+    record, = get(api, "/files")
+    digest = record["sha256"]
+    free = api.add("free.bin", b"synthetic-free")
+    options = api.request("GET", target + "/material-options").json()
+    assert [(r["file"]["sha256"], bool(r["draft_title"])) for r in options] == [(free, False), (digest, True)]
+    path = target + "/attachments/" + digest
+    body = {"expected_role": record["role"], "target_role": "payment", "expected_role_version": record["role_version"]}
+    assert api.request("PUT", path, body=body | {"expected_role_version": body["expected_role_version"] + 1}).status == 409
+    assert get(api, "/files/" + digest) == record and not api.request("GET", target).json()["attachments"]
+    assert api.request("PUT", path, body=body).status == 200
+    assert api.request("GET", "/api/expenses/" + owner).status == 404
+    result = get(api, "/files/" + digest)
+    assert result["role"] == "payment" and result["manual_role"] and result["role_version"] == body["expected_role_version"] + 1
+    assert api.request("GET", target).json()["confirmed_amount_cents"] is None
+    assert api.request("PUT", path, body=body).status == 409
+
+
+def test_ignored_candidate_survives_backup_and_is_scoped_to_one_item(api, tmp_path):
+    from backend.infra.service import Service
+
+    digest = api.add("pay.png", payment(3000))
+    first, second = [api.expense(title, 3000, expense_date="2026-11-25") for title in ("目标甲", "目标乙")]
+    def suggested(path):
+        return [r["sha256"] for r in api.request("GET", path + "/candidates").json()]
+    remove = first + "/ignored-candidates/" + digest
+    assert suggested(first) == suggested(second) == [digest]
+    assert api.request("PUT", remove).status == 200
+    assert suggested(first) == [] and suggested(second) == [digest]
+    dest = tmp_path / "restored-ignore"
+    restore_backup(create_backup(tmp_path / "data", tmp_path / "ignore.zip"), dest)
+    restored = Service(dest, None, None)
+    restored.initialize()
+    owner = first.split("/")[-1]
+    assert not restored.candidates(owner) and [r.sha256 for r in restored.ignored_candidates(owner)] == [digest]
+    assert api.request("DELETE", remove).status == 200
+    assert suggested(first) == [digest] and not api.request("GET", first + "/ignored-candidates").json()
+
+
+def test_reclassify_rolls_back_role_job_and_link_on_write_failure(tmp_path, monkeypatch):
+    from backend.core.models import ExpenseAttachment, ExpenseFields
+    from backend.infra import bundles
+    from backend.infra.db import source
+    from backend.infra.service import Service
+
+    service = Service(tmp_path, None, None)
+    service.initialize()
+    item = service.create(ExpenseFields(title="合成事项", claim_amount_cents=0))
+    original, _ = service.import_file(b"synthetic original", "sample.bin")
+    link = ExpenseAttachment(expense_id=item.id, sha256=original.sha256)
+    def fail_after_role(db, *args, **kwargs):
+        assert source(db, original.sha256).role == "invoice"
+        assert db.execute("SELECT count(*) FROM recognition_jobs").fetchone()[0] == 1
+        raise bundles.StateConflict("模拟关联冲突")
+    monkeypatch.setattr(bundles, "attach", fail_after_role)
+    with pytest.raises(bundles.StateConflict):
+        service.attach(link, expected_role_version=original.role_version, target_role="invoice")
+    with service.db.transaction() as db:
+        assert source(db, original.sha256) == original
+        assert not db.execute("SELECT 1 FROM recognition_jobs").fetchone()
+        assert not db.execute("SELECT 1 FROM attachments").fetchone()

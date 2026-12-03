@@ -3,7 +3,9 @@ import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ImportPanel, InvoiceReview, Library, ProductNameAction, uploadClipboardFiles, type useImport } from '../src/materials'
 import { Board, byProgress, readyForSubmission, Summary } from '../src/Board'
-import { partitionSuggestions } from '../src/materials'
+import { MaterialPicker, pickerRows } from '../src/components/MaterialPicker'
+import { AmountReview } from '../src/ExpenseForm'
+import { dismissReceipts, groupReceipts, partitionSuggestions } from '../src/materials'
 import { mergeSuggestions } from '../src/components/BundleSuggestions'
 import type { BundleSuggestion, Transaction } from '../src/api'
 import { progressOptions } from '../src/components/ExpenseMenu'
@@ -11,6 +13,8 @@ import { ReviewPane } from '../src/components/ReviewPane'
 import { friendlyMessage, readRoute, type Expense, type JobStatus, type SourceFile } from '../src/api'
 import { CaptureView } from '../src/CaptureView'
 import { expensePatch } from '../src/ExpenseForm'
+import { ExpenseDetail } from '../src/ExpenseDetail'
+import { commonReasons, ItineraryEditor, saveItineraryReason } from '../src/ItineraryEditor'
 
 const idleTitles = { active: new Set<string>(), submit: () => {} }
 
@@ -57,8 +61,8 @@ test('clipboard rejects the whole batch before calling upload', async () => {
 function materialReceipt(jobStatus: JobStatus, status: SourceFile['status']) {
   const file = {sha256: 'test-digest', original_name: 'receipt.png', format: 'png', role: 'other',
     status, amount_cents: null} as SourceFile
-  const batch: ReturnType<typeof useImport> = {progress: '', receipts: [{id: 'paste', digest: file.sha256, jobStatus, name: file.original_name}],
-    retry: async () => {}, clear: () => {}, forget: () => {}, nativePaste: async () => '', upload: async () => ''}
+  const batch: ReturnType<typeof useImport> = {batchId: 1, progress: '', receipts: [{rowId: 1, id: 'paste', digest: file.sha256, jobStatus, name: file.original_name}],
+    retry: async () => {}, dismiss: () => {}, clear: () => {}, forget: () => {}, nativePaste: async () => '', upload: async () => ''}
   return renderToStaticMarkup(<ImportPanel batch={batch} files={[file]} refresh={async () => {}} />)
 }
 
@@ -71,7 +75,7 @@ test('batch cards precede receipts and include historical members only once', ()
   const card:BundleSuggestion = {id:'group',kind:'multi_order',left:parts[0],right:parts[1],members:parts,
     left_transactions:[],right_transactions:[],evidence:['同一商户'],missing:[],paid_cents:6990,invoice_cents:7000,delta_cents:10}
   const f = {sha256:'batch-pay', original_name:'synthetic.png', role:'payment', format:'png',status:'parsed'} as SourceFile
-  const batch = {progress:'',receipts:[{id:'capture',digest:f.sha256,name:f.original_name,jobStatus:'done'}]} as ReturnType<typeof useImport>
+  const batch = {progress:'',receipts:[{rowId: 1, id:'capture',digest:f.sha256,name:f.original_name,jobStatus:'done'}]} as ReturnType<typeof useImport>
   const {batchCards,otherCards}=partitionSuggestions(batch.receipts,[card])
   const duplicate: BundleSuggestion = {...card, id:'ai', kind:'multi_invoice', source:'llm', members:[...parts].reverse()}
   const distinct: BundleSuggestion = {...duplicate, members:parts.slice(1)}
@@ -81,7 +85,7 @@ test('batch cards precede receipts and include historical members only once', ()
   assert.ok(html.indexOf('一票多单合报') < html.indexOf('synthetic.png'))
   assert.match(html,/待确认归集建议 1 条/); assert.match(html,/实付合计 ¥69.90/); assert.match(html,/差额 ¥0.10/)
   assert.equal(html.match(/确认归集<\/button>/g)?.length,1)
-  const onlyLibrary={...batch,receipts:[{record:f,name:f.original_name}]}
+  const onlyLibrary={...batch,receipts:[{rowId: 2, record:f,name:f.original_name}]}
   assert.match(renderToStaticMarkup(<ImportPanel files={[f]} batch={onlyLibrary} refresh={async()=>{}}/>),/仅入材料库/)
 })
 
@@ -137,7 +141,7 @@ test('the materials panel offers retry only after recognition finishes without a
   for (const status of ['unrecognized', 'failed', 'limited'] as const) {
     const html = materialReceipt('done', status)
     assert.match(html, /已收件，未识别出有效信息/)
-    assert.match(html, /<div class="actions"><button[^>]*class="text-button"[^>]*>重新识别<\/button>/)
+    assert.match(html, /<div class="actions">[\s\S]*?<button[^>]*class="text-button"[^>]*>重新识别<\/button>/)
     assert.doesNotMatch(materialReceipt('running', status), /重新识别/)
   }
   assert.doesNotMatch(materialReceipt('done', 'parsed'), /未识别出有效信息|重新识别/)
@@ -172,10 +176,10 @@ test('board and review expose the badge while selection controls batch deletion'
   const item = {id:'paid', title:'已到账样本', category:'general', progress:'reimbursed', sealed:true,
     attachments:[], submitted_amount_cents:100, status:{light:'red', missing:[], conflicts:[]}} as unknown as Expense
   const noop = () => {}, refresh = async () => {}
-  const review = <ReviewPane items={[item]} item={item} files={[]} detail={false} titleJobs={idleTitles}
+  const review = <ReviewPane items={[item]} item={item} files={[]} detail={false} titleJobs={idleTitles} editReason={noop}
     onDelete={noop} manage={noop} edit={noop} refresh={refresh}/>
   for (const ids of [[], [item.id]]) {
-    const html = renderToStaticMarkup(<Board items={[item]} files={[]} ids={ids} suggestions={[]} review={review}
+    const html = renderToStaticMarkup(<Board newExpense={noop} rangeOpen={false} setRangeOpen={noop} items={[item]} files={[]} ids={ids} suggestions={[]} review={review} editReason={noop}
       current={item.id} onCurrent={noop} onDelete={noop} setSelected={noop} onExport={refresh} notify={noop} refresh={refresh}/>)
     assert.equal((html.match(/aria-haspopup="menu"/g) ?? []).length, 2)
     const pane = html.slice(html.indexOf('<aside class="review-pane'))
@@ -197,9 +201,182 @@ test('shared protected materials keep preview and disable editing', () => {
 test('review slots use semantic role and category order', () => {
   for(const category of ['general','transport'] as const) {
     const item={category,progress:'unsubmitted',attachments:[],status:{light:'red'}} as unknown as Expense
-    const html=renderToStaticMarkup(<ReviewPane items={[item]} item={item} files={[]} detail titleJobs={idleTitles}
+    const html=renderToStaticMarkup(<ReviewPane items={[item]} item={item} files={[]} detail titleJobs={idleTitles} editReason={()=>{}}
       onDelete={()=>{}} manage={()=>{}} edit={()=>{}} refresh={async()=>{}}/>)
     assert.deepEqual([...html.matchAll(/data-role="(\w+)"/g)].map(m=>m[1]),category==='general'?['payment','detail','invoice']:['invoice','itinerary','payment'])
     assert.ok(!html.includes('更改报销进度'))
+  }
+})
+
+test('trip shortcuts use workspace history and the editor follows the available delivery methods', () => {
+  const history = ['常用事由', '', '旧记录', ' 常用事由 ', '现场验收', '业务交流', '   '].map(reason =>
+    ({category:'transport', reason} as Expense))
+  history.push({category:'general', reason:'一般采购'} as Expense)
+  assert.deepEqual(commonReasons(history), ['常用事由', '业务交流', '现场验收'])
+  const item = {id:'test', title:'合成交通费', reason:'已有事由', attachments:[]} as Expense
+  for (const format of ['pdf', 'png']) {
+    const html = renderToStaticMarkup(<ItineraryEditor item={item} trips={[{format} as SourceFile]}
+      items={[]} close={()=>{}} saved={async()=>{}} />)
+    assert.match(html, /data-initial-focus[^>]*>已有事由<\/textarea>/)
+    assert.doesNotMatch(html, /常用事由/)
+    assert.match(html, format === 'pdf' ? /<input\b(?=[^>]*checked="")[^>]*\/>写入行程单副本/ :
+      /<input\b(?=[^>]*checked="")[^>]*\/>生成独立说明 PDF/)
+  }
+})
+
+test('trip actions and amount reflect a failed save followed by a successful retry and refresh', async t => {
+  const file = {sha256:'trip', role:'itinerary', format:'pdf', original_name:'样本.pdf', status:'parsed'} as SourceFile
+  const link = {sha256:file.sha256, expense_id:'owner', transaction_id:null, allocation_cents:null, derived:null}
+  let item = {id:'owner', category:'transport', title:'合成交通费', reason:'', progress:'unsubmitted', sealed:false,
+    confirmed_amount_cents:100, claim_amount_cents:100, amount_source:'payment', transactions:[], attachments:[link],
+    status:{missing:['itinerary_copy','reason'],light:'red',conflicts:[],payment_confirmed:true,materials_complete:false}} as Expense
+  const noop = () => {}, empty = async () => {}
+  function views() {
+    const props = {item, items:[item], files:[file], refresh:empty, notify:noop, edit:noop, editReason:noop, onDelete:noop, onExport:empty}
+    return [
+      renderToStaticMarkup(<Board {...props} newExpense={noop} rangeOpen={false} setRangeOpen={noop} ids={[]} suggestions={[]} review={null} onCurrent={noop} setSelected={noop} />),
+      renderToStaticMarkup(<ReviewPane {...props} detail manage={noop} titleJobs={idleTitles}/>),
+      renderToStaticMarkup(<ExpenseDetail {...props} recognizing={new Set()}/>)
+    ]
+  }
+  const [board, pane, detail] = views()
+  assert.match(board, /<button[^>]*>缺出行事由<\/button>/)
+  assert.doesNotMatch(board, /事由文件待生成/)
+  assert.match(board, /¥1\.00/)
+  assert.match(pane, /<button[^>]*>补充出行事由<\/button>/)
+  assert.match(detail, /class="reason"[\s\S]*?<button[^>]*>填写<\/button>/)
+
+  Object.defineProperty(globalThis, 'location', {configurable:true, value:new URL('http://localhost/')})
+  t.after(() => Reflect.deleteProperty(globalThis, 'location'))
+  const requests: object[] = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, '/api/expenses/owner/itineraries/reason')
+    assert.equal(init.method, 'POST')
+    requests.push(JSON.parse(init.body))
+    return requests.length === 1 ? Response.json({detail:'生成失败，请重试'}, {status:422}) : Response.json({})
+  })
+  let refreshed = 0
+  async function refresh() {
+    refreshed++
+    item = {...item, reason:'现场复验', attachments:[{...link, derived:{mode:'standalone', sha256:'statement'}}],
+      status:{...item.status, materials_complete:true, light:'green', missing:[]}}
+  }
+  const save = () => saveItineraryReason(item, [file], ' 现场复验 ', 'standalone', refresh)
+  await assert.rejects(save, /生成失败/)
+  assert.equal(refreshed, 0)
+  await save()
+  assert.equal(refreshed, 1)
+  assert.deepEqual(requests, Array(2).fill({reason:'现场复验', expected_reason:'', mode:'standalone', expected_itineraries:['trip']}))
+  const [ready, preview, edited] = views()
+  assert.match(ready, /可申报/); assert.doesNotMatch(ready, /缺出行事由|事由文件待生成/)
+  assert.match(preview, /现场复验[\s\S]*?查看事由文件/)
+  assert.match(edited, /class="reason"[\s\S]*?<button[^>]*>编辑<\/button>/)
+  item = {...item, attachments:[link], status:{...item.status, light:'red', missing:['itinerary_copy']}}
+  const [pending, regenerate] = views()
+  assert.match(pending, />事由文件待生成<\/button>/)
+  assert.match(regenerate, />重新生成事由文件<\/button>/)
+})
+
+test('closing one skip or a whole reason preserves successful and unrelated receipts', () => {
+  const rows = [
+    {rowId: 1, name: 'same.txt', error: '格式不支持'},
+    {rowId: 2, name: 'same.txt', error: '格式不支持'},
+    {rowId: 3, name: 'other.txt', error: '格式不支持'},
+    {rowId: 4, name: 'ok.png', digest: 'ok', id: 'captured'},
+    {rowId: 5, name: 'missing.png', error: '文件不存在'},
+  ]
+  const render = (receipts: typeof rows) => renderToStaticMarkup(<ImportPanel files={[]} refresh={async () => {}}
+    batch={{receipts, progress: ''} as ReturnType<typeof useImport>} />)
+  const html = render(rows)
+  assert.match(html, /3 个项目未导入 · 格式不支持/)
+  assert.match(html, /aria-expanded="false">展开查看/)
+  assert.doesNotMatch(html, /same.txt|other.txt/)
+  assert.match(html, /missing.png[\s\S]*关闭此提示/)
+  assert.deepEqual(groupReceipts(rows).map(g => g.map(r => r.rowId)), [[1,2,3], [4], [5]])
+  const remaining = dismissReceipts(rows, [2])
+  assert.deepEqual(remaining.map(r => r.rowId), [1,3,4,5])
+  const group = groupReceipts(remaining)[0]
+  assert.deepEqual(dismissReceipts(remaining, group.map(r => r.rowId)), rows.slice(3))
+})
+
+test('empty slots open a role-specific picker and pending export has no numeric total', () => {
+  const item = {id:'a', title:'合成事项', category:'general', progress:'unsubmitted', attachments:[],
+    confirmed_amount_cents:null, status:{light:'red'}} as unknown as Expense
+  const refresh = async () => {}
+  const html = renderToStaticMarkup(<ReviewPane item={item} items={[item]} detail files={[]} refresh={refresh}
+    edit={() => {}} manage={() => {}} onDelete={() => {}} titleJobs={idleTitles} />)
+  for (const role of ['订单详情', '电子发票', '支付记录']) {
+    assert.ok(html.includes('待关联' + role + '</small></button>'))
+  }
+  assert.match(html, /申报合计<\/th><td[^>]*>待核对/)
+  assert.doesNotMatch(html, /¥0\.00/)
+  const dialog = renderToStaticMarkup(<MaterialPicker initialRole="detail" itemId="a" close={() => {}} refresh={refresh} />)
+  assert.match(dialog, /value="detail" selected=""/)
+  const options = ['detail','detail','other','detail'].map((role,i) => ({
+    file:{role, original_name:'样本' + i, role_review_required:i === 3} as SourceFile,
+    draft_title:i === 1 ? '合成草稿' : null,
+  }))
+  assert.deepEqual(pickerRows(options, 'detail', false, ''), options.slice(0,2))
+  assert.deepEqual(pickerRows(options, 'detail', false, '草稿'), [options[1]])
+  assert.deepEqual(pickerRows(options, 'detail', true, ''), options.slice(2))
+  const payments = [3000,3000,990].map((c,i) => ({id:String(i), title:'测试支付', paid_cents:c,
+    original_paid_cents:c, invoice_cents:null} as Transaction))
+  const review = renderToStaticMarkup(<AmountReview item={{...item, transactions:payments, invoice_total_cents:7000,
+    review_amount_cents:6990}} saved={refresh} close={() => {}} />)
+  assert.match(review, /第3笔/); assert.match(review, /差额<\/dt><dd>¥0.10/)
+  assert.match(review, /按实付合计 ¥69.90 确认/)
+})
+
+test('folder drops drain successive reader batches and respect the depth boundary', async () => {
+  const {droppedFiles, folderFiles} = await import('../src/materialFiles')
+  const file = (name: string) => ({name, isFile: true, isDirectory: false,
+    file: (resolve: (value: File) => void) => resolve(new File(['fixture'], name))})
+  function directory(batches: unknown[][]) {
+    return {isFile: false, isDirectory: true, createReader: () => {
+      let index = 0
+      return {readEntries: (resolve: (value: unknown[]) => void) => resolve(batches[index++] ?? [])}
+    }}
+  }
+  let nested = directory([[file('too-deep.xml')]])
+  for (let depth = 0; depth < 8; depth++) nested = directory([[nested]])
+  const root = directory([[file('a.pdf'), file('notes.txt')], [directory([[file('many.zip'), file('original.ofd')]]), nested]])
+  const transfer = {items: [{kind: 'file', webkitGetAsEntry: () => root, getAsFile: () => null}], files: []} as unknown as DataTransfer
+  const result = await droppedFiles(transfer)
+  assert.deepEqual(result.materials.map(f => f.name), ['a.pdf', 'many.zip', 'original.ofd'])
+  assert.equal(result.limited, true)
+  const paths = ['root/a/b/document.xml', 'root/' + 'd/'.repeat(9) + 'deep.pdf', 'root/ignored.txt']
+  const picked = paths.map(path => Object.defineProperty(new File([], path.split('/').pop()!), 'webkitRelativePath', {value: path}))
+  assert.deepEqual(folderFiles(picked), {materials: [picked[0]], limited: true})
+})
+
+test('archive uploads preserve member receipts and RAR returns guidance before upload', async () => {
+  const {uploadMaterial, archiveSummary} = await import('../src/materialFiles')
+  const zip = new File(['synthetic'], 'materials.ZIP')
+  const report = {receipts: [{name: 'original.ofd', reused: true, receipt: {sha256: 'digest'}}],
+    imported: 0, reused: 1, skipped: 1, failed: 0, reasons: {'已跳过内嵌 ZIP': 1}, stopped: ''}
+  for (const auto of [false, true]) {
+    const result = await uploadMaterial(zip, auto, async (path, init) => {
+      assert.equal(path, '/files/import-archive' + (auto ? '?group_mode=auto' : ''))
+      assert.equal((init?.body as FormData).get('file'), zip)
+      return Response.json(report)
+    })
+    assert.deepEqual(result, report)
+    assert.match(archiveSummary(result), /复用 1 份，跳过 1 份，失败 0 份.*内嵌 ZIP/)
+  }
+  await assert.rejects(uploadMaterial(new File([], 'sample.RAR'), false, () => assert.fail('unexpected upload')), /先解压 RAR/)
+})
+
+test('identical model diagnostics appear once in the import receipt and library', () => {
+  const reason = '大模型端点解析到非公网地址'
+  const file = {sha256: 'demo', original_name: 'original.png', role: 'detail', format: 'png', status: 'parsed',
+    llm_error: reason, text_llm_notice: reason} as SourceFile
+  const batch = {batchId: 1, progress: '', receipts: [{rowId: 1, name: file.original_name, record: file}]} as ReturnType<typeof useImport>
+  for (const component of [
+    <Library titleJobs={idleTitles} files={[file]} items={[]} refresh={async () => {}} onDeleted={() => {}}/>,
+    <ImportPanel batch={batch} files={[file]} refresh={async () => {}}/>,
+  ]) {
+    const html = renderToStaticMarkup(component)
+    assert.equal(html.split(reason).length, 2)
+    assert.match(html, /已保留本地结果/)
   }
 })

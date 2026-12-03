@@ -63,10 +63,28 @@ def test_anomalous_payment_blocks_green_even_with_cached_confirmation(category):
     bill = InvoiceRecord(invoice_no="00123456789012345678", amount_cents=800)
     linked = [file("inv", status="parsed", invoice=bill), file("detail", "detail"), file("trip", "itinerary")]
     locked = item(category, "事由").model_copy(update={"amount_locked": True, "confirmed_amount_cents": 800})
-    assert completeness(locked, [*linked, pay])["light"] == "green"
+    copies = {f.sha256 for f in linked if f.role == "itinerary"}
+    assert completeness(locked, [*linked, pay], valid_copies=copies)["light"] == "green"
     suspect = pay.model_copy(update={"extracted_facts": [{"field": "payment_exception", "value": "支付金额证据冲突"}]})
-    assert completeness(locked, [*linked, suspect])["light"] == "red"
-    assert not completeness(locked, [*linked, suspect])["payment_confirmed"]
+    result = completeness(locked, [*linked, suspect], valid_copies=copies)
+    assert result["light"] == "red" and not result["payment_confirmed"]
+
+
+def test_confirmed_trip_rows_still_require_reason_and_current_artifact():
+    day = date(2026, 11, 25)
+    trip = file("trip", "itinerary", amount_cents=800, extracted_facts=[
+        {"field": "trip_rows_verified", "value": True},
+        {"field": "trip_row", "row": 1, "value": {"date": day.isoformat(), "amount_cents": 800}},
+    ])
+    bill = file("bill", status="parsed", item_title="客运服务费",
+                invoice=InvoiceRecord(invoice_no="1"*20, amount_cents=800, issue_date=day))
+    pay = file("pay", "payment", status="parsed", paid_amount_cents=800, event_date=day, item_title="车费")
+    for reason, copies, missing in [("   ", {trip.sha256}, ["reason"]), ("现场验收", None, ["itinerary_copy"]),
+                                    ("现场验收", {"obsolete"}, ["itinerary_copy"]), ("现场验收", {trip.sha256}, [])]:
+        expense = item("transport", reason).model_copy(update={"confirmed_amount_cents": 800})
+        result = completeness(expense, [trip, bill, pay], valid_copies=copies, trip_confirmed=True)
+        assert result["trip_reconciled"] and result["payment_confirmed"] and expense.confirmed_amount_cents == 800
+        assert result["missing"] == missing and result["light"] == ("red" if missing else "green")
 
 
 def test_lock_signature_tracks_parse_evidence_independently_of_file_hash():
