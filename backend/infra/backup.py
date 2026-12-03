@@ -82,6 +82,12 @@ def _check_integrity(db):
 def _index(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     _check_version(version)
+    if version >= 16:
+        # Progress and payout history live entirely in the SQLite snapshot.
+        db.execute("""SELECT progress,legacy_sealed,sealed,submitted_amount_cents,submitted_at,
+                   reimbursed_at,state_version,amount_version FROM expenses LIMIT 0""")
+        db.execute("""SELECT idempotency_key,received_amount_cents,matched_items_json,
+                   difference_cents,created_at FROM payout_reconciliations LIMIT 0""")
     files = {}
     queries = ("SELECT sha256 FROM sources",
                "SELECT DISTINCT copy_hash FROM attachments WHERE copy_hash IS NOT NULL",

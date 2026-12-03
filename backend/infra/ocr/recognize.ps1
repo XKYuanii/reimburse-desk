@@ -1,4 +1,6 @@
-param([string]$ImagePath, [switch]$FromStdin, [switch]$Layout, [int]$ScalePercent = 100)
+param([string]$ImagePath, [switch]$FromStdin, [switch]$Layout, [int]$ScalePercent = 100,
+      [ValidateSet(0,90,180,270)][int]$Rotation = 0, [ValidateRange(0,8)][int]$Exif = 0,
+      [switch]$Probe, [switch]$EncodePng, [switch]$CheckImage)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -14,20 +16,21 @@ function Wait-Operation($Operation, [Type]$ResultType) {
     $task.Wait()
     $task.Result
 }
-$chinese = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object { $_.LanguageTag -like 'zh-*' } | Select-Object -First 1
-$engine = if ($chinese) { [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($chinese) } else { [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
-if (-not $engine) {
-    $languages = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
-    $language = $languages | Where-Object { $_.LanguageTag -like 'zh-*' } | Select-Object -First 1
-    if (-not $language) { $language = $languages | Select-Object -First 1 }
-    if ($language) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language) }
-    if (-not $engine) { exit 2 }
+function New-Transform([int]$degrees) {
+    $t = [Windows.Graphics.Imaging.BitmapTransform, Windows.Graphics.Imaging, ContentType=WindowsRuntime]::new()
+    $base = @(0,0,0,180,180,270,90,90,270)[$Exif]
+    $t.Rotation = [Windows.Graphics.Imaging.BitmapRotation](([int](($base + $degrees) % 360)) / 90)
+    if ($Exif -in 2,4,5,7) { $t.Flip = [Windows.Graphics.Imaging.BitmapFlip]::Horizontal }
+    return $t
 }
-
-# A Latin recognizer preserves small decimal points and ISO dates that a
-# Chinese language pack often segments into separate glyphs.
-$numericLanguage = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object { $_.LanguageTag -like 'en-*' } | Select-Object -First 1
-$numericEngine = if ($Layout -and $chinese -and $numericLanguage) { [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($numericLanguage) }
+function Read-Bitmap($transform) {
+    $mode = if ($Exif) { [Windows.Graphics.Imaging.ExifOrientationMode]::IgnoreExifOrientation }
+            else { [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation }
+    $op = $decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
+        [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied, $transform, $mode,
+        [Windows.Graphics.Imaging.ColorManagementMode]::ColorManageToSRgb)
+    Wait-Operation $op ([Windows.Graphics.Imaging.SoftwareBitmap])
+}
 $stream = $null
 try {
     try {
@@ -43,69 +46,107 @@ try {
         $decoder = Wait-Operation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
     } catch { exit 3 }
 
-    # Recognize long screenshots at their original resolution. Overlap adjacent
-    # strips so that text crossing their boundary is present in a complete strip.
+    $rawWidth = [long]$decoder.PixelWidth
+    $rawHeight = [long]$decoder.PixelHeight
+    if ($rawWidth -le 0 -or $rawHeight -le 0 -or [Math]::Max($rawWidth,$rawHeight) -gt 32768 -or
+        $rawWidth*$rawHeight -gt 32000000) { exit 4 }
+    if ($decoder.FrameCount -ne 1) { exit 5 }
+    if ($EncodePng -or $CheckImage) {
+        $transform = New-Transform $Rotation
+        if ($CheckImage) { $transform.ScaledWidth = 1; $transform.ScaledHeight = 1 }
+        $bitmap = Read-Bitmap $transform
+        try {
+            if ($EncodePng) {
+                $output = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]::new()
+                try {
+                    $encoderType = [Windows.Graphics.Imaging.BitmapEncoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+                    $encoder = Wait-Operation ($encoderType::CreateAsync($encoderType::PngEncoderId,$output)) $encoderType
+                    $encoder.SetSoftwareBitmap($bitmap)
+                    $action = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+                        $_.Name -eq 'AsTask' -and !$_.IsGenericMethod -and $_.GetParameters().Length -eq 1 -and
+                        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+                    } | Select-Object -First 1
+                    $action.Invoke($null,@($encoder.FlushAsync())).Wait()
+                    if ($output.Size -gt 64MB) { exit 4 }
+                    $output.Seek(0)
+                    [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($output).CopyTo([Console]::OpenStandardOutput())
+                } finally { $output.Dispose() }
+            }
+        } finally { $bitmap.Dispose() }
+        exit 0
+    }
+    $chinese = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object { $_.LanguageTag -like 'zh-*' } | Select-Object -First 1
+    $engine = if ($chinese) { [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($chinese) } else { [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+    if (-not $engine) {
+        $languages = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+        $language = $languages | Where-Object { $_.LanguageTag -like 'zh-*' } | Select-Object -First 1
+        if (-not $language) { $language = $languages | Select-Object -First 1 }
+        if ($language) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language) }
+        if (-not $engine) { exit 2 }
+    }
+
+    # A Latin recognizer preserves small decimal points and ISO dates that a
+    # Chinese language pack often segments into separate glyphs.
+    $numericLanguage = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object { $_.LanguageTag -like 'en-*' } | Select-Object -First 1
+    $numericEngine = if ($Layout -and $chinese -and $numericLanguage) { [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($numericLanguage) }
+
     $limit = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
     $step = $limit - 64
-    $width = [long]$decoder.OrientedPixelWidth
-    $height = [long]$decoder.OrientedPixelHeight
-    if ($width -le 0 -or $height -le 0 -or $width -gt 32768 -or $height -gt 32768 -or
-        $width*$height -gt 32000000 -or $step -le 0 -or
-        [Math]::Ceiling($width/$step)*[Math]::Ceiling($height/$step) -gt 32) { exit 4 }
-    $wordCount = 0
-    for ($y = 0; $y -lt $decoder.OrientedPixelHeight; $y += $step) {
-        for ($x = 0; $x -lt $decoder.OrientedPixelWidth; $x += $step) {
-            $bounds = [Windows.Graphics.Imaging.BitmapBounds, Windows.Graphics.Imaging, ContentType=WindowsRuntime]::new()
-            $bounds.X = $x
-            $bounds.Y = $y
-            $bounds.Width = [Math]::Min($limit, [int]$decoder.OrientedPixelWidth - $x)
-            $bounds.Height = [Math]::Min($limit, [int]$decoder.OrientedPixelHeight - $y)
-            $transform = [Windows.Graphics.Imaging.BitmapTransform, Windows.Graphics.Imaging, ContentType=WindowsRuntime]::new()
-            if ($ScalePercent -eq 100) {
+    $angles = if ($Probe) { 90,180,270 } else { $Rotation }
+    foreach ($angle in $angles) {
+        if ($Probe) { [Console]::WriteLine("ANGLE $angle") }
+        $ratio = if ($Probe) { [Math]::Min(1, [Math]::Min($limit,1600) / [Math]::Max($rawWidth,$rawHeight)) }
+                 else { $ScalePercent / 100 }
+        $sw = [Math]::Max(1,[int]($rawWidth*$ratio))
+        $sh = [Math]::Max(1,[int]($rawHeight*$ratio))
+        $transform = New-Transform $angle
+        if ($Exif) {
+            $swap = [int]$transform.Rotation % 2
+        } else {
+            $swap = ($decoder.OrientedPixelWidth -ne $rawWidth) -xor ($angle -in 90,270)
+        }
+        $width,$height = if ($swap) { $sh,$sw } else { $sw,$sh }
+        if ($step -le 0 -or [Math]::Ceiling($width/$step)*[Math]::Ceiling($height/$step) -gt 32) { exit 4 }
+        if ($ScalePercent -ne 100 -and ($ScalePercent -notin 55,75,125 -or
+            [Math]::Max($rawWidth,$rawHeight) -gt $step -or [Math]::Max($sw,$sh) -gt $limit)) { exit 4 }
+        if ($ratio -ne 1) { $transform.ScaledWidth = $sw; $transform.ScaledHeight = $sh }
+        $wordCount = 0
+        for ($y = 0; $y -lt $height; $y += $step) {
+            for ($x = 0; $x -lt $width; $x += $step) {
+                $bounds = [Windows.Graphics.Imaging.BitmapBounds, Windows.Graphics.Imaging, ContentType=WindowsRuntime]::new()
+                $bounds.X = $x; $bounds.Y = $y
+                $bounds.Width = [Math]::Min($limit, $width-$x)
+                $bounds.Height = [Math]::Min($limit, $height-$y)
                 $transform.Bounds = $bounds
-            } else {
-                # Secondary reads use one whole image, so every OCR box is in the same coordinate system.
-                $scaledWidth = [int]($width * $ScalePercent / 100)
-                $scaledHeight = [int]($height * $ScalePercent / 100)
-                if ($ScalePercent -notin 55,75,125 -or $width -gt $step -or $height -gt $step -or
-                    $scaledWidth -lt 1 -or $scaledHeight -lt 1 -or [Math]::Max($scaledWidth,$scaledHeight) -gt $limit) { exit 4 }
-                $transform.ScaledWidth = $scaledWidth
-                $transform.ScaledHeight = $scaledHeight
-            }
-            try {
-                $operation = $decoder.GetSoftwareBitmapAsync(
-                    [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied,
-                    $transform, [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation,
-                    [Windows.Graphics.Imaging.ColorManagementMode]::ColorManageToSRgb)
-                $bitmap = Wait-Operation $operation ([Windows.Graphics.Imaging.SoftwareBitmap])
-            } catch { exit 3 }
-            try {
-                $result = Wait-Operation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-                foreach ($line in $result.Lines) {
-                    $wordCount += @($line.Words).Length
-                    if ($wordCount -gt 16000) { exit 4 }
-                    if (!$Layout) { [Console]::WriteLine($line.Text); continue }
-                    foreach ($word in $line.Words) {
-                        $r = $word.BoundingRect
-                        [Console]::WriteLine(("{0}`t{1}`t{2}`t{3}`t{4}" -f ([int]$r.X+$x), ([int]$r.Y+$y), ([int]$r.Width), ([int]$r.Height), $word.Text))
-                    }
-                }
-                if ($numericEngine) {
-                    $numeric = Wait-Operation ($numericEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-                    foreach ($line in $numeric.Lines) {
+                try { $bitmap = Read-Bitmap $transform } catch { exit 3 }
+                try {
+                    $result = Wait-Operation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+                    foreach ($line in $result.Lines) {
                         $wordCount += @($line.Words).Length
                         if ($wordCount -gt 16000) { exit 4 }
+                        if (!$Layout) { [Console]::WriteLine($line.Text); continue }
                         foreach ($word in $line.Words) {
-                            if ($word.Text -notmatch '^(?:[^0-9A-Za-z]{0,2}[Yy]?[0-9]{1,9}\.[0-9]{1,2}|[Yy\u00a5\uffe5][0-9]{1,6}|20[0-9]{2}[-/.][0-9]{1,2}[-/.][0-9]{1,2})$') { continue }
                             $r = $word.BoundingRect
-                            [Console]::WriteLine(("@{0}`t{1}`t{2}`t{3}`t{4}" -f ([int]$r.X+$x), ([int]$r.Y+$y), ([int]$r.Width), ([int]$r.Height), $word.Text))
+                            [Console]::WriteLine(("{0}`t{1}`t{2}`t{3}`t{4}" -f ([int]$r.X+$x), ([int]$r.Y+$y), ([int]$r.Width), ([int]$r.Height), $word.Text))
                         }
                     }
-                }
-            } finally { $bitmap.Dispose() }
-            if ($x + $limit -ge $decoder.OrientedPixelWidth) { break }
+                    if ($numericEngine) {
+                        $numeric = Wait-Operation ($numericEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+                        foreach ($line in $numeric.Lines) {
+                            $wordCount += @($line.Words).Length
+                            if ($wordCount -gt 16000) { exit 4 }
+                            foreach ($word in $line.Words) {
+                                if ($word.Text -notmatch '^(?:[^0-9A-Za-z]{0,2}[Yy]?[0-9]{1,9}\.[0-9]{1,2}|[Yy\u00a5\uffe5][0-9]{1,6}|20[0-9]{2}[-/.][0-9]{1,2}[-/.][0-9]{1,2})$') { continue }
+                                $r = $word.BoundingRect
+                                [Console]::WriteLine(("@{0}`t{1}`t{2}`t{3}`t{4}" -f ([int]$r.X+$x), ([int]$r.Y+$y), ([int]$r.Width), ([int]$r.Height), $word.Text))
+                            }
+                        }
+                    }
+                } finally { $bitmap.Dispose() }
+                if ($x + $limit -ge $width) { break }
+            }
+            if ($y + $limit -ge $height) { break }
         }
-        if ($y + $limit -ge $decoder.OrientedPixelHeight) { break }
     }
 } finally {
     if ($null -ne $stream) { $stream.Dispose() }

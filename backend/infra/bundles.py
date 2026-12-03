@@ -14,6 +14,8 @@ class StateConflict(Exception):
 
 def editable(db, item_id):
     item = expense(db, item_id)
+    if item.progress != "unsubmitted":
+        raise StateConflict("事项已提交或已报销，请先撤回进度")
     if item.sealed:
         raise StateConflict("事项已封板，请先解封")
     return item

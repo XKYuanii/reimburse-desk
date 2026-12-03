@@ -327,6 +327,10 @@ fn preview_extension(bytes: &[u8]) -> Option<&'static str> {
         Some("gif")
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         Some("webp")
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        Some("tif")
+    } else if bytes.starts_with(b"BM") {
+        Some("bmp")
     } else {
         None
     }
@@ -370,6 +374,9 @@ fn open_preview(
     let ext = preview_extension(&data).ok_or("此格式不支持打开预览")?;
     if area == "derived" && ext != "pdf" {
         return Err("事由副本格式无效".into());
+    }
+    if area.starts_with("upright-cache/") && ext != "png" {
+        return Err("回正副本格式无效".into());
     }
     let cache = root.join("preview-cache");
     match fs::create_dir(&cache) {
@@ -423,6 +430,25 @@ pub async fn open_original_file(
     digest: String,
 ) -> Result<(), String> {
     open_preview(&window, &state.info.data_dir, "originals", &digest)
+}
+
+#[tauri::command]
+pub async fn open_upright_file(
+    window: WebviewWindow,
+    state: State<'_, Desktop>,
+    digest: String,
+    copy_hash: String,
+    rotation_version: u64,
+) -> Result<(), String> {
+    if !valid_hex(&digest, 64) || !valid_hex(&copy_hash, 64) {
+        return Err("材料或副本标识无效".into());
+    }
+    let path = format!(
+        "/api/files/{digest}/upright?copy_hash={copy_hash}&rotation_version={rotation_version}"
+    );
+    crate::sidecar::check_copy(&state.info, &path)?;
+    let area = format!("upright-cache/{}/{digest}/blobs", &digest[..2]);
+    open_preview(&window, &state.info.data_dir, &area, &copy_hash)
 }
 
 #[tauri::command]
@@ -602,6 +628,8 @@ mod tests {
             (&b"\xff\xd8\xff"[..], "jpg"),
             (&b"GIF89a"[..], "gif"),
             (&b"RIFF1234WEBP"[..], "webp"),
+            (&b"II*\0"[..], "tif"),
+            (&b"MM\0*"[..], "tif"),
         ] {
             assert_eq!(preview_extension(data), Some(ext));
         }

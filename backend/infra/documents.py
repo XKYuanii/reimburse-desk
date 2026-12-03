@@ -1,16 +1,19 @@
 import os
+import re
 import tempfile
 from pathlib import Path, PureWindowsPath
 
 from backend.core.capture import is_heif_container
 from backend.core.models import ParseResult, SourceFile
+from backend.core.ocr_text import _lines
+from backend.core.orientation import MULTIFRAME, image_info
 from backend.core.parsers.ofd_parser import parse_ofd
 from backend.core.parsers.pdf_parser import parse_pdf, parse_text
 from backend.core.parsers.screenshot_parser import missing_debit, parse_screenshot, reconcile_debit_reads
 from backend.core.parsers.xml_parser import parse_xml
 
 from .filestore import FileStore
-from .ocr import OCRProvider
+from .ocr import LocalOCR, OCRProvider
 from .ocr import llm_vision
 from .pdf_images import page_images
 
@@ -56,6 +59,8 @@ MEDIA_FORMATS = {"application/xml": "xml", "text/xml": "xml", "application/ofd":
                  "application/pdf": "pdf", "image/heic": "heic", "image/heif": "heif",
                  **{"image/" + fmt: fmt for fmt in OCR_FORMATS}}
 SUPPORTED = OCR_FORMATS | HEIF_FORMATS | PARSERS.keys()
+RASTER_TYPES = {**{k: v for k, v in PREVIEW_TYPES.items() if k != "pdf"},
+                "bmp": "image/bmp", "tif": "image/tiff", "tiff": "image/tiff"}
 
 
 def source_format(data, name, media_type):
@@ -99,6 +104,74 @@ def _ocr_pdf_pages(reader, indices, store, ocr, companion):
     return {page: "\n".join(rows) for page, rows in parts.items() if all(row.strip() for row in rows)}
 
 
+def _image_parse(text):
+    result = parse_text(text)
+    if result.role not in ("invoice", "itinerary"):
+        screenshot = parse_screenshot(text)
+        if screenshot.status in ("parsed", "limited"):
+            result = screenshot
+    return result
+
+
+def _direction_score(text, result, *, candidate=False):
+    if result.status != "parsed" or result.role == "other":
+        return 0
+    # WinRT often emits a separate bounding box per Han character. Compare the same
+    # normalized lines used by the receipt parser, preserving line boundaries.
+    text = "\n".join(_lines(text))
+    labels = set(re.findall(r"支付|付款|实付|扣款|账单|交易|订单|商品|金额|发票|行程|合计|日期|商户|"
+                            r"\b(?:paid|total|invoice|order|date|merchant)\b", text.lower()))
+    if not labels:
+        return 0
+    fields = sum(bool(v) for v in (result.event_date, result.order_no, result.invoice, result.item_title))
+    amount = result.paid_amount_cents if result.role == "payment" else result.amount_cents
+    if (amount is None or candidate) and not fields:
+        return 0
+    if candidate and amount is None and fields < 2:
+        return 0
+    # Evidence from independent labels and fields outweighs isolated digits or accidental glyphs.
+    readable = len(re.findall(r"[\u3400-\u9fffA-Za-z]", text)) / max(1, len(text.strip()))
+    return min(4, len(labels)) + 2 * min(fields, 3) + 3 * (amount is not None) + int(readable >= .25)
+
+
+def _inspect_raster(ocr, path, info, state, collect):
+    oriented = getattr(ocr, "oriented_layout", None)
+    read = getattr(ocr, "recognize_layout", ocr.recognize)
+    def full(angle):
+        return oriented(path, info.exif, angle) if oriented else read(path)
+
+    rotation = state.rotation
+    text = full(rotation)
+    result = _image_parse(text)
+    baseline = _direction_score(text, result)
+    probe = getattr(ocr, "probe_orientations", None)
+    clear_payment = result.role == "payment" and result.status == "parsed" and result.paid_amount_cents is not None
+    if (probe and oriented and state.rotation_source == "auto" and not rotation and not info.reason
+            and baseline < 7 and not clear_payment
+            and not any(f.get("field") == "payment_exception" for f in result.extracted_facts)):
+        try:
+            scores = sorted(((_direction_score(t, _image_parse(t), candidate=True), a)
+                             for a, t in probe(path, info.exif).items()), reverse=True)
+            if len(scores) == 3 and scores[0][0] >= max(7, baseline + 2, scores[1][0] + 2):
+                angle = scores[0][1]
+                candidate = full(angle)
+                parsed = _image_parse(candidate)
+                if _direction_score(candidate, parsed, candidate=True) >= max(7, baseline + 2, scores[1][0] + 2):
+                    text, result, rotation = candidate, parsed, angle
+        except RuntimeError:
+            pass  # Keep the original read when optional probes exceed native limits.
+    if collect:
+        collect(text)
+    reread = getattr(ocr, "payment_rereads", None)
+    if reread and missing_debit(result):
+        try:
+            reads = reread(path, info.exif, rotation) if oriented else reread(path)
+            result = reconcile_debit_reads(result, (parse_screenshot(t) for t in reads))
+        except RuntimeError:
+            pass
+    return result.model_copy(update={"rotation": rotation})
+
+
 def inspect_source(
     data: bytes,
     name: str,
@@ -109,6 +182,7 @@ def inspect_source(
     *,
     ocr_image_path: Path | None = None,
     collect_ocr=None,
+    orientation=None,
 ) -> SourceFile:
     name = PureWindowsPath(name).name or "未命名"
     if fmt == "pdf":
@@ -123,29 +197,30 @@ def inspect_source(
     elif fmt in PARSERS:
         result = PARSERS[fmt](data)
     elif ocr_image_path is not None or fmt in OCR_FORMATS:
+        state = orientation or ParseResult()
+        info = image_info(data)
         def inspect_image(path):
-            recognize = getattr(ocr, "recognize_layout", ocr.recognize)
-            text = recognize(path)
-            if collect_ocr:
-                collect_ocr(text)
-            result = parse_text(text)
-            if result.role not in ("invoice", "itinerary"):
-                screenshot = parse_screenshot(text)
-                if screenshot.status in ("parsed", "limited"):
-                    result = screenshot
-            reread = getattr(ocr, "payment_rereads", None)
-            if reread and missing_debit(result):
-                try:
-                    result = reconcile_debit_reads(result, (parse_screenshot(t) for t in reread(path)))
-                except RuntimeError:
-                    pass  # Native-size evidence is still available when a resized read is unsupported.
-            return result
+            if info.needs_upright(state.rotation) and not hasattr(ocr, "oriented_layout"):
+                png = LocalOCR.encode_png(data, info.exif, state.rotation)
+                return _with_image(png, ".png", store, lambda p: _inspect_raster(ocr, p, info, state, collect_ocr))
+            return _inspect_raster(ocr, path, info, state, collect_ocr)
         try:
-            target = ocr_image_path or store.path(store.originals, digest)
-            result = (inspect_image(target) if ocr_image_path or target.exists()
-                      else _with_image(data, "." + fmt, store, inspect_image))
-        except RuntimeError as exc:
-            result = ParseResult(ocr_error=str(exc))
+            if info.reason == MULTIFRAME:
+                raise RuntimeError(info.reason)
+            if ocr_image_path is not None and (fmt not in RASTER_TYPES or not info.mime):
+                # A companion may supply text for a HEIF; it cannot establish the original's orientation.
+                companion_info = image_info(ocr_image_path.read_bytes())
+                if companion_info.reason == MULTIFRAME:
+                    raise RuntimeError(companion_info.reason)
+                fixed = state.model_copy(update={"rotation_source": "manual"})
+                result = _inspect_raster(ocr, ocr_image_path, companion_info, fixed, collect_ocr)
+            else:
+                target = store.path(store.originals, digest)
+                result = (inspect_image(target) if target.exists() else _with_image(data, "." + fmt, store, inspect_image))
+        except (RuntimeError, ValueError) as exc:
+            result = ParseResult(ocr_error=str(exc), rotation=state.rotation)
+        result = result.model_copy(update={"rotation_source": state.rotation_source,
+                                          "rotation_version": state.rotation_version})
         result = _apply_filename_role_hint(result, name)
     elif fmt in HEIF_FORMATS:
         result = _apply_filename_role_hint(ParseResult(), name)
@@ -172,13 +247,34 @@ def vision_allowed(local, previous, config):
     return all(allowed.get(role, False) for role in roles) if roles else all(allowed.values())
 
 
-def enhance_image(local, previous, data, companion, config, send):
+def enhance_image(local, previous, data, companion, config, send, read_upright=None):
     if not vision_allowed(local, previous, config):
         return local
     if not (is_heif_container(data) or (preview_type(data) or "").startswith("image/")
             or data.startswith((b"BM", b"II*\x00", b"MM\x00*"))):
         return local
-    image = companion.read_bytes() if companion else data
+    info = image_info(data)
+    if info.reason == MULTIFRAME:
+        return local
+    if local.rotation or info.needs_upright(0) or info.mime in ("image/bmp", "image/tiff"):
+        if info.reason or read_upright is None:
+            return local
+        try:
+            image, _ = read_upright(data, local.sha256, info.exif, local.rotation)
+        except (OSError, ValueError) as exc:
+            return local.model_copy(update={"llm_error": str(exc)})
+    else:
+        image = data
+        if companion and is_heif_container(data):
+            image = companion.read_bytes()
+            companion_info = image_info(image)
+            if companion_info.reason:
+                return local
+            if companion_info.needs_upright(0):
+                try:
+                    image = LocalOCR.encode_png(image, companion_info.exif, 0)
+                except ValueError as exc:
+                    return local.model_copy(update={"llm_error": str(exc)})
     mime = preview_type(image)
     if not mime or not mime.startswith("image/"):
         return local
@@ -192,7 +288,8 @@ def enhance_image(local, previous, data, companion, config, send):
                 or (local.event_date and result.event_date and result.event_date != local.event_date)):
             raise llm_vision.VisionError("大模型结果与本地材料不一致，请人工核对")
         # Keep nested InvoiceRecord typed when copying into the stored model.
-        updates = {name: getattr(result, name) for name in result.model_fields_set if name != "provider"}
+        updates = {name: getattr(result, name) for name in result.model_fields_set
+                   if name not in {"provider", "rotation", "rotation_source", "rotation_version"}}
         if local.role != "other" and not local.role_review_required:
             updates = {name: value for name, value in updates.items()
                        if name in ("amount_cents", "event_date", "invoice", "item_title")

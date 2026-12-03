@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
-import { expensePath, mutate, type SyncState, ApiError, authorizeLink, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, type BundleSuggestion, type Expense, type SourceFile } from './api'
+import { expensePath, progressRequest, mutate, type SyncState, ApiError, authorizeLink, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, type BundleSuggestion, type Expense, type SourceFile } from './api'
 import { Inbox, type PollReader } from './Inbox'
 import { useWorkspaceLayout } from './useWorkspaceLayout'
 import { Board, Summary } from './Board'
@@ -38,6 +38,8 @@ function App() {
   const loaded = connection === 'online'
   const [loadError, setLoadError] = useState('')
   const [toast,setToast] = useState('')
+  const [exported,setExported] = useState<Expense[]>([])
+  const [marking,setMarking] = useState(false)
   const [savedPath,setSavedPath] = useState('')
   const [command,setCommand] = useState(false)
   const [focus,setFocus] = useState<string|null>(null)
@@ -248,7 +250,7 @@ function App() {
   }, [])
   const notify = useCallback((message: string) => {
     clearTimeout(timeout.current)
-    setToast(message); setSavedPath('')
+    setToast(message); setSavedPath(''); setExported([])
     timeout.current = window.setTimeout(() => setToast(''), 5500)
   }, [])
   useEffect(() => {
@@ -299,13 +301,24 @@ function App() {
   async function doExport(ids:string[]) {
     if(exporting.current)return
     exporting.current=true
+    setToast('');setExported([])
+    const snapshot=items.filter(i=>ids.includes(i.id) && i.progress==='unsubmitted' && !i.sealed)
     let destination=''
     try {
       if(await exportSelected(ids,path=>{destination=path})) {
         notify(isDesktop()?'报销材料已保存':'已开始下载报销材料')
         setSavedPath(destination)
+        setExported(snapshot)
+        if (snapshot.length) clearTimeout(timeout.current)
       }
     }catch(e){notify(errorText(e))}finally{exporting.current=false}
+  }
+  async function markExported() {
+    if (marking || !exported.length) return
+    setMarking(true)
+    try { await progressRequest('submitted',exported); notify('已标记 '+exported.length+' 笔为已提交') }
+    catch(e) { notify(errorText(e)) }
+    finally { await refresh();setMarking(false) }
   }
   const selectedIds = selected.filter(id => items.some(expense => expense.id === id))
   const exportIds = loaded && board ? selectedIds : loaded && detail && item ? [item.id] : []
@@ -341,7 +354,7 @@ function App() {
     window.addEventListener('keydown',shortcut);window.addEventListener('contextmenu',context)
     return ()=>{window.removeEventListener('keydown',shortcut);window.removeEventListener('contextmenu',context)}
   })
-  const review = <ReviewPane titleJobs={titleJobs} onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setForm(item)} manage={()=>{
+  const review = <ReviewPane items={items} titleJobs={titleJobs} onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setForm(item)} manage={()=>{
     if (!item) return
     if (detail) document.getElementById('linked-materials')?.scrollIntoView({block:'start'})
     else location.hash='expense/'+item.id
@@ -365,7 +378,7 @@ function App() {
         inbox ? <Inbox reader={inboxReader}/> : detail ? item ? <div className="detail-workbench"><div className="detail-main"><ExpenseDetail items={items} recognizing={recognizing} onDelete={askDelete} key={item.id} item={item} files={files} refresh={refresh} notify={notify} edit={()=>setForm(item)} onExport={doExport}/></div>{review}</div> :
           <div className="card empty-state"><h2>找不到此报销事项</h2><a className="text-button" href="#board">返回报销单</a></div> :
           <>{board && <Summary items={items}/>}
-            <ImportPanel files={files} refresh={refresh} batch={batch} pick={()=>void chooseFiles()}/>
+            <ImportPanel items={items} files={files} refresh={refresh} batch={batch} pick={()=>void chooseFiles()}/>
             {library ? <Library titleJobs={titleJobs} recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget}/> :
               <Board review={wide && review} suggestions={suggestions} refresh={refresh} items={items} files={files} notify={notify}
                 ids={selectedIds} setSelected={setSelected} inspect={wide?setFocus:undefined} current={item?.id} onCurrent={setFocus} onExport={doExport}/>}</>}
@@ -377,7 +390,7 @@ function App() {
     {command && <CommandPanel items={items} files={files} actions={commands} close={()=>setCommand(false)}/>}
     {form && <ExpenseForm item={form === 'new' ? undefined : form} close={() => setForm(null)}
       saved={async () => { await refresh(); notify(form === 'new' ? '已新建报销事项' : '已保存报销事项') }} />}
-    {toast && <div className="toast" role="status"><Icon name="circleCheck" size={17} />{toast}{savedPath && <button className="reveal" onClick={()=>void revealPathInExplorer(savedPath).catch(e=>notify(errorText(e)))}>打开所在目录</button>}<button className="icon-button" onClick={() => setToast('')} aria-label="关闭提示"><Icon name="close" size={14} /></button></div>}
+    {toast && <div className="toast" role="status"><Icon name="circleCheck" size={17} />{toast}{exported.length>0 && <button className="reveal" disabled={marking} onClick={()=>void markExported()}>标记为已提交（{exported.length} 笔）</button>}{savedPath && <button className="reveal" onClick={()=>void revealPathInExplorer(savedPath).catch(e=>notify(errorText(e)))}>打开所在目录</button>}<button className="icon-button" onClick={() => setToast('')} aria-label="关闭提示"><Icon name="close" size={14} /></button></div>}
     {deletion && <Modal title="删除报销事项" busy={deleteBusy} onClose={()=>setDeletion(null)}>
       <p className="modal-copy">确定删除「{deletion.title}」及其材料关联？已导入的原件仍可在材料库查看。</p>
       {deleteError && <p className="error inset" role="alert">{deleteError}</p>}

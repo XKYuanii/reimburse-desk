@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ImportPanel, InvoiceReview, Library, ProductNameAction, uploadClipboardFiles, type useImport } from '../src/materials'
+import { byProgress, readyForSubmission, Summary } from '../src/Board'
+import { ReviewPane } from '../src/components/ReviewPane'
 import { friendlyMessage, readRoute, type Expense, type JobStatus, type SourceFile } from '../src/api'
 import { CaptureView } from '../src/CaptureView'
 import { expensePatch } from '../src/ExpenseForm'
@@ -68,7 +70,7 @@ test('only eligible legacy materials offer title-only recognition', () => {
   for (const title of ['资料夹（加厚）', '六角扳手']) assert.equal(showsAction(title), false)
   assert.equal(showsAction(null, {status: 'unrecognized'}), false)
   assert.equal(showsAction(null, {manually_verified: true}), false)
-  assert.equal(showsAction(null, {}, true), false)
+  assert.equal(showsAction(null, {}, true), true)
 })
 
 test('legacy HEIC and HEIF links open the PNG upload for the matching original', t => {
@@ -112,4 +114,31 @@ test('the materials panel offers retry only after recognition finishes without a
     assert.doesNotMatch(materialReceipt('running', status), /重新识别/)
   }
   assert.doesNotMatch(materialReceipt('done', 'parsed'), /未识别出有效信息|重新识别/)
+})
+
+test('progress, readiness and frozen amounts are independent', () => {
+  const base={attachments:[],progress:'unsubmitted',status:{light:'green'},confirmed_amount_cents:100} as unknown as Expense
+  const rows=[base,{...base,legacy_sealed:true,sealed:true},{...base,progress:'submitted',sealed:true,submitted_amount_cents:250},
+    {...base,progress:'reimbursed',sealed:true,submitted_amount_cents:null},{...base,status:{light:'red'}}] as Expense[]
+  assert.deepEqual(byProgress(rows,'submitted'),[rows[2]])
+  assert.deepEqual(byProgress(rows,'legacy'),[rows[1]])
+  assert.deepEqual(readyForSubmission(rows),[base])
+  const html=renderToStaticMarkup(<Summary items={rows}/>)
+  assert.match(html,/5\.50/);assert.match(html,/已知申报额 ¥2\.50/)
+})
+test('shared protected materials keep preview and disable editing', () => {
+  const f={sha256:'x',original_name:'scan.png',role:'invoice',format:'png',status:'parsed'} as SourceFile
+  const owners=['unsubmitted','submitted'].map((progress,i)=>({id:String(i),title:'事项'+i,progress,sealed:!!i,attachments:[{sha256:'x'}]})) as Expense[]
+  const html=renderToStaticMarkup(<Library items={owners} files={[f]} titleJobs={idleTitles} refresh={async()=>{}} onDeleted={()=>{}}/>)
+  assert.match(html,/关联 2 项/);assert.match(html,/事项1 · 已提交/)
+  assert.match(html,/查看原件[\s\S]+<fieldset[^>]+disabled=""[\s\S]+核定发票[\s\S]+删除<\/button><\/fieldset>/)
+})
+test('review slots use semantic role and category order', () => {
+  for(const category of ['general','transport'] as const) {
+    const item={category,progress:'unsubmitted',attachments:[],status:{light:'red'}} as unknown as Expense
+    const html=renderToStaticMarkup(<ReviewPane items={[item]} item={item} files={[]} detail titleJobs={idleTitles}
+      onDelete={()=>{}} manage={()=>{}} edit={()=>{}} refresh={async()=>{}}/>)
+    assert.deepEqual([...html.matchAll(/data-role="(\w+)"/g)].map(m=>m[1]),category==='general'?['payment','detail','invoice']:['invoice','itinerary','payment'])
+    assert.ok(!html.includes('更改报销进度'))
+  }
 })

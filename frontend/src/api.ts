@@ -60,7 +60,19 @@ export interface CaptureReceipt {
   file_reused: boolean
 }
 
-export interface SourceFile {
+export interface Orientation {
+  rotation: 0 | 90 | 180 | 270
+  rotation_version: number
+  rotation_source: 'manual' | 'auto'
+  locked: boolean
+  supports_rotation: boolean
+  rotation_reason: string | null
+  needs_upright_copy: boolean
+  has_upright_copy: boolean
+  copy_hash: string | null
+}
+export const canPreview = (file: SourceFile) => /^(pdf|png|jpe?g|gif|webp|bmp|tiff?)$/i.test(file.format)
+export interface SourceFile extends Pick<Orientation, 'rotation' | 'rotation_version' | 'rotation_source'> {
   sha256: string
   original_name: string
   format: string
@@ -112,7 +124,31 @@ export interface BundleSuggestion {
   id: string; kind: 'bind' | 'combine'; left: Transaction; right: Transaction
   left_transactions: Transaction[]; right_transactions: Transaction[]
 }
+export type PayoutScope = 'submitted' | 'unreimbursed' | 'selected'
+export interface PayoutItem {
+  id:string; title:string; expense_date:string|null; progress:Progress; amount_cents:number|null
+  state_version:number; amount_version:number
+}
+export interface PayoutPreview {
+  scope:PayoutScope; fallback:boolean; total_cents:number; skipped_count:number; premise:string
+  candidates:PayoutItem[]; skipped:(PayoutItem & {reason:string})[]
+  result:{
+    kind:'empty'|'exact'|'approximate'|'above_maximum'|'below_minimum'|'incomplete'
+    plans:{matched_ids:string[];amount_cents:number;difference_cents:number}[]
+    has_more:boolean;truncated:boolean; certain_paid:string[];certain_unpaid:string[];uncertain:string[]
+    zero_ids:string[];minimum_cents:number;maximum_cents:number
+  }
+}
+export const progressNames = {unsubmitted: '未提交', submitted: '已提交', reimbursed: '已报销'} as const
+export type Progress = keyof typeof progressNames
 export interface Expense extends ExpenseFields {
+  progress: Progress
+  legacy_sealed: boolean
+  submitted_amount_cents: number | null
+  submitted_at: string | null
+  reimbursed_at: string | null
+  state_version: number
+  amount_version: number
   transactions: Transaction[]
   excel_project?: string
   sealed: boolean
@@ -131,7 +167,19 @@ export interface Expense extends ExpenseFields {
   attachments: Attachment[]
 }
 
+export function confirmedClaim(item: Expense) {
+  return item.progress === 'unsubmitted' ? item.confirmed_amount_cents : item.submitted_amount_cents
+}
+export function displayClaim(item: Expense) {
+  return item.progress === 'unsubmitted' && item.amount_source !== 'pending' ? item.claim_amount_cents : confirmedClaim(item)
+}
+export function progressRequest(target: Progress, items: Expense[]) {
+  return mutate('/expenses/progress','POST',{target_progress:target, items:items.map(i => ({
+    id:i.id, expected_progress:i.progress, expected_state_version:i.state_version, expected_amount_version:i.amount_version,
+  }))})
+}
 export function amountLabel(item: Expense) {
+  if (item.progress === 'submitted' || item.progress === 'reimbursed') return item.submitted_amount_cents === null ? '提交时金额待核对' : ''
   if (item.confirmed_amount_cents === null) return item.payment_state === 'missing' ? '待支付确认 · 缺支付记录' : '待核对实付'
   if (item.amount_locked) return '已人工核对锁定'
   return { estimated: '暂估（待支付确认）', pending: '待确认实付', manual: '', payment: '支付记录实付' }[item.amount_source]

@@ -25,6 +25,7 @@
     "allow-read-selected-file",
     "allow-save-export-file",
     "allow-open-original-file",
+    "allow-open-upright-file",
     "allow-open-derived-copy",
     "allow-get-export-dir",
     "allow-pick-export-dir",

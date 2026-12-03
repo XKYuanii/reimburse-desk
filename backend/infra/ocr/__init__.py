@@ -18,14 +18,39 @@ class LocalOCR:
     def recognize_layout(self, path: Path) -> str:
         return self._rows(self._run(["-ImagePath", str(path.resolve()), "-Layout"]))
 
-    def payment_rereads(self, path: Path):
+    def oriented_layout(self, path, exif, rotation):
+        return self._rows(self._run(["-ImagePath", str(path.resolve()), "-Layout",
+                                     "-Exif", str(exif), "-Rotation", str(rotation)]))
+
+    def probe_orientations(self, path, exif):
+        output = self._run(["-ImagePath", str(path.resolve()), "-Layout", "-Probe", "-Exif", str(exif)])
+        blocks = {}
+        for line in output.splitlines():
+            if line.startswith("ANGLE "):
+                angle = int(line[6:])
+                blocks[angle] = []
+            else:
+                blocks[angle].append(line)
+        return {angle: self._rows("\n".join(lines)) for angle, lines in blocks.items()}
+
+    def payment_rereads(self, path: Path, exif=0, rotation=0):
         for scale in (55, 75, 125):
             yield self._rows(self._run(["-ImagePath", str(path.resolve()), "-Layout",
-                                        "-ScalePercent", str(scale)]))
+                                        "-ScalePercent", str(scale), "-Exif", str(exif), "-Rotation", str(rotation)]))
 
     def recognize_bytes(self, data: bytes) -> str:
         """Use the same layout pipeline without staging an image on disk."""
         return self._rows(self._run(["-FromStdin", "-Layout"], data))
+
+    @staticmethod
+    def encode_png(data: bytes, exif: int, rotation: int) -> bytes:
+        try:
+            png = LocalOCR.run_bytes(["-FromStdin", "-EncodePng", "-Exif", str(exif), "-Rotation", str(rotation)], data)
+        except RuntimeError as exc:
+            raise ValueError(f"无法生成回正副本：{exc}") from exc
+        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("无法生成回正 PNG")
+        return png
 
     @staticmethod
     def _rows(output: str) -> str:
@@ -73,6 +98,10 @@ class LocalOCR:
 
     @staticmethod
     def _run(arguments: list[str], data: bytes | None = None) -> str:
+        return LocalOCR.run_bytes(arguments, data).decode("utf-8-sig", errors="replace").strip()
+
+    @staticmethod
+    def run_bytes(arguments: list[str], data: bytes | None = None) -> bytes:
         if os.name != "nt":
             raise RuntimeError("当前系统没有配置 OCR 服务")
         script = Path(__file__).with_name("recognize.ps1")
@@ -92,6 +121,8 @@ class LocalOCR:
             raise RuntimeError("Windows OCR 图片或词框数量超限")
         if result.returncode == 3:
             raise RuntimeError("Windows OCR 图片解码失败，请检查原图或补传 PNG")
+        if result.returncode == 5:
+            raise RuntimeError("多页图片或动图仅保留完整原件")
         if result.returncode:
             raise RuntimeError(f"Windows OCR 识别失败（退出码 {result.returncode}）")
-        return result.stdout.decode("utf-8-sig", errors="replace").strip()
+        return result.stdout

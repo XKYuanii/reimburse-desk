@@ -62,6 +62,8 @@ export const openDataDir = () => command('open_data_dir', undefined)
 export const revealPathInExplorer = (path: string) => command('reveal_path_in_explorer', undefined, { path })
 export const getAutostart = () => command('get_autostart', false)
 export const setAutostart = (enabled: boolean) => command('set_autostart', undefined, { enabled })
+export const openUprightFile = (digest: string, copyHash: string, rotationVersion: number) =>
+  command<void>('open_upright_file', undefined, {digest, copyHash, rotationVersion})
 export const openOriginalFile = (digest: string) => command<void>('open_original_file', undefined, { digest })
 export const openDerivedCopy = (expenseId: string, digest: string, copyHash: string) =>
   command<void>('open_derived_copy', undefined, { expenseId, digest, copyHash })

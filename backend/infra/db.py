@@ -6,7 +6,7 @@ from pathlib import Path
 from backend.core.bundler import draft_title
 from backend.core.models import ExpenseItem, SourceFile
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 _TEXT_LLM_CACHE = """
 CREATE TABLE IF NOT EXISTS text_llm_cache (
     text_sha256 TEXT NOT NULL, prompt_version TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL,
@@ -39,6 +39,13 @@ CREATE TABLE IF NOT EXISTS attachments (
     PRIMARY KEY(expense_id, sha256)
 );
 CREATE TABLE IF NOT EXISTS retired_copies (digest TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS payout_reconciliations (
+    idempotency_key TEXT PRIMARY KEY NOT NULL,
+    received_amount_cents INTEGER NOT NULL CHECK(received_amount_cents BETWEEN 0 AND 999999999999),
+    matched_items_json TEXT NOT NULL,
+    difference_cents INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TRIGGER IF NOT EXISTS retire_replaced_copy AFTER UPDATE OF copy_hash ON attachments
 WHEN OLD.copy_hash IS NOT NULL AND OLD.copy_hash IS NOT NEW.copy_hash BEGIN
     INSERT OR IGNORE INTO retired_copies VALUES (OLD.copy_hash);
@@ -103,6 +110,7 @@ CREATE TABLE IF NOT EXISTS recognition_jobs (
     text_role_check INTEGER NOT NULL DEFAULT 0,
     title_only INTEGER NOT NULL DEFAULT 0,
     local_repair INTEGER NOT NULL DEFAULT 0,
+    orientation_version INTEGER,
     status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'done', 'failed')),
     attempts INTEGER NOT NULL DEFAULT 0,
     error TEXT,
@@ -145,14 +153,24 @@ class Database:
                     db.execute("""INSERT INTO browser_tokens SELECT browser_hash, device_id
                                   FROM device_pairing WHERE browser_hash IS NOT NULL""")
                     db.execute("DROP TABLE device_pairing")
-                expense_columns = {r[1] for r in db.execute("PRAGMA table_info(expenses)")}
+                # table_xinfo includes the generated effective lock on subsequent starts.
+                expense_columns = {r[1] for r in db.execute("PRAGMA table_xinfo(expenses)")}
+                if "sealed" in expense_columns and "legacy_sealed" not in expense_columns:
+                    db.execute("ALTER TABLE expenses RENAME COLUMN sealed TO legacy_sealed")
+                    expense_columns.remove("sealed")
+                    expense_columns.add("legacy_sealed")
                 if "amount_source" not in expense_columns:
                     db.execute("ALTER TABLE expenses ADD COLUMN amount_source TEXT NOT NULL DEFAULT 'manual'")
                 if "auto_created" not in expense_columns:
                     db.execute("ALTER TABLE expenses ADD COLUMN auto_created INTEGER NOT NULL DEFAULT 0")
                 for column, definition in (
                     ("title_locked", "INTEGER NOT NULL DEFAULT 0"), ("category_locked", "INTEGER NOT NULL DEFAULT 0"),
-                    ("reason_locked", "INTEGER NOT NULL DEFAULT 0"), ("sealed", "INTEGER NOT NULL DEFAULT 0"),
+                    ("reason_locked", "INTEGER NOT NULL DEFAULT 0"), ("legacy_sealed", "INTEGER NOT NULL DEFAULT 0"),
+                    ("progress", "TEXT NOT NULL DEFAULT 'unsubmitted' CHECK(progress IN ('unsubmitted','submitted','reimbursed'))"),
+                    ("submitted_amount_cents", "INTEGER CHECK(submitted_amount_cents BETWEEN 0 AND 999999999999)"),
+                    ("submitted_at", "TEXT"), ("reimbursed_at", "TEXT"),
+                    ("state_version", "INTEGER NOT NULL DEFAULT 0"), ("amount_version", "INTEGER NOT NULL DEFAULT 0"),
+                    ("sealed", "INTEGER GENERATED ALWAYS AS (legacy_sealed OR progress != 'unsubmitted') VIRTUAL"),
                     ("amount_locked", "INTEGER NOT NULL DEFAULT 0"), ("lock_evidence", "TEXT NOT NULL DEFAULT ''"), ("manual_amount_cents", "INTEGER"),
                     ("confirmed_amount_cents", "INTEGER"), ("payment_state", "TEXT NOT NULL DEFAULT 'missing'"),
                     ("payment_warning", "TEXT NOT NULL DEFAULT ''"),
@@ -194,8 +212,18 @@ class Database:
                     db.execute("ALTER TABLE recognition_jobs ADD COLUMN title_only INTEGER NOT NULL DEFAULT 0")
                 if "local_repair" not in {r[1] for r in db.execute("PRAGMA table_info(recognition_jobs)")}:
                     db.execute("ALTER TABLE recognition_jobs ADD COLUMN local_repair INTEGER NOT NULL DEFAULT 0")
+                if "orientation_version" not in {r[1] for r in db.execute("PRAGMA table_info(recognition_jobs)")}:
+                    db.execute("ALTER TABLE recognition_jobs ADD COLUMN orientation_version INTEGER")
+                # Track actual amount changes from manual edits, OCR and global recalculation, including NULL transitions.
+                db.execute("""CREATE TRIGGER IF NOT EXISTS expense_amount_version AFTER UPDATE OF
+                           manual_amount_cents,claim_amount_cents,confirmed_amount_cents,submitted_amount_cents ON expenses
+                           WHEN OLD.manual_amount_cents IS NOT NEW.manual_amount_cents
+                             OR OLD.claim_amount_cents IS NOT NEW.claim_amount_cents
+                             OR OLD.confirmed_amount_cents IS NOT NEW.confirmed_amount_cents
+                             OR OLD.submitted_amount_cents IS NOT NEW.submitted_amount_cents
+                           BEGIN UPDATE expenses SET amount_version=amount_version+1 WHERE id=NEW.id; END""")
                 for table in ("sources", "recognition_jobs", "attachments", "expenses", "captures",
-                              "transactions", "bundle_rejections"):
+                              "transactions", "bundle_rejections", "payout_reconciliations"):
                     for event in ("INSERT", "UPDATE", "DELETE"):
                         db.execute(f"""CREATE TRIGGER IF NOT EXISTS revision_{table}_{event} AFTER {event} ON {table}
                                        BEGIN UPDATE workspace_revision SET revision=revision+1 WHERE id=1; END""")

@@ -24,6 +24,7 @@ fn main() {
         "read_selected_file",
         "save_export_file",
         "open_original_file",
+        "open_upright_file",
         "open_derived_copy",
         "get_export_dir",
         "pick_export_dir",

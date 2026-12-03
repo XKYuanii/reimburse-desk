@@ -1,0 +1,350 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+import struct
+import subprocess
+from threading import Event
+from zipfile import ZipFile
+import zlib
+
+import pytest
+from openpyxl import load_workbook
+
+from backend.core.models import AutoOrientation, InvoiceRecord, ManualOrientation
+from backend.core.orientation import MULTIFRAME, image_info
+from backend.infra.backup import create_backup, restore_backup
+from backend.infra.bundles import StateConflict
+from backend.infra.db import source
+from backend.infra.documents import inspect_source
+from backend.infra.filestore import FileStore
+from backend.infra.ocr import LocalOCR, llm_vision
+from backend.infra.service import Service
+from test_capture_api import long_png
+from test_progress import expected
+from test_v21b_bundling import payment
+from test_v22_text_llm import RECEIPT
+
+
+native = pytest.mark.skipif(os.name != "nt", reason="Windows 图像编解码器")
+ROWS = [[10, 20, 30], [40, 50, 60]]
+STRONG = payment(7000, "QA123456").decode()
+WINRT_ROWS = "付 款 成 功\n支 付 金 额 70.00\n支 付 时 间 2026-11-25\n商 户 订 单 号 QA 123456"
+
+
+def ifd(exif=1, next_page=0):
+    return b"II*\0" + struct.pack("<IHHHIII", 8, 1, 274, 3, 1, exif, next_page)
+
+
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+def png(rows=ROWS, exif=None, animated=False):
+    header = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 0, 0, 0, 0)
+    pixels = b"".join(b"\0" + bytes(row) for row in rows)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + (chunk(b"eXIf", ifd(exif)) if exif else b"")
+            + (chunk(b"acTL", struct.pack(">II", 2, 0)) if animated else b"")
+            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
+def tiff():
+    # One uncompressed grayscale strip. A second IFD would represent a second document page.
+    fields = [(256, 4, 3), (257, 4, 2), (258, 3, 8), (259, 3, 1), (262, 3, 1),
+              (273, 4, 8 + 2 + 9 * 12 + 4), (277, 3, 1), (278, 4, 2), (279, 4, 6)]
+    return (b"II*\0\x08\0\0\0" + struct.pack("<H", len(fields))
+            + b"".join(struct.pack("<HHII", tag, kind, 1, v) for tag, kind, v in fields)
+            + bytes(4) + bytes(ROWS[0] + ROWS[1]))
+
+
+def clockwise(rows):
+    return [list(column) for column in zip(*rows[::-1])]
+
+
+def native_png(data, exif=1, rotation=0):
+    return LocalOCR.run_bytes(["-FromStdin", "-EncodePng", "-Exif", str(exif), "-Rotation", str(rotation)], data)
+
+
+def test_container_metadata_and_multiframe_detection():
+    tag = b"Exif\0\0" + ifd(7)
+    jpeg = b"\xff\xd8\xff\xe1" + struct.pack(">H", 2 + len(tag)) + tag + b"\xff\xd9"
+    webp = b"RIFF" + bytes(4) + b"WEBPEXIF" + struct.pack("<I", len(tag)) + tag
+    assert [image_info(b).exif for b in (jpeg, webp, png(exif=7), ifd(7))] == [7] * 4
+    assert not image_info(tiff()).reason
+    frame = b"," + struct.pack("<HHHHB", 0, 0, 1, 1, 0) + b"\x02\x02\x44\x01\0"
+    gif = b"GIF89a\x01\0\x01\0\0\0\0"
+    assert not image_info(gif + frame + b";").reason
+    for data in (gif + frame * 2 + b";", ifd(1, 26), png(animated=True),
+                 b"RIFF" + bytes(4) + b"WEBPVP8X\x0a\0\0\0\x02" + bytes(9)):
+        assert image_info(data).reason == MULTIFRAME
+
+
+@native
+def test_all_exif_transforms_then_manual_clockwise_match_pixels():
+    transpose = [list(column) for column in zip(*ROWS)]
+    rotated = clockwise(ROWS)
+    expected = [ROWS, [r[::-1] for r in ROWS], [r[::-1] for r in ROWS[::-1]], ROWS[::-1],
+                transpose, rotated, [r[::-1] for r in transpose[::-1]], transpose[::-1]]
+    for tag, rows in enumerate(expected, 1):
+        # Encode both sides using the same native encoder so bytes compare every pixel and dimensions.
+        actual = native_png(png(exif=tag), image_info(png(exif=tag)).exif, 90)
+        assert actual == native_png(png(clockwise(rows))), tag
+        assert image_info(actual).exif == 1
+
+
+@native
+def test_probe_and_full_rotated_long_image_use_valid_bounds(tmp_path):
+    path = tmp_path / "long.png"
+    path.write_bytes(long_png())
+    ocr = LocalOCR()
+    assert set(ocr.probe_orientations(path, 1)) == {90, 180, 270}
+    for angle in (90, 270):
+        assert isinstance(ocr.oriented_layout(path, 1, angle), str)
+
+
+@native
+def test_native_chinese_receipt_without_exif_in_all_four_directions(tmp_path):
+    path = tmp_path / "sample.png"
+    render = """
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $langs = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]::AvailableRecognizerLanguages
+    if (!($langs | Where-Object { $_.LanguageTag -like 'zh-*' })) { exit 77 }
+    Add-Type -AssemblyName System.Drawing
+    $canvas = [Drawing.Bitmap]::new(1000,660)
+    $surface = [Drawing.Graphics]::FromImage($canvas)
+    $font = [Drawing.Font]::new('Microsoft YaHei',34)
+    try {
+        $surface.Clear([Drawing.Color]::White)
+        $y = 45
+        foreach ($line in '付款成功','支付金额 70.00','支付时间 2026-11-25','商户订单号 QA123456') {
+            $surface.DrawString($line, $font, [Drawing.Brushes]::Black, 40, $y)
+            $y += 118
+        }
+        $canvas.Save($env:OCR_TEST_IMAGE, [Drawing.Imaging.ImageFormat]::Png)
+    } finally { $font.Dispose(); $surface.Dispose(); $canvas.Dispose() }
+    """
+    created = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", render],
+                             env={**os.environ, "OCR_TEST_IMAGE": str(path)}, timeout=15)
+    if created.returncode == 77:
+        pytest.skip("需要 Windows 中文 OCR 语言包")
+    created.check_returncode()
+    service = Service(tmp_path, LocalOCR(), None)
+    service.initialize()
+    data = path.read_bytes()
+    for angle in (0, 90, 180, 270):
+        raw = native_png(data, rotation=angle) if angle else data
+        record, inserted = service.import_file(raw, "sample.png")
+        assert inserted and record.valid_paid_amount == 7000
+        assert (record.rotation, record.rotation_version) == ((360 - angle) % 360, int(bool(angle)))
+        assert service.store.original(record.sha256) == raw
+
+
+class AngleOCR:
+    def __init__(self, texts, probes=None):
+        self.texts = texts
+        self.probes = probes or {}
+        self.calls = []
+
+    def recognize(self, path):
+        raise AssertionError("expected oriented recognition")
+
+    def oriented_layout(self, path, exif, angle):
+        self.calls.append((exif, angle))
+        return self.texts.get(angle, "")
+
+    def probe_orientations(self, path, exif):
+        self.calls.append("probe")
+        return {angle: self.probes.get(angle, "") for angle in (90, 180, 270)}
+
+
+@pytest.mark.parametrize("texts,probes,angle,calls", [
+    ({0: STRONG}, {}, 0, [0]),
+    ({180: STRONG}, {180: STRONG}, 180, [0, "probe", 180]),
+    ({270: WINRT_ROWS}, {270: WINRT_ROWS}, 270, [0, "probe", 270]),
+    ({}, {90: STRONG, 270: STRONG}, 0, [0, "probe"]),
+    ({}, {90: STRONG}, 0, [0, "probe", 90]),  # field present in thumbnail only
+    ({}, {90: "70.00", 180: "invoice", 270: "付款成功\n支付金额 70.00"}, 0, [0, "probe"]),
+])
+def test_detection_publishes_only_trustworthy_final_text(tmp_path, texts, probes, angle, calls):
+    data = png(exif=6)
+    ocr = AngleOCR(texts, probes)
+    collected = []
+    record = inspect_source(data, "支付订单.png", sha256(data).hexdigest(), FileStore(tmp_path),
+                            ocr, "png", collect_ocr=collected.append)
+    assert record.rotation == angle
+    assert collected == [texts.get(angle, "")]
+    assert ocr.calls == [(6, a) if isinstance(a, int) else a for a in calls]
+
+
+@native
+def test_preview_export_backup_and_orientation_api(server, tmp_path):
+    raw = png()
+    with server(start_worker=False, ocr=AngleOCR({})) as api:
+        digest = api.add("原件.png", raw)
+        file = "/api/files/" + digest
+        def change(body, status=200):
+            response = api.request("PUT", file + "/orientation", body=body)
+            assert response.status == status, response.data
+            return response.json()
+
+        assert api.request("GET", file + "/preview").data == raw
+        status = api.request("GET", file + "/orientation").json()
+        assert status["supports_rotation"] and not status["has_upright_copy"] and status["rotation_version"] == 0
+        changed = change({"rotation": 90, "expected_rotation_version": 0})
+        assert changed["has_upright_copy"] and changed["rotation_source"] == "manual" and changed["rotation_version"] == 1
+        preview = api.request("GET", file + "/preview?rotation_version=1")
+        assert preview.status == 200 and preview.headers["content-type"] == "image/png"
+        assert preview.data == native_png(png(clockwise(ROWS)))
+        assert preview.headers["x-upright-sha256"] == changed["copy_hash"] == sha256(preview.data).hexdigest()
+        head = file + "/upright?rotation_version=1&copy_hash=" + changed["copy_hash"]
+        assert api.request("HEAD", head).status == 204
+        assert api.request("GET", file + "/original").data == raw
+        assert api.upload("再次上传.png", raw).json()["rotation_version"] == 1
+        change({"rotation": 180, "expected_rotation_version": 0}, 409)
+        change({"rotation": 1, "expected_rotation_version": 1}, 422)
+        change({"rotation": False, "expected_rotation_version": 1}, 422)
+        assert api.request("GET", file + "/preview?rotation_version=0").status == 409
+        owner = api.expense("纸张", 7000)
+        api.attach(owner, digest)
+        other = png([[90]])
+        api.attach(owner, api.add("普通.png", other))
+        assert api.request("PUT", owner + "/seal", body={"sealed": True}).status == 200
+        change({"mode": "auto", "expected_rotation_version": 1}, 409)
+        assert api.request("PUT", owner + "/seal", body={"sealed": False}).status == 200
+        item = api.request("GET", owner).json()
+        for target in ("submitted", "reimbursed"):
+            assert api.request("POST", "/api/expenses/progress", body={
+                "target_progress": target, "items": [expected(item)]}).status == 200
+            item = api.request("GET", owner).json()
+            change({"mode": "auto", "expected_rotation_version": 1}, 409)
+        with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
+            entries = {p: archive.read(p) for p in archive.namelist() if not p.endswith("/")}
+            assert len(entries) == 4
+            assert [v for p,v in entries.items() if p.endswith("（回正）.png")] == [preview.data]
+            assert [v for p,v in entries.items() if "/原始文件/" in p] == [raw]
+            assert other in entries.values()
+            assert load_workbook(BytesIO(entries["报销清单.xlsx"])).active.max_row == 3
+        scan = api.add("单页.tif", tiff())
+        scan_preview = api.request("GET", f"/api/files/{scan}/preview")
+        assert scan_preview.status == 200 and scan_preview.data == native_png(raw)
+        for name, data in (("多页.tif", ifd(1, 26)), ("动图.png", png(animated=True))):
+            other_file = "/api/files/" + api.add(name, data)
+            assert api.request("GET", other_file + "/orientation").json()["rotation_reason"] == MULTIFRAME
+            assert api.request("GET", other_file + "/original").data == data
+            assert api.request("PUT", other_file + "/orientation", body={
+                "rotation": 90, "expected_rotation_version": 0}).status == 422
+            reply = api.request("GET", other_file + "/preview")
+            assert (reply.status == 415 if name.endswith(".tif") else reply.data == data)
+
+    archive = create_backup(tmp_path / "data", tmp_path / "backup.zip")
+    with ZipFile(archive) as z:
+        assert not any("upright-cache" in p for p in z.namelist())
+    restored = tmp_path / "restored"
+    restore_backup(archive, restored)
+    service = Service(restored, AngleOCR({}), None)
+    service.initialize()
+    assert not service.orientation(digest)["has_upright_copy"]
+    with ZipFile(BytesIO(service.export())) as z:
+        assert z.read(next(p for p in z.namelist() if p.endswith("（回正）.png"))) == preview.data
+    assert service.orientation(digest)["copy_hash"] == changed["copy_hash"]
+    blobs, _ = service.store._upright_paths(digest, 1, 90)
+    service.store.path(blobs, changed["copy_hash"]).write_bytes(b"broken")
+    with pytest.raises(ValueError, match="SHA-256"):
+        service.export()
+    service.store.path(service.store.originals, digest).write_bytes(other)
+    with pytest.raises(ValueError, match="原件 SHA-256"):
+        service.export()
+
+
+def test_manual_rotation_cancels_inflight_vision_then_only_runs_local(tmp_path, monkeypatch):
+    ready, resume = Event(), Event()
+    ocr = AngleOCR({0: RECEIPT})
+    service = Service(tmp_path, ocr, None, llm_transport=lambda *_: pytest.fail("unexpected upload"))
+    service.initialize()
+    service.settings.update({"llm": {"enabled": True, "base_url": "https://vision.example.com", "model": "test",
+                                     "send_payment_images": True}})
+    receipt, _ = service.capture_file(png(), "receipt.png", "rotate-inflight", device_id=None)
+    digest = receipt.sha256
+    monkeypatch.setattr(service, "_check_image_codec", lambda _: None)
+    request = llm_vision.Request
+    def pause(*args, **kwargs):
+        prepared = request(*args, **kwargs)
+        ready.set()
+        assert resume.wait(8)
+        return prepared
+    monkeypatch.setattr(llm_vision, "Request", pause)
+    with ThreadPoolExecutor() as pool:
+        old = pool.submit(service.process_next_job)
+        try:
+            assert ready.wait(8)
+            service.set_orientation(digest, ManualOrientation(rotation=0, expected_rotation_version=0))
+        finally:
+            resume.set()
+        assert old.result(timeout=8)
+    with service.db.transaction() as db:
+        current = source(db, digest)
+        assert (current.role, current.rotation_source, current.rotation_version) == ("other", "manual", 1)
+        assert db.execute("SELECT count(*) FROM recognition_jobs WHERE status='queued'").fetchone()[0] == 1
+    invoice = InvoiceRecord(invoice_no="12345678901234567890", amount_cents=9876)
+    service.verify_invoice(digest, invoice)
+    ocr.calls.clear()
+    assert service.process_next_job() and not service.process_next_job()
+    with service.db.transaction() as db:
+        assert source(db, digest).invoice == invoice
+        assert source(db, digest).manually_verified and ocr.calls == [(1, 0)]
+
+
+@native
+def test_vision_receives_normalized_pixels_and_reset_auto_replaces_queued_job(tmp_path):
+    raw = png(exif=2)
+    captured = []
+    def send(request, timeout):
+        url = json.loads(request.data)["messages"][1]["content"][0]["image_url"]["url"]
+        captured.append(base64.b64decode(url.split(",", 1)[1]))
+        fields = {"role": "payment", "amount": "12.34", "invoice_no": None, "date": None}
+        return json.dumps({"choices": [{"message": {"content": json.dumps(fields)}}]}).encode()
+    ocr = AngleOCR({0: RECEIPT, 270: STRONG})
+    service = Service(tmp_path, ocr, None, llm_transport=send)
+    service.initialize()
+    service.settings.update({"llm": {"enabled": True, "base_url": "https://vision.example.com",
+                                     "model": "test", "send_payment_images": True}})
+    receipt, _ = service.capture_file(raw, "receipt.png", "vision", device_id=None)
+    digest = receipt.sha256
+    assert service.process_next_job()
+    assert captured == [native_png(png([r[::-1] for r in ROWS]))]
+    service.set_orientation(digest, ManualOrientation(rotation=180, expected_rotation_version=0))
+    assert service.process_next_job() and len(captured) == 1  # unreadable manual angle, vision consent enabled
+    manual = service.set_orientation(digest, ManualOrientation(rotation=90, expected_rotation_version=1))
+    ocr.probes = {270: STRONG}
+    service.set_orientation(digest, AutoOrientation(mode="auto", expected_rotation_version=2))
+    with pytest.raises(StateConflict):
+        service.check_upright(digest, manual["copy_hash"], manual["rotation_version"])
+    assert service.process_next_job() and not service.process_next_job()
+    with service.db.transaction() as db:
+        saved = source(db, digest)
+        assert (saved.rotation, saved.rotation_source, saved.rotation_version) == (270, "auto", 4)
+        assert saved.valid_paid_amount == 7000
+    assert len(captured) == 1 and service.store.original(digest) == raw
+
+
+def test_missing_codec_preserves_original_and_aborts_corrected_export(server, monkeypatch):
+    def missing(*args):
+        raise RuntimeError("图片解码失败")
+    monkeypatch.setattr(LocalOCR, "run_bytes", missing)
+    raw = png(exif=8)
+    with server(start_worker=False, ocr=AngleOCR({})) as api:
+        digest = api.add("收据.png", raw)
+        path = "/api/files/" + digest
+        owner = api.expense("收据", 100)
+        api.attach(owner, digest)
+        status = api.request("GET", path + "/orientation").json()
+        assert not status["supports_rotation"] and "解码失败" in status["rotation_reason"]
+        assert api.request("GET", path + "/preview").status == 415
+        assert api.request("GET", path + "/original").data == raw
+        result = api.request("GET", "/api/export")
+        assert result.status == 422 and "回正副本" in result.json()["detail"]
+        reply = api.request("PUT", path + "/orientation", body={"rotation": 90, "expected_rotation_version": 0})
+        assert reply.status == 422 and api.request("GET", path).json()["rotation_version"] == 0

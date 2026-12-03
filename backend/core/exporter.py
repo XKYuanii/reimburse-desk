@@ -13,6 +13,7 @@ from openpyxl.styles import Alignment
 from .bundler import draft_title
 from .matcher import content_hash
 from .models import ExpenseAttachment, ExpenseItem, Mode, SourceFile, yuan
+from .orientation import image_info
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,8 @@ def _row(sheet, values):
 
 
 def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes],
-               read_copy: Callable[[str], bytes], *, observations: Sequence[SourceFile] = ()) -> bytes:
+               read_copy: Callable[[str], bytes], *, observations: Sequence[SourceFile] = (),
+               read_upright=None) -> bytes:
     workbook = Workbook()
     expenses = workbook.active
     expenses.title = "报销事项"
@@ -149,7 +151,8 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
         for index, entry in enumerate(items, 1):
             item = entry.item
             title, display, transaction_names = project_expense(entry, index)
-            cents = item.confirmed_amount_cents
+            # A pending amount at submission is itself a snapshot, including on re-export.
+            cents = item.confirmed_amount_cents if item.progress == "unsubmitted" else item.submitted_amount_cents
             folder_amount = "待核对" if cents is None else yuan(cents).rstrip("0").rstrip(".") + "元"
             folder = _take_name("", _clean(title), "", " " + folder_amount, folders, 80)
             archive.writestr(folder + "/", b"")
@@ -183,7 +186,19 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
                 original = "（原件）" if src.role == "itinerary" else ""
                 filename = _take_name(prefix + role, description, review + original, ext, names, 96,
                                       reserve=2 if f.copy and src.role == "itinerary" else 0)
-                archive.writestr(folder + "/" + filename, _verified(read_original(src.sha256), src.sha256, "原件"))
+                raw = _verified(read_original(src.sha256), src.sha256, "原件")
+                info = image_info(raw)
+                if src.rotation or info.needs_upright(0):
+                    if info.reason or not read_upright:
+                        raise ValueError("无法生成回正副本：" + (info.reason or "缺少图像编码器"))
+                    png, sha = read_upright(raw, src.sha256, info.exif, src.rotation)
+                    if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise ValueError("回正副本不是有效的 PNG 图片")
+                    upright = _take_name(prefix + role, description, review + "（回正）", ".png", names, 96)
+                    archive.writestr(folder + "/" + upright, _verified(png, sha, "回正副本"))
+                    archive.writestr(folder + "/原始文件/" + filename, raw)
+                else:
+                    archive.writestr(folder + "/" + filename, raw)
                 if f.copy:
                     copy = _take_name(prefix + role, description, review + "（事由副本）", ".pdf", names, 96)
                     archive.writestr(folder + "/" + copy, _verified(read_copy(f.copy.sha256), f.copy.sha256, "行程单副本"))

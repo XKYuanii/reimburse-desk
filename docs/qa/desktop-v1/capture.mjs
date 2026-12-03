@@ -54,7 +54,8 @@ async function click(selector) {
 // independently of both the outer page and a separate clipped capture.
 async function captureFrame() {
   const rect=await evaluate(`(() => {
-    const pdf=document.querySelector('.inline-original iframe')
+    if (document.querySelector('dialog[open]')) return null
+    const pdf=document.querySelector('.evidence-slot[data-role=invoice] iframe')
     if (!pdf) return null
     const {x,y,width,height}=pdf.getBoundingClientRect()
     const body=pdf.closest('.review-body').getBoundingClientRect()
@@ -98,21 +99,35 @@ async function shot(filename,width,height) {
 // Generate synthetic originals. Only raster pixels and fixed sample text enter the temporary ledger.
 function receipt(kind,title,price,index) {
   const canvas=document.createElement('canvas')
-  canvas.width=600;canvas.height=400
+  canvas.width=600;canvas.height=kind==='invoice'?400:kind==='itinerary'?849:1266
   const ctx=canvas.getContext('2d')
   const invoice=kind==='invoice'
-  ctx.fillStyle=invoice?'#fff9f4':'#fafbf8';ctx.fillRect(0,0,600,400)
+  ctx.fillStyle=invoice?'#fff9f4':'#fafbf8';ctx.fillRect(0,0,600,canvas.height)
   const ink=invoice?'#985748':'#32624e'
   function label(text,x,y,px=20,color='#353b37',bold=false){
     ctx.fillStyle=color;ctx.font=(bold?'600 ':'')+px+'px "Microsoft YaHei UI",sans-serif';ctx.fillText(text,x,y)
   }
-  ctx.strokeStyle=ink;ctx.lineWidth=2;ctx.strokeRect(18,18,564,364)
-  label(invoice?'电子发票（示例）':kind==='payment'?'支付成功':'订单明细',42,72,34,ink,true)
+  ctx.strokeStyle=ink;ctx.lineWidth=2;ctx.strokeRect(18,18,564,canvas.height-36)
+  label(invoice?'电子发票（示例）':kind==='payment'?'支付成功':kind==='itinerary'?'交通行程单':'订单明细',42,72,34,ink,true)
   label('示例工作区  /  2026.12',42,109,17)
   ctx.fillStyle=ink;ctx.fillRect(42,132,516,2)
   label(title,42,185,27);label('¥ '+(price/100).toFixed(2),42,249,45,ink,true)
   label(invoice?'价税合计':'交易金额',42,286,19)
   label('校验样本  '+String(index).padStart(3,'0'),42,351,16)
+  if (!invoice) {
+    label(kind==='itinerary'?'行程日期':'交易时间',42,460,22,ink)
+    label('2026-11-25   10:35',42,510,24)
+    label(kind==='itinerary'?'出发地　示例车站':'交易状态　已完成',42,630,24)
+    label(kind==='itinerary'?'目的地　示例会场':'订单摘要　'+title,42,710,24)
+  }
+  if (kind==='detail' && index===1) {
+    // Phone upload used for the manual rotation check, photographed on its side.
+    const side=document.createElement('canvas')
+    side.width=canvas.height;side.height=canvas.width
+    const paint=side.getContext('2d')
+    paint.translate(0,side.height);paint.rotate(-Math.PI/2);paint.drawImage(canvas,0,0)
+    return side.toDataURL('image/jpeg',.90).split(',')[1]
+  }
   return canvas.toDataURL('image/jpeg',.90).split(',')[1]
 }
 const records=[['会议资料装订',12800],['市内调研交通费',8650],['档案收纳用品',24500],['实验耗材采购',48600],['项目文献印刷',16800]]
@@ -130,31 +145,32 @@ service = app.state.service
 service.initialize()
 service.lan_addresses = lambda: ['192.0.2.8']
 records = json.loads((root.parent / "records.json").read_text(encoding="utf8"))
-def pdf_image(image):
+def pdf_image(image, itinerary=False):
     pdf = PdfWriter()
-    page = pdf.add_blank_page(width=600, height=400)
+    w,h = (595,842) if itinerary else (600,400)
+    page = pdf.add_blank_page(width=w, height=h)
     picture = DecodedStreamObject()
     picture.set_data(image)
     for key, val in {"Type":"/XObject","Subtype":"/Image","ColorSpace":"/DeviceRGB","Filter":"/DCTDecode"}.items():
         picture[NameObject("/"+key)] = NameObject(val)
-    for key, val in {"BitsPerComponent":8,"Width":600,"Height":400}.items():
+    for key, val in {"BitsPerComponent":8,"Width":600,"Height":849 if itinerary else 400}.items():
         picture[NameObject("/"+key)] = NumberObject(val)
     page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"):DictionaryObject({NameObject("/Img"):pdf._add_object(picture)})})
     content=DecodedStreamObject()
-    content.set_data(b"q 600 0 0 400 0 0 cm /Img Do Q")
+    content.set_data(f"q {w} 0 0 {h} 0 0 cm /Img Do Q".encode())
     page[NameObject("/Contents")] = pdf._add_object(content)
     buf=io.BytesIO();pdf.write(buf);return buf.getvalue()
 def seed():
     for i, (title, cents) in enumerate(records):
-        day = f"2026-11-{24+max(0,i-1):02d}"
-        item = service.create(ExpenseFields(title=title,claim_amount_cents=cents,expense_date=day,reason="课题项目材料"))
-        roles = ["payment","detail","invoice"] if i % 2 == 0 else ["payment"]
+        day = f"2026-11-{24+(1 if i==3 else max(0,i-1)):02d}"
+        item = service.create(ExpenseFields(title=title,category='transport' if i==1 else 'general',claim_amount_cents=cents,expense_date=day,reason="课题项目材料"))
+        roles = ["payment","detail","invoice"] if i % 2 == 0 else (["invoice","itinerary"] if i==1 else ["payment"])
         for role in roles:
             image=(root.parent/f"{i}-{role}.jpg").read_bytes()
-            data=pdf_image(image) if role=="invoice" else image
-            ext="pdf" if role=="invoice" else "jpg"
+            data=pdf_image(image, role=="itinerary") if role in ("invoice","itinerary") else image
+            ext="pdf" if role in ("invoice","itinerary") else "jpg"
             digest=service.store.put(service.store.originals,data)
-            name={"payment":"支付回单","invoice":"电子发票","detail":"订单详情"}[role]
+            name={"payment":"支付回单","invoice":"电子发票","detail":"订单详情","itinerary":"行程单"}[role]
             record=SourceFile(sha256=digest,role=role,format=ext,original_name=f"{title}－{name}.{ext}",
                 item_title=title,merchant="示例采购服务",event_date=day,status="parsed",amount_cents=cents,
                 paid_amount_cents=cents if role=="payment" else None,
@@ -206,6 +222,12 @@ function installNative(info) {
       if(cmd==='get_export_dir')return window.qaExportDir ?? null
       if(cmd==='pick_export_dir')return window.qaExportDir='示例导出目录'
       if(cmd==='clear_export_dir'){window.qaExportDir=null;return}
+      if(cmd==='save_export_file'){
+        window.qaSaveCalls=(window.qaSaveCalls||0)+1
+        if(window.qaSaveFailure) throw Error('未能保存文件')
+        return window.qaSavePath ?? null
+      }
+      if(cmd==='open_upright_file'){window.qaUpright=args;return}
       if(cmd==='open_original_file'){window.qaOpened=args.digest;return}
       if(cmd==='plugin:window|is_visible')return true
       if(cmd==='get_desktop_runtime_info')return info
@@ -228,10 +250,10 @@ async function capture() {
     const handler=pending.get(r.id);if(!handler)return
     pending.delete(r.id);if(r.error)handler.reject(Error(r.error.message));else handler.resolve(r.result)
   }
-  await cdp('Page.enable');await cdp('Runtime.enable');await cdp('Log.enable')
+  await cdp('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:scratch});await cdp('Page.enable');await cdp('Runtime.enable');await cdp('Log.enable')
   await writeFile(join(scratch,'records.json'),JSON.stringify(records))
   for(const [index,[title,cents]] of records.entries()){
-    for(const role of ['payment','detail','invoice']){
+    for(const role of ['payment','detail','invoice','itinerary']){
       const data=await evaluate('('+receipt.toString()+')('+[role,title,cents,index].map(x=>JSON.stringify(x)).join(',')+')')
       await writeFile(join(scratch,index+'-'+role+'.jpg'),Buffer.from(data,'base64'))
     }
@@ -315,7 +337,7 @@ async function capture() {
     await change('[aria-label="搜索材料"]','无匹配材料')
     await wait('document.querySelector(".library-empty button")')
     await click('.library-empty button')
-    await wait('document.querySelectorAll(".library-row").length===11')
+    await wait('document.querySelectorAll(".library-row").length===12')
   }
   async function appearance() {
     await go('settings?tab=appearance','document.querySelector(".theme-fields:not([disabled]) .preset[aria-pressed=true]")')
@@ -327,8 +349,21 @@ async function capture() {
     const settings = 'document.querySelector(".theme-fields:not([disabled])")'
     const root = 'document.documentElement'
     const start = 'input[aria-label="开始时间"]', end = 'input[aria-label="结束时间"]'
-    const stored = condition => wait("fetch('/api/theme').then(r=>r.json()).then(t=>"+condition+")")
+    const stored = async condition => {
+      // Observe the completed PUT before opening the theme file again on Windows.
+      await wait("window.qaSavedThemes.some(t=>"+condition+")")
+      assert.ok(await evaluate("fetch('/api/theme').then(r=>r.json()).then(t=>"+condition+")"))
+    }
     await go('settings?tab=appearance',settings)
+    const observeWrites=()=>evaluate(`(() => {
+      const original=window.fetch;window.qaSavedThemes=[]
+      window.fetch=async(url,init)=>{
+        const r=await original(url,init)
+        if(init?.method==='PUT' && String(url).endsWith('/api/theme') && r.ok) window.qaSavedThemes.push(JSON.parse(init.body))
+        return r
+      }
+    })()`)
+    await observeWrites()
     assert.deepEqual(await evaluate('[...document.querySelectorAll(".appearance-toolbar button")].map(b=>b.textContent)'),['浅色','黑夜','跟随系统','定时'])
     assert.equal(await evaluate('document.querySelector(".appearance-toolbar button:nth-child(3)").title'),'跟随 Windows 的浅色或深色外观')
     await click('.appearance-toolbar button:last-child')
@@ -380,6 +415,7 @@ async function capture() {
     assert.equal(await evaluate('window.qaThemeWrites'),0)
     await evaluate("window.qaTime=[12,0,0,0];window.dispatchEvent(new Event('focus'))")
     await wait(root+'.dataset.mode==="light"')
+    await observeWrites()
     await click('[data-choice=warm-craft]')
     await shot('theme-settings.png',1240,800)
     await evaluate("window.dispatchEvent(new KeyboardEvent('keydown',{key:'D',ctrlKey:true,shiftKey:true,bubbles:true}))")
@@ -397,7 +433,7 @@ async function capture() {
     const snapshot=condition=>wait('fetch('+JSON.stringify(source)+').then(r=>r.json()).then(s=>'+condition+')')
     server.stdin.write('missing-title\n')
     await snapshot('s.file.item_title===null')
-    await go('materials','document.querySelector(".product-name-action") && document.querySelectorAll(".library-row").length===11')
+    await go('materials','document.querySelector(".product-name-action") && document.querySelectorAll(".library-row").length===12')
     for (const [width,height] of [[1240,800],[1024,768],[390,844]]) {
       await viewport(width,height,width===390)
       const rows=await evaluate(`[...document.querySelectorAll('.library-row')].map(row=>{
@@ -608,7 +644,7 @@ async function capture() {
   server.stdin.write('seed\n')
   await wait(`fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.length===${records.length})`)
   // The final original is attached after its expense is created.
-  await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length===11)")
+  await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length===12)")
   await wait("fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.at(-1)?.attachments.length===3)")
   if (appearanceMaterialsOnly || !focusedRun) {
     await checkScheduledAppearance()
@@ -618,7 +654,7 @@ async function capture() {
   if (emptyStatesOnly || inboxStatesOnly) {
     if (!inboxStatesOnly) {
       await appearance()
-      await go('materials','document.querySelectorAll(".library-row").length===11')
+      await go('materials','document.querySelectorAll(".library-row").length===12')
       await clearMaterialFilter()
     }
     await seedLongList()
@@ -647,26 +683,64 @@ async function capture() {
     await click('[aria-label="切换明暗"]')
     await wait('document.documentElement.dataset.mode==="light"')
   }
-  async function checkSlots() {
-    await wait('document.querySelector(".evidence-slot:last-child .inline-original img")?.naturalWidth > 0')
+  async function checkSlots(transport=false,detail=false) {
+    const roles=transport?['invoice','itinerary','payment']:['payment','detail','invoice']
+    await wait("document.querySelector('.evidence-slot:first-child')?.dataset.role==="+JSON.stringify(roles[0]))
+    await wait("document.querySelector('.evidence-slot[data-role=invoice] iframe')?.src.endsWith('&view=Fit')")
     const slots=await evaluate(`Array.from(document.querySelectorAll('.evidence-slot'),slot=>{
-      const {x,y,right,width}=slot.getBoundingClientRect()
-      return {x,y,right,width,title:slot.querySelector('b').textContent}
+      const {x,y,right}=slot.getBoundingClientRect()
+      const frame=slot.querySelector('.inline-original,.evidence-missing')
+      return {x,y,right,role:slot.dataset.role,height:frame.offsetHeight,missing:frame.matches('.evidence-missing')}
     })`)
-    assert.deepEqual(slots.map(slot=>slot.title),['支付记录','电子发票','订单详情'])
-    const [a,b,c]=slots
-    assert.ok(a.right<b.x && a.y===b.y && c.y>a.y && a.x===c.x && b.right===c.right)
-    console.log('review slots '+await evaluate('innerWidth')+'px: '+slots.map(slot=>slot.width+'px').join(' / ')+'; order image loaded')
+    assert.deepEqual(slots.map(s=>s.role),roles)
+    const [invoice,left,right]=transport?slots:[slots[2],slots[0],slots[1]]
+    assert.ok(left.right<right.x && left.y===right.y && left.x===invoice.x && right.right===invoice.right)
+    assert.ok(transport?invoice.y<left.y:invoice.y>left.y)
+    for(const s of slots)assert.equal(s.height,s.missing?64:detail && s.role==='invoice'?168:124)
+    if(transport)assert.ok(right.missing)
+    console.log('review slots '+await evaluate('innerWidth')+'px '+roles.join('/')+' heights='+slots.map(s=>s.height))
   }
-  await checkSlots()
+  async function invoiceFrame() {
+    await evaluate("document.querySelector('[data-role=invoice] iframe').closest('.inline-original').scrollIntoView({block:'center'})")
+    await afterLayout()
+    assert.ok(await evaluate(`(() => {
+      const f=document.querySelector('[data-role=invoice] iframe').getBoundingClientRect()
+      const b=document.querySelector('.review-body').getBoundingClientRect()
+      return f.top>=Math.max(0,b.top) && f.bottom<=Math.min(innerHeight,b.bottom)
+    })()`))
+    await captureFrame()
+  }
+  async function boardToolbar() {
+    assert.ok(await evaluate(`(() => {
+      const sel=document.querySelector('.review-bar select'), style=getComputedStyle(sel)
+      const ctx=document.createElement('canvas').getContext('2d');ctx.font=style.font
+      const available=sel.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)-20
+      const count=document.querySelector('.review-tools small').getBoundingClientRect()
+      return sel.options[0].text==='更改进度' && ctx.measureText('更改进度').width<=available &&
+        count.width>=ctx.measureText('3 份材料').width-2 && count.right<=sel.getBoundingClientRect().left
+    })()`),'progress label and count must fit')
+    assert.ok(await evaluate(`[...document.querySelectorAll('.board-list :is(.list-tools,.section-head,.table-foot)')].every(t=>
+      t.scrollWidth<=t.clientWidth && [...t.children].every(c=>!c.getClientRects().length ||
+        c.getBoundingClientRect().right<=t.getBoundingClientRect().right+1))`))
+  }
+  await checkSlots();await boardToolbar();await invoiceFrame()
+  await shot('board-invoice-1240.png',1240,800)
   await viewport(1024,768)
-  await checkSlots()
+  await checkSlots();await boardToolbar();await invoiceFrame()
+  await evaluate('document.querySelector(".review-body").scrollTop=0')
   await sidebarEdge('.board-list')
   await equalEdges('1024x768 board populated',boardCards)
   await shot('board-1024.png',1024,768)
   await viewport(1240,800)
+  await change('[aria-label="搜索事项"]',records[1][0])
+  await checkSlots(true);await invoiceFrame()
+  await evaluate('document.querySelector(".review-body").scrollTop=0');await afterLayout()
+  await shot('board-transport.png',1240,800)
+  await viewport(1024,768);await checkSlots(true);await boardToolbar()
+  await viewport(1240,800)
+  await change('[aria-label="搜索事项"]','')
   if (layoutOnly) {
-    await go('materials','document.querySelectorAll(".library-row").length===11')
+    await go('materials','document.querySelectorAll(".library-row").length===12')
     await sidebarEdge('.library')
     await viewport(1240,800)
     await longBoardLayout()
@@ -698,9 +772,38 @@ async function capture() {
   const [expense]=await localApi('/expenses')
   await go('expense/'+expense.id,'document.querySelector(".detail-workbench .evidence-grid")')
   assert.equal(await evaluate('document.querySelectorAll(".detail-workbench .review-heading").length'),0)
-  await click('.more-actions')
-  await wait('document.querySelector(".expense-menu:popover-open")')
-  await click('.more-actions')
+  await checkSlots(false,true);await invoiceFrame()
+  await shot('detail-invoice.png',1240,800)
+  await click('.evidence-slot[data-role=invoice] .inline-original')
+  await wait("document.querySelector('dialog .original-lightbox iframe')?.src.endsWith('&view=FitH')")
+  await click('dialog .modal-head button')
+  assert.equal(await evaluate("document.querySelectorAll('.detail-workbench .progress-control').length"),1)
+  await click('.detail-main .page-heading .btn.primary')
+  await wait("document.querySelector('.toast')?.textContent.includes('已开始下载') && document.querySelector('.toast .reveal')")
+  await click('.toast .reveal')
+  await wait("document.querySelector('.detail-summary .badge')?.textContent==='已提交'")
+  await click('.toast .icon-button')
+  await go('board','document.querySelector(".board-list .list-tools")')
+  await change('[aria-label="按报销进度筛选"]','submitted')
+  await wait("document.querySelectorAll('.expense-table tbody tr').length===1 && document.querySelector('.table-foot > .text-button')?.disabled")
+  await click('.expense-table tbody input')
+  await boardToolbar()
+  if(await evaluate("!!document.querySelector('.bundle-card[open]')")) await click('.bundle-card summary')
+  await shot('board-submitted.png',1240,800)
+  await click('.evidence-slot[data-role=payment] .inline-original')
+  await wait("document.querySelector('.preview-controls fieldset:disabled') && document.querySelector('.preview-controls')?.textContent.includes('受保护')")
+  await click('dialog .modal-head button')
+  await change('.table-foot .progress-control','标记已报销')
+  await click('dialog .modal-foot .primary')
+  await wait("!document.querySelector('dialog[open]') && !!document.querySelector('.board-list .empty-state')")
+  await go('expense/'+expense.id,'document.querySelector(".detail-summary .badge")?.textContent==="已报销"')
+  async function transition(label,status) {
+    await change('.detail-main .progress-control',label)
+    await click('dialog .modal-foot .primary')
+    await wait("!document.querySelector('dialog[open]') && document.querySelector('.detail-summary .badge')?.textContent==="+JSON.stringify(status))
+  }
+  await transition('撤销到账','已提交')
+  await transition('撤回未提交','可申报')
   await go('settings/phone','document.querySelector(".setting-tabs button[aria-pressed=true]")?.textContent==="手机与网络" && document.querySelector(".capture-card")')
   await shot('settings-network.png',1240,800)
   await about()
@@ -857,9 +960,72 @@ async function capture() {
   await shot('settings-export-directory.png',1240,800)
   await go('materials?file='+received.sha256,'document.querySelector(".library-row .actions .text-button")')
   await click('.library-row .actions .text-button')
-  await click('dialog .modal-foot button')
+  await click('dialog .original-foot > button')
   assert.equal(await evaluate('window.qaOpened'),received.sha256)
   await click('dialog .modal-head button')
+  const imageFile=received
+  if(await evaluate('!!document.querySelector(".toast")')) await click('.toast .icon-button')
+  await click('.library-row .actions > .text-button')
+  await wait("document.querySelector('.preview-controls fieldset:not(:disabled)')")
+  await click('.preview-controls fieldset button:nth-child(2)')
+  await wait("document.querySelectorAll('dialog .original-foot > button').length===2 && document.querySelector('dialog img')?.naturalHeight===1266")
+  await click('dialog .original-foot > .btn')
+  const changed=await localApi('/files/'+imageFile.sha256+'/orientation')
+  assert.deepEqual(await evaluate('window.qaUpright'),{digest:imageFile.sha256,copyHash:changed.copy_hash,rotationVersion:changed.rotation_version})
+  await click('dialog .original-foot > button:last-child')
+  assert.equal(await evaluate('window.qaOpened'),imageFile.sha256)
+  assert.ok(await evaluate(`(() => {
+    const dialog=document.querySelector('dialog[open]'), box=dialog.getBoundingClientRect()
+    return dialog.scrollHeight<=dialog.clientHeight+1 && [...dialog.querySelectorAll('.original-lightbox img,.original-foot button')].every(e=>{
+      const r=e.getBoundingClientRect()
+      return r.top>=box.top && r.bottom<=box.bottom && r.left>=box.left && r.right<=box.right
+    })
+  })()`),'rotation footer and whole image fit inside dialog')
+  await shot('original-rotation.png',1240,800)
+  await click('.preview-controls fieldset button:last-child')
+  await wait("document.querySelector('dialog img')?.naturalWidth===1266 && document.querySelectorAll('.preview-controls button').length===2")
+  await click('dialog .modal-head button')
+  await go('expense/'+expense.id,'document.querySelector(".detail-main .page-heading .btn.primary")')
+  const save='.detail-main .page-heading .btn.primary'
+  await click(save)
+  await wait("window.qaSaveCalls===1 && !document.querySelector('.detail-main .page-heading .btn.primary').disabled")
+  assert.equal(await evaluate("!!document.querySelector('.toast .reveal')"),false)
+  await evaluate("window.qaSaveFailure=true")
+  await click(save)
+  await wait("document.querySelector('.toast')?.textContent.includes('未能保存文件')")
+  assert.equal(await evaluate("!!document.querySelector('.toast .reveal')"),false)
+  await evaluate("window.qaSaveFailure=false;window.qaSavePath='示例导出目录/报销材料.zip'")
+  await click(save)
+  await wait("document.querySelector('.toast')?.textContent.includes('报销材料已保存') && document.querySelector('.toast .reveal')")
+  await click('.toast .reveal')
+  await wait("document.querySelector('.detail-summary .badge')?.textContent==='已提交'")
+  console.log('progress and orientation: browser download, desktop cancel/failure/save, frozen submission, undo, rotation and original/copy IPC verified')
+  await go('board','document.querySelector(".payout-trigger")')
+  await click('.payout-trigger')
+  await wait("document.querySelector('.payout-candidates')?.children.length===1")
+  const actual='.payout-inputs input', scope='.payout-inputs select'
+  await change(actual,'128.00')
+  await wait("document.querySelector('.payout-columns h4')?.textContent.includes('本次未匹配') && !document.querySelector('dialog .modal-foot .primary').disabled")
+  await change(scope,'unreimbursed')
+  await wait("document.querySelectorAll('.payout-candidates label').length>1")
+  await change('[aria-label="会议资料装订的匹配约束"]','required')
+  await wait("document.querySelector('.payout-columns h4')?.textContent.includes('未匹配')")
+  await shot('payout-reconcile.png',1240,800)
+  await change(scope,'submitted')
+  await change(actual,'127.99')
+  await wait("document.querySelector('.payout-columns')?.textContent.includes('实到少 ¥0.01')")
+  await click('.payout-plan input')
+  assert.ok(await evaluate("document.querySelector('dialog .modal-foot .primary').disabled"))
+  await click('.payout-options input')
+  await click('dialog .modal-foot .primary')
+  await wait("!document.querySelector('dialog[open]') && document.querySelector('.toast')?.textContent.includes('已登记到账')")
+  const settled=await localApi('/expenses/'+expense.id)
+  assert.equal(settled.progress,'reimbursed')
+  await click('.payout-trigger')
+  await wait("document.querySelector('.payout-body')?.textContent.includes('没有已提交事项') && !!document.querySelector('.payout-candidates')")
+  assert.equal(await evaluate("!!document.querySelector('[aria-label=\"会议资料装订的匹配约束\"]')"),false)
+  await click('dialog .modal-head button')
+  console.log('payout: scope, constraints, exact result, explicit difference and settled item removal verified')
   const {code}=await localApi('/devices/'+device.device.device_id+'/pairing-code',{method:'POST'})
   await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
   await cdp('Page.navigate',{url:'http://capture.test:'+backendPort+'/capture?code='+encodeURIComponent(code)})

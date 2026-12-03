@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 from backend.core.matcher import content_hash
+from .ocr import LocalOCR
 
 
 def _unlink_windows(path: Path):
@@ -42,6 +43,46 @@ class FileStore:
         self.originals = root / "originals"
         self.derived = root / "derived"
         self.ocr_staging = root / "ocr_staging"
+        self.upright = root / "upright-cache"
+
+    def _upright_paths(self, digest, exif, rotation):
+        directory = self.path(self.upright, digest)
+        return directory / "blobs", directory / f"png-v1-{int(exif)}-{int(rotation)}.sha256"
+
+    def upright_hash(self, digest, exif, rotation):
+        blobs, index = self._upright_paths(digest, exif, rotation)
+        try:
+            sha = index.read_text("ascii").strip()
+            return sha if self.path(blobs, sha).is_file() else None
+        except FileNotFoundError:
+            return None
+
+    def upright_png(self, data, digest, exif, rotation):
+        if content_hash(data) != digest:
+            raise ValueError("原件 SHA-256 校验失败")
+        blobs, index = self._upright_paths(digest, exif, rotation)
+        sha = self.upright_hash(digest, exif, rotation)
+        if sha is not None:
+            png = self.path(blobs, sha).read_bytes()
+            if content_hash(png) != sha:
+                raise ValueError("回正副本 SHA-256 校验失败")
+            return png, sha
+        png = LocalOCR.encode_png(data, exif, rotation)
+        sha = self.put(blobs, png)
+        with tempfile.NamedTemporaryFile(dir=index.parent, delete=False) as temp:
+            temp.write(sha.encode("ascii"))
+        try:
+            os.replace(temp.name, index)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+        return png, sha
+
+    def clear_upright(self, digest):
+        directory = self.path(self.upright, digest)
+        for path in directory.glob("blobs/*/*"):
+            self.unlink(path)
+        for path in directory.glob("*.sha256"):
+            self.unlink(path)
 
     @staticmethod
     def path(area: Path, digest: str) -> Path:
@@ -83,6 +124,12 @@ class FileStore:
 
     def original(self, digest: str) -> bytes:
         return self.path(self.originals, digest).read_bytes()
+
+    def verified_original(self, digest):
+        data = self.original(digest)
+        if content_hash(data) != digest:
+            raise ValueError("原件 SHA-256 校验失败")
+        return data
 
     def check_cleanup_path(self, path: Path):
         if not path.is_relative_to(self.root) or path.resolve() != path:

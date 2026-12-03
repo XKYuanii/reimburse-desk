@@ -66,7 +66,7 @@ def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
                        allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
                        allow_headers=["Content-Type", "X-Device-Token", "Authorization",
                                       "X-Reimburse-Instance", "X-Reimburse-Workspace"],
-                       expose_headers=["Content-Disposition"])
+                       expose_headers=["Content-Disposition", "X-Rotation-Version", "X-Upright-SHA256"])
     app.include_router(router)
 
     @app.exception_handler(RequestValidationError)

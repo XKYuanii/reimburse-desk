@@ -4,8 +4,9 @@ mod paths;
 mod sidecar;
 
 use files::{
-    clear_export_dir, get_export_dir, open_derived_copy, open_original_file, pick_export_dir,
-    pick_import_files, pick_theme_image, read_selected_file, save_export_file, Selection,
+    clear_export_dir, get_export_dir, open_derived_copy, open_original_file, open_upright_file,
+    pick_export_dir, pick_import_files, pick_theme_image, read_selected_file, save_export_file,
+    Selection,
 };
 use paths::{canonical, wide, Paths};
 use serde::Serialize;
@@ -286,6 +287,7 @@ fn launch() -> Result<(), String> {
             read_selected_file,
             save_export_file,
             open_original_file,
+            open_upright_file,
             open_derived_copy,
             get_export_dir,
             pick_export_dir,

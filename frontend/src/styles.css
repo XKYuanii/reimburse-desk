@@ -614,3 +614,11 @@ body:has(dialog[open]) { overflow: hidden; }
   .modal { max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
   .board-list .section-head,.page-heading .actions { flex-wrap: wrap; max-width: 100%; }
 }
+
+.badge.protected { color:var(--accent-ink);background:var(--accent-soft); }
+.preview-controls { display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;padding:0 18px; }
+.preview-controls:not(:empty) { padding-block:8px; }
+.preview-controls fieldset,.material-controls { display:flex;align-items:center;flex-wrap:wrap;gap:8px;border:0;margin:0;padding:0;min-width:0; }
+.linked-progress { font-size:12px;color:var(--ink-secondary); }
+.linked-progress summary { cursor:pointer; }
+.board-list .table-foot { flex-wrap:wrap;gap:6px 12px; }

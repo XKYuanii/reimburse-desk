@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 Role = Literal["payment", "detail", "invoice", "itinerary", "other"]
 Category = Literal["general", "transport"]
+Progress = Literal["unsubmitted", "submitted", "reimbursed"]
+Version = Annotated[int, Field(strict=True, ge=0)]
+Rotation = Annotated[int, Field(strict=True, ge=0, le=270, multiple_of=90)]
 Mode = Literal["overlay", "appendix"]
 Cents = Annotated[int, Field(strict=True, ge=0, le=999_999_999_999)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
@@ -19,6 +22,17 @@ Reason = Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000
 
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ManualOrientation(Model):
+    mode: Literal["manual"] = "manual"
+    rotation: Rotation
+    expected_rotation_version: Version
+
+
+class AutoOrientation(Model):
+    mode: Literal["auto"]
+    expected_rotation_version: Version
 
 
 class InvoiceRecord(Model):
@@ -32,6 +46,9 @@ MONEY_WIDTHS = str.maketrans("０１２３４５６７８９，．", "0123456789
 
 
 class ParseResult(Model):
+    rotation: Rotation = 0
+    rotation_source: Literal["auto", "manual"] = "auto"
+    rotation_version: Version = 0
     role: Role = "other"
     status: Literal["parsed", "unrecognized", "encrypted", "invalid", "limited"] = "unrecognized"
     manually_verified: bool = False
@@ -90,12 +107,55 @@ class ExpenseItem(ExpenseFields):
     category_locked: bool = False
     reason_locked: bool = False
     sealed: bool = False
+    legacy_sealed: bool = False
+    progress: Progress = "unsubmitted"
+    submitted_amount_cents: Cents | None = None
+    submitted_at: str | None = None
+    reimbursed_at: str | None = None
+    state_version: Version = 0
+    amount_version: Version = 0
     amount_locked: bool = False
     lock_evidence: str = ""
     manual_amount_cents: Cents | None = None
     confirmed_amount_cents: Cents | None = None
     payment_state: Literal["missing", "review", "confirmed"] = "missing"
     payment_warning: str = ""
+
+
+class ExpectedProgress(Model):
+    id: str
+    expected_progress: Progress
+    expected_state_version: Version
+    expected_amount_version: Version
+
+
+class ProgressChange(Model):
+    target_progress: Progress
+    items: Annotated[list[ExpectedProgress], Field(min_length=1)]
+
+
+class PayoutQuery(Model):
+    received_amount_cents: Cents
+    scope: Literal["submitted", "unreimbursed", "selected"] | None = None
+    selected_ids: list[str] = Field(default_factory=list)
+    required_ids: list[str] = Field(default_factory=list)
+    excluded_ids: list[str] = Field(default_factory=list)
+
+
+class PayoutExpected(Model):
+    id: str
+    progress: Progress
+    state_version: Version
+    amount_version: Version
+    amount_cents: Cents | None
+
+
+class PayoutConfirm(PayoutQuery):
+    idempotency_key: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{8,128}$")]
+    snapshot: list[PayoutExpected]
+    matched_ids: Annotated[list[str], Field(min_length=1)]
+    return_ids: list[str] = Field(default_factory=list)
+    confirm_difference: Annotated[bool, Field(strict=True)] = False
 
 
 class ExpenseAttachment(Model):

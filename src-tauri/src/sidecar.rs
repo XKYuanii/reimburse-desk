@@ -280,11 +280,11 @@ pub(super) fn check_copy(info: &crate::RuntimeInfo, path: &str) -> Result<(), St
         Some(&info.instance_token),
         timeout,
     )
-    .map_err(|_| "无法核对事由副本")?;
+    .map_err(|_| "无法核对材料副本")?;
     if reply.starts_with(b"HTTP/1.1 204 ") || reply.starts_with(b"HTTP/1.0 204 ") {
         Ok(())
     } else {
-        Err("事由副本已变更或不可用，请刷新预览".into())
+        Err("材料副本已变更或不可用，请刷新预览".into())
     }
 }
 

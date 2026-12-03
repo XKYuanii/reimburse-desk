@@ -1,19 +1,23 @@
 import { useLayoutEffect, useState, type ReactNode } from 'react'
-import { amountLabel, mutate, roleNames, type BundleSuggestion, type Transaction, type SourceFile, categoryNames, errorText, issues, money, yuan, type Expense } from './api'
+import { PayoutReconcileModal } from './components/PayoutReconcileModal'
+import { ProgressControl } from './components/ProgressControl'
+import { confirmedClaim, displayClaim, progressNames, amountLabel, mutate, roleNames, type BundleSuggestion, type Transaction, type SourceFile, categoryNames, errorText, issues, money, yuan, type Expense } from './api'
 import { Icon, ListCheck, PaperArt, Status, WorkspaceEmpty } from './ui'
 
 export function Summary({ items }: { items: Expense[] }) {
-  const ready = items.filter(i => i.status.light === 'green').length
-  const pending = items.length - ready
+  const drafts = items.filter(i=>i.progress==='unsubmitted')
+  const submitted = items.filter(i=>i.progress==='submitted')
+  const ready = drafts.filter(i=>i.status.light==='green').length
   return <section className="summary" aria-label="报销概览">
     <div className="metric total"><div className="metric-label"><Icon name="wallet" size={18} />已确认申报金额</div>
-      <div className="big-money"><small>¥</small>{yuan(items.reduce((sum, i) => sum + (i.confirmed_amount_cents ?? 0), 0))}</div>
+      <div className="big-money"><small>¥</small>{yuan(items.reduce((sum, i) => sum + (confirmedClaim(i) ?? 0), 0))}</div>
       <span className="metric-foot">共 <b>{items.length}</b> 笔报销事项</span><PaperArt /></div>
-    {([{ title: '可申报事项', count: ready, ready: true }, { title: '待补件或核对', count: pending, ready: false }]).map(m =>
+    {([{ title:'未提交', count:drafts.length, ready:true, foot:'可申报 '+ready+' 笔 · 待补齐 '+(drafts.length-ready)+' 笔' },
+      { title:'已提交待到账', count:submitted.length, ready:false, foot:'已知申报额 '+money(submitted.reduce((s,i)=>s+(i.submitted_amount_cents??0),0)) }]).map(m =>
       <div key={m.title} className={'metric standard ' + (m.ready ? 'complete' : 'pending')}>
         <div className="metric-label"><span className="metric-icon"><Icon name={m.ready ? 'circleCheck' : 'clock'} size={19} /></span>{m.title}</div>
         <div className="metric-value">{m.count}<small>笔</small></div>
-        <span className="metric-foot"><i className="dot" />{m.ready ? '材料齐全，可导出' : '待补件或核对金额'}</span>
+        <span className="metric-foot"><i className="dot" />{m.foot}</span>
       </div>)}
   </section>
 }
@@ -28,11 +32,18 @@ function Evidence({ tx, files }: { tx: Transaction; files: SourceFile[] }) {
       {tx.paid_cents === null && tx.invoice_cents === null && detail && <strong>明细 {money(detail.amount_cents)}</strong>}</div></div>
 }
 
+export function byProgress(items:Expense[], progress:string) {
+  return items.filter(i=>progress==='all' || (progress==='legacy' ? i.legacy_sealed : i.progress===progress))
+}
+export function readyForSubmission(items:Expense[]) {
+  return items.filter(i=>i.progress==='unsubmitted' && !i.sealed && i.status.light==='green')
+}
 export function Board({ review, items, files, ids, setSelected, notify, suggestions, refresh, inspect, current, onCurrent, onExport }: {
   review: ReactNode; ids: string[]; setSelected: (ids: string[]) => void
   onCurrent: (id: string) => void
   current?: string; inspect?: (id:string)=>void; onExport:(ids:string[])=>Promise<void>
   suggestions: BundleSuggestion[]; refresh: () => Promise<void>; items: Expense[]; files: SourceFile[]; notify: (message: string) => void }) {
+  const [payout,setPayout] = useState(false)
   const [acting, setActing] = useState(false)
   const [expanded,setExpanded] = useState(true)
   const [page, setPage] = useState(0)
@@ -40,7 +51,9 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
   const [search, setSearch] = useState('')
   const [exporting, setExporting] = useState(false)
   const [error, setError] = useState('')
-  const shown = items.filter(item => (filter === 'all' || item.status.light === filter) && item.title.toLowerCase().includes(search.trim().toLowerCase())).reverse()
+  const [progress,setProgress] = useState('all')
+  const pool = byProgress(items,progress)
+  const shown = pool.filter(item => (filter === 'all' || item.status.light === filter) && item.title.toLowerCase().includes(search.trim().toLowerCase())).reverse()
   const checked = !inspect && ids.filter(id => shown.some(item => item.id === id)).at(-1)
   const visibleCurrent = checked || shown.find(item => item.id === current)?.id || shown[0]?.id || ''
   useLayoutEffect(() => {
@@ -51,7 +64,8 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
     const first = byHash.get(item.attachments[0]?.sha256)
     return first && [first.item_title, first.merchant].filter(value => value && value !== item.title).join(' · ')
   }
-  const ready = items.filter(item => item.status.light === 'green')
+  const ready = readyForSubmission(shown)
+  const green = pool.filter(i=>i.status.light==='green').length
   const allShown = shown.length > 0 && shown.every(item => ids.includes(item.id))
   const partlyShown = !allShown && shown.some(item => ids.includes(item.id))
   function selectShown() {
@@ -83,17 +97,21 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
       <button className="btn primary" disabled={acting} onClick={() => void change('/bundle/suggestions/' + card.id + '/confirm', '已确认归集')}>{card.kind === 'combine' ? '确认合报' : '确认合并'}</button></div></div></details>}
     <div className="workbench"><section className="card board-list">
     <div className="section-head"><div className="heading-icon"><Icon name="list" size={19} /><h2>报销事项</h2></div>
-      {items.length > 0 && <div className="actions">{ids.length > 1 && <button className="btn secondary" disabled={acting || items.some(i => ids.includes(i.id) && i.sealed)}
+      <div className="actions">{ids.length > 1 && <button className="btn secondary" disabled={acting || items.some(i => ids.includes(i.id) && i.sealed)}
         title="保留最先选择的事项" onClick={() => void change('/expenses/merge', '已合并事项', {expense_ids: ids})}>合并事项</button>}
-      <button className="btn secondary export" disabled={!ids.length || exporting} onClick={download}><Icon name="download" size={16} />
-        {exporting ? '正在导出…' : '导出所选'}</button></div>}</div>
+      <button className="btn secondary payout-trigger" onClick={()=>setPayout(true)}>到账核对</button>
+      {items.length>0 && <button className="btn secondary export" disabled={!ids.length || exporting} onClick={download}><Icon name="download" size={16} />
+        {exporting ? '正在导出…' : '导出所选'}</button>}</div></div>
+    {payout && <PayoutReconcileModal ids={ids} close={()=>setPayout(false)} refresh={refresh} notify={notify}/>}
     {items.length > 0 && <div className="list-tools"><div className="segments" aria-label="齐套状态筛选">
-      {([['all', '全部', items.length], ['green', '可申报', ready.length], ['red', '待补齐', items.length - ready.length]] as const).map(([v, label, count]) =>
+      {([['all', '全部', pool.length], ['green', '可申报', green], ['red', '待补齐', pool.length - green]] as const).map(([v, label, count]) =>
         <button key={v} aria-pressed={filter === v} className={filter === v ? 'active' : ''} onClick={() => setFilter(v)}>{label}<span>{count}</span></button>)}
-    </div><label className="search"><Icon name="search" size={16} /><input aria-label="搜索事项" placeholder="搜索事项…" value={search} onChange={e => setSearch(e.target.value)} /></label>
+    </div><select aria-label="按报销进度筛选" value={progress} onChange={e=>setProgress(e.target.value)}>
+      <option value="all">全部进度</option>{Object.entries(progressNames).map(([k,v])=><option key={k} value={k}>{v}</option>)}
+      {items.some(i=>i.legacy_sealed) && <option value="legacy">历史封板</option>}</select><label className="search"><Icon name="search" size={16} /><input aria-label="搜索事项" placeholder="搜索事项" value={search} onChange={e => setSearch(e.target.value)} /></label>
       {shown.length > 0 && <ListCheck className="mobile-selection" caption name="全选当前列表" mixed={partlyShown} checked={allShown} onChange={selectShown} />}</div>}
     {shown.length > 0 ? <div className="board-rows"><table className="expense-table"><thead><tr><th className="check-cell"><ListCheck name="全选当前列表" mixed={partlyShown} checked={allShown} onChange={selectShown} /></th>
-      <th>事项名称</th><th className="category">分类</th><th>申报金额</th><th>齐套状态</th><th aria-label="详情" /></tr></thead>
+      <th>事项名称</th><th className="category">分类</th><th>申报金额</th><th>状态</th><th aria-label="详情" /></tr></thead>
       <tbody>{shown.map(item => <tr key={item.id} className={item.id===current ? 'inspected' : undefined} onClick={event => {
         if ((event.target as Element).closest('a, input, .check-cell') || window.getSelection()?.toString()) return
         if (inspect) inspect(item.id)
@@ -101,15 +119,15 @@ export function Board({ review, items, files, ids, setSelected, notify, suggesti
       }}>
         <td className="check-cell"><ListCheck name={'选择' + item.title} checked={ids.includes(item.id)}
           onChange={() => setSelected(ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id])} /></td>
-        <td className="item-name"><a href={'#expense/' + item.id} onClick={e=>{if(inspect){e.preventDefault();inspect(item.id)}}}>{item.title}</a>{description(item) && <small>{description(item)}</small>}<small>{item.sealed && '已封板 · '}{item.expense_date || '未填写日期'} · {item.attachments.length} 份材料</small></td>
-        <td className="category">{categoryNames[item.category]}</td><td className="claim">{money(item.amount_source === 'pending' ? null : item.claim_amount_cents)}{amountLabel(item) && <small>{amountLabel(item)}</small>}</td>
+        <td className="item-name"><a href={'#expense/' + item.id} onClick={e=>{if(inspect){e.preventDefault();inspect(item.id)}}}>{item.title}</a>{description(item) && <small>{description(item)}</small>}<small>{item.expense_date || '未填写日期'} · {item.attachments.length} 份材料</small></td>
+        <td className="category">{categoryNames[item.category]}</td><td className="claim">{money(displayClaim(item))}{amountLabel(item) && <small>{amountLabel(item)}</small>}</td>
         <td className="status-cell"><Status item={item} />{issues(item) && <small>{issues(item)}</small>}</td>
         <td className="row-link"><a href={'#expense/' + item.id} aria-label={'查看' + item.title}><Icon name="chevron" size={16} /></a></td>
       </tr>)}</tbody></table></div> :
       items.length > 0 ? <div className="empty-state"><Icon name="receipt" size={28}/><strong>没有匹配的报销事项</strong>
-        <button className="text-button" onClick={() => { setFilter('all'); setSearch('') }}>清除筛选</button></div> :
+        <button className="text-button" onClick={() => { setFilter('all'); setSearch(''); setProgress('all') }}>清除筛选</button></div> :
       <WorkspaceEmpty icon="receipt" title="暂无报销事项" description="拖入报销材料可自动创建草稿，也可点击「新建事项」。" />}
-    {(shown.length > 0 || ids.length > 0) && <div className="table-foot"><span>已选择 <b>{ids.length}</b> 项</span><button className="text-button" disabled={!ready.length || exporting} onClick={() => setSelected(ready.map(i => i.id))}>全选可申报项</button></div>}
+    {(shown.length > 0 || ids.length > 0) && <div className="table-foot"><span>已选择 <b>{ids.length}</b> 项</span>{ids.length>0 && <ProgressControl items={items.filter(i=>ids.includes(i.id))} refresh={refresh}/>}<button className="text-button" disabled={!ready.length || exporting} onClick={() => setSelected(ready.map(i => i.id))}>全选可申报项</button></div>}
     {error && <p className="error inset" role="alert">{error}</p>}
   </section>{review}</div></>
 }

@@ -10,18 +10,18 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from fontTools.ttLib import TTFont, TTLibError
 from datetime import date
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from backend.core.capture import DeviceName, GroupMode
 from backend.core.matcher import invoice_index
-from backend.core.models import (Category, Cents, Digest, ExpenseAttachment, ExpenseFields, Mode, InvoiceRecord,
-                                 Model, Reason, Role, Title)
+from backend.core.models import (AutoOrientation, Category, Cents, Digest, ExpenseAttachment, ExpenseFields,
+                                 ManualOrientation, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title)
 from backend.infra.db import source, sources
 from backend.infra import clipboard
 from backend.core.itinerary import check_font_license
 from backend.infra.backup import MAX_ARCHIVE, backup_filename, create_backup, verify_backup
-from backend.infra.documents import PREVIEW_TYPES, preview_type, system_font
+from backend.infra.documents import PREVIEW_TYPES, system_font
 from backend.infra.ocr import llm_vision
 from backend.infra.service import PairingRateLimited, Service
 from desktop import autostart
@@ -322,16 +322,50 @@ def invoices(app: AppService):
 
 
 @router.get("/files/{digest}/preview")
-def preview(digest: Digest, app: AppService):
-    with app.db.transaction(write=True) as db:
-        record = source(db, digest)
-        data = app.store.original(digest)
-    media_type = PREVIEW_TYPES.get(record.format.lower())
-    declared = PREVIEW_TYPES.get(PureWindowsPath(record.original_name).suffix.lower().lstrip("."))
-    if media_type is None or media_type != preview_type(data) or (declared and declared != media_type):
+def preview(digest: Digest, app: AppService, rotation_version: int | None = None):
+    record, data, info, mime, _ = app.file_image(digest, rotation_version)
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+               "X-Rotation-Version": str(record.rotation_version)}
+    if mime and (record.rotation or info.needs_upright(0) or mime in ("image/tiff", "image/bmp")):
+        if info.reason:
+            raise HTTPException(415, info.reason)
+        try:
+            data, sha = app.upright_png(data, digest, info.exif, record.rotation)
+        except ValueError as exc:
+            raise HTTPException(415, str(exc)) from exc
+        headers["X-Upright-SHA256"] = sha
+        mime = "image/png"
+        with app.db.transaction() as db:
+            app.check_direction(source(db, digest), record.rotation_version)
+    elif mime not in PREVIEW_TYPES.values():
         raise HTTPException(415, "不支持预览此文件类型")
-    return Response(data, media_type=media_type,
-                    headers={"X-Content-Type-Options": "nosniff"})
+    return Response(data, media_type=mime, headers=headers)
+
+
+@router.get("/files/{digest}/original")
+def original(digest: Digest, app: AppService):
+    record, data, _, mime, _ = app.file_image(digest)
+    disposition = "inline" if mime in PREVIEW_TYPES.values() else "attachment"
+    return Response(data, media_type=mime or "application/octet-stream",
+                    headers={"X-Content-Type-Options": "nosniff", "Content-Disposition":
+                             disposition + "; filename*=UTF-8''" + quote(record.original_name, safe="")})
+
+
+@router.get("/files/{digest}/orientation")
+def orientation(digest: Digest, app: AppService):
+    return app.orientation(digest)
+
+
+@router.put("/files/{digest}/orientation")
+def set_orientation(digest: Digest, body: ManualOrientation | AutoOrientation, app: AppService):
+    return app.set_orientation(digest, body)
+
+
+@router.head("/files/{digest}/upright", status_code=204)
+def check_upright(digest: Digest, copy_hash: Digest, rotation_version: int, request: Request, app: AppService):
+    require_local(request)
+    app.check_upright(digest, copy_hash, rotation_version)
+    return Response(status_code=204)
 
 
 @router.get("/files/{digest}/candidates")
@@ -421,6 +455,21 @@ def decide(key: Digest, decision: Literal["confirm", "reject"], app: AppService)
 @router.post("/expenses/merge")
 def merge(body: MergeRequest, app: AppService):
     return app.merge_expenses(body.expense_ids)
+
+
+@router.post("/reconcile/payout/preview")
+def payout_preview(body: PayoutQuery, app: AppService):
+    return app.payout_preview(body)
+
+
+@router.post("/reconcile/payout/confirm")
+def payout_confirm(body: PayoutConfirm, app: AppService):
+    return app.payout_confirm(body)
+
+
+@router.post("/expenses/progress")
+def change_progress(body: ProgressChange, app: AppService):
+    return app.change_progress(body)
 
 
 @router.post("/expenses/{item_id}/transactions/{tx}/split")

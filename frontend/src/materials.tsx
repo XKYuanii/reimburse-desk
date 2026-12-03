@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react'
-import { deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
+import { canPreview, progressNames, deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
 import { formProblem, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
 import { readSelectedFile } from './desktop/bridge'
 
@@ -166,8 +166,8 @@ function InvoiceForm({ file, refresh, close }: { file: SourceFile; refresh: Refr
   return <Modal title="人工核定发票" onClose={close} busy={busy}>
     <form noValidate onSubmit={submit}><fieldset className="form-body" disabled={busy}>
       <strong>{file.original_name}</strong>
-      {['pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif'].includes(file.format) &&
-        <OriginalPreview digest={file.sha256} label="查看原件核对" />}
+      {canPreview(file) &&
+        <OriginalPreview file={file} refresh={refresh} label="查看原件核对" />}
       <label>20 位发票号码<input data-initial-focus required title="请输入完整的 20 位数字发票号码" inputMode="numeric" pattern="[0-9]{20}" maxLength={20}
         value={number} onChange={e => setNumber(e.target.value)} /></label>
       <div className="form-grid"><label>价税合计（元）<input required inputMode="decimal"
@@ -203,16 +203,24 @@ export interface ProductNameJobs {
   active: ReadonlySet<string>
   submit: (digest: string) => void
 }
-export function ProductNameAction({ file, jobs }: { file: SourceFile; jobs: ProductNameJobs }) {
+export function ProductNameAction({ file, jobs, locked=false }: { file: SourceFile; jobs: ProductNameJobs; locked?:boolean }) {
   const busy = jobs.active.has(file.sha256)
-  if (!busy && requiresProductNamePng(file)) {
+  if (!locked && !busy && requiresProductNamePng(file)) {
     return <a className="text-button" href={'#capture?product_name=' + file.sha256}>去手机采集页补传识别 PNG</a>
   }
-  return <button className="text-button product-name-action" disabled={busy} onClick={() => jobs.submit(file.sha256)}>
+  return <button className="text-button product-name-action" disabled={busy || locked} onClick={() => jobs.submit(file.sha256)}>
     {busy ? '识别中…' : '补识别商品名'}</button>
 }
 
-export function FileInfo({ file, recognizing = false }: { file: SourceFile; recognizing?: boolean }) {
+function LinkedProgress({owners}: {owners:Expense[]}) {
+  const label = (i:Expense)=>i.legacy_sealed ? '历史封板' : progressNames[i.progress]
+  const labels = [...new Set(owners.map(label))]
+  if (!labels.length || (labels.length===1 && labels[0]==='未提交')) return null
+  if (labels.length===1) return <small className="linked-progress">关联事项{labels[0]}</small>
+  return <details className="linked-progress"><summary>关联 {owners.length} 项</summary>
+    {owners.map(i=><small key={i.id}>{i.title} · {label(i)}</small>)}</details>
+}
+export function FileInfo({ file, recognizing = false, owners }: { file: SourceFile; recognizing?: boolean; owners?:Expense[] }) {
   return <div className="file-info"><span className="file-tile"><Icon name="file" /></span>
     <div><strong>{file.item_title?.trim() || (recognizing ? file.original_name : roleNames[file.role])}</strong><small>{recognizing ? '正在识别中…' : <>{roleNames[file.role]} · {file.format.toUpperCase()} · {file.manually_verified && file.role === 'invoice' ? '已人工核定' : parseNames[file.status]}
       {file.role_review_required && (file.role_source === 'llm' ? ' · 角色由 AI 识别建议，请核对'
@@ -220,10 +228,10 @@ export function FileInfo({ file, recognizing = false }: { file: SourceFile; reco
       {file.invoice && <> · 票号 <span className="number">{file.invoice.invoice_no}</span></>}</>}</small>
       {file.order_no && <small>订单号 <span className="number">{file.order_no}</span></small>}
       {file.merchant && <small>{file.merchant}</small>}<small>原文件 · {file.original_name}</small>
-      <RecognitionNotes file={file} /></div>
+      {owners && <LinkedProgress owners={owners}/>}<RecognitionNotes file={file} /></div>
   </div>
 }
-export function ImportPanel({ batch, files, refresh, pick }: {
+export function ImportPanel({ batch, files, refresh, pick, items=[] }: { items?:Expense[];
   pick?: () => void; batch: ReturnType<typeof useImport>; files: SourceFile[]; refresh: Refresh
 }) {
   const input = useRef<HTMLInputElement>(null)
@@ -246,15 +254,16 @@ export function ImportPanel({ batch, files, refresh, pick }: {
         <button className="text-button" disabled={!!batch.progress} onClick={batch.clear}>收起结果</button></div>
       {batch.receipts.map((receipt, i) => {
         const file = files.find(f => f.sha256 === (receipt.digest || receipt.record?.sha256)) || receipt.record
+        const locked = items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===file?.sha256))
         const needsReview = receipt.jobStatus === 'done' && file && file.status !== 'parsed'
         return <div className="material-row" key={i}>{file ? <>
           <FileInfo file={file} recognizing={receipt.jobStatus === 'queued' || receipt.jobStatus === 'running'}/><div className="file-meta"><b>{money(file.amount_cents)}</b>
             {(receipt.jobError || needsReview) && <small role="alert">{receipt.jobError ? '已收件，识别失败 · ' + receipt.jobError : '已收件，未识别出有效信息'}
               </small>}
             <small>{receipt.duplicate ? '重复文件，已去重' : '已导入'}{receipt.name !== file.original_name && ' · ' + receipt.name}</small></div>
-          <div className="actions">{(receipt.jobError || needsReview) && !file.manually_verified &&
+          <div className="actions">{(receipt.jobError || needsReview) && !file.manually_verified && !locked &&
             <button type="button" className="text-button" onClick={() => void batch.retry(receipt)}>重新识别</button>}
-            <RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} /></div>
+            <fieldset className="material-controls" disabled={locked}><RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} /></fieldset></div>
         </> : <p className="error" role="alert">{receipt.name} · {receipt.error}</p>}</div>
       })}
     </div>}
@@ -324,17 +333,17 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
         <ListCheck name={search.trim() ? '全选搜索结果' : '全选当前列表'} caption checked={checked.length === list.length}
           mixed={checked.length < list.length}
           onChange={() => setSelected(new Set(checked.length === list.length ? [] : list.map(file => file.sha256)))} />
-        <button className="text-button danger" onClick={() => setPending(checked)}>删除选中（{checked.length}）</button>
+        <button className="text-button danger" disabled={checked.some(f=>sealed.has(f.sha256))} onClick={() => setPending(checked)}>删除选中（{checked.length}）</button>
       </>}
     </div>
     {result && <div className="library-result" role="status">{result}
       <button className="icon-button" aria-label="关闭删除结果" onClick={() => setResult('')}><Icon name="close" size={16} /></button></div>}
     <div className="panel-scroll">{list.map(file => <div className="material-row library-row" key={file.sha256}>
       <ListCheck name={'选择 ' + file.original_name} checked={selected.has(file.sha256)} onChange={() => toggle(file.sha256)} />
-      <FileInfo file={file} recognizing={recognizing?.has(file.sha256)}/><div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
-      <div className="actions">{['pdf','png','jpg','jpeg','webp','gif'].includes(file.format) && <OriginalPreview digest={file.sha256} label="查看原件"/>}<RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
-        {!sealed.has(file.sha256) && needsProductName(file) && <ProductNameAction file={file} jobs={titleJobs} />}
-        <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></div>
+      <FileInfo file={file} recognizing={recognizing?.has(file.sha256)} owners={items.filter(i=>i.attachments.some(a=>a.sha256===file.sha256))}/><div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
+      <div className="actions">{canPreview(file) && <OriginalPreview file={file} refresh={refresh} locked={sealed.has(file.sha256)} label="查看原件"/>}<fieldset className="material-controls" disabled={sealed.has(file.sha256)}><RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
+        {needsProductName(file) && <ProductNameAction file={file} locked={sealed.has(file.sha256)} jobs={titleJobs} />}
+        <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></fieldset></div>
     </div>)}
     {!list.length && (files.length > 0 ? <div className="library-empty empty-state"><Icon name="folder" size={28}/>
       <strong>没有匹配的材料</strong><button className="text-button" onClick={clearFilters}>清除筛选</button></div> :
@@ -345,7 +354,7 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
       <div className="form-body"><p>确定删除{pending.length === 1 ? '「' + pending[0].original_name + '」' : '选中的 ' + pending.length + ' 份材料'}？原件及其副本将从材料库移除。</p>
         {affected.length > 0 && <p>涉及 {affected.length} 个关联事项。删除后将重算金额和齐套状态，并清理没有手工内容的空自动草稿。已封板事项的材料会保留。</p>}</div>
       <div className="modal-foot"><button className="btn secondary" data-initial-focus disabled={busy} onClick={() => setPending([])}>取消</button>
-        <button className="btn danger" disabled={busy} onClick={() => void remove()}>{busy ? '删除中…' : '确认删除'}</button></div>
+        <button className="btn danger" disabled={busy || pending.some(f=>sealed.has(f.sha256))} onClick={() => void remove()}>{busy ? '删除中…' : '确认删除'}</button></div>
     </Modal>}
   </section>
 }

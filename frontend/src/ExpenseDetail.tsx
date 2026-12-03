@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react'
-import { amountLabel, attachmentPath, categoryNames, errorText, expensePath, request, type Copy, get, issues, money, mutate, roleNames, type Expense, type SourceFile } from './api'
+import { ProgressControl } from './components/ProgressControl'
+import { canPreview, displayClaim, amountLabel, attachmentPath, categoryNames, errorText, expensePath, request, type Copy, get, issues, money, mutate, roleNames, type Expense, type SourceFile } from './api'
 import { FileInfo, InvoiceReview, RoleSelect, RecognitionNotes } from './materials'
 import { Icon, Modal, OpenPreviewFile, OriginalPreview, Status } from './ui'
 import { ItineraryEditor } from './ItineraryEditor'
 
 import { openDerivedCopy } from './desktop/bridge'
 
-function Thumbnail({ file }: { file: SourceFile }) {
-  return ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(file.format.toLowerCase())
-    ? <OriginalPreview digest={file.sha256} label={'查看原图：' + file.original_name} thumbnail /> : null
+function Thumbnail({ file, refresh, locked }: { file: SourceFile; refresh: () => Promise<void>; locked: boolean }) {
+  return canPreview(file) && file.format!=='pdf'
+    ? <OriginalPreview file={file} refresh={refresh} locked={locked} label={'查看原图：' + file.original_name} thumbnail /> : null
 }
 
 export function ExpenseDetail({ item, items, recognizing, onDelete, files, refresh, edit, notify, onExport }: {
@@ -80,17 +81,11 @@ export function ExpenseDetail({ item, items, recognizing, onDelete, files, refre
   }
   return <>
     <div className="page-heading"><div><a className="back-link" href="#board"><Icon name="back" size={14} />报销单</a><h1>{item.title}</h1></div>
-      <div className="actions"><button type="button" className="icon-button more-actions" popoverTarget="expense-actions" aria-label="更多事项操作" title="更多事项操作">···</button>
-        <div id="expense-actions" popover="auto" className="expense-menu">
-        <button popoverTarget="expense-actions" popoverTargetAction="hide" disabled={busy} onClick={() => void run(async () => {
-        await mutate(path + '/seal', 'PUT', {sealed: !item.sealed})
-      })}>{item.sealed ? '解封事项' : '封板事项'}</button>
-</div>
-        <button className="btn secondary danger" disabled={busy || item.sealed} onClick={()=>onDelete(item)}>删除</button>
-        <button className="btn secondary" disabled={item.sealed} onClick={edit}><Icon name="edit" size={16} />编辑事项</button><button className="btn primary" disabled={busy} onClick={()=>void run(()=>onExport([item.id]))}><Icon name="download" size={16}/>导出</button></div></div>
-    <section className="card detail-summary"><div className="detail-facts"><div><small>申报金额</small><strong className="detail-money">{money(item.amount_source === 'pending' ? null : item.claim_amount_cents)}</strong><small>{amountLabel(item)}</small></div>
+      <div className="actions"><button className="btn secondary danger" disabled={busy || item.sealed} onClick={()=>onDelete(item)}>删除</button>
+        <button className="btn secondary" disabled={item.sealed} onClick={edit}><Icon name="edit" size={16} />编辑事项</button><ProgressControl items={[item]} refresh={refresh}/><button className="btn primary" disabled={busy} onClick={()=>void run(()=>onExport([item.id]))}><Icon name="download" size={16}/>导出</button></div></div>
+    <section className="card detail-summary"><div className="detail-facts"><div><small>申报金额</small><strong className="detail-money">{money(displayClaim(item))}</strong><small>{amountLabel(item)}</small></div>
       <div><small>分类</small><b>{categoryNames[item.category]}</b></div><div><small>发生日期</small><b>{item.expense_date || '未填写'}</b></div>
-      <div><small>齐套状态</small><Status item={item} /></div></div>
+      <div><small>事项状态</small><Status item={item} /></div></div>
       {issues(item) && <p className="issue">{issues(item)}</p>}<p className="reason"><b>报销事由</b> {item.reason || '未填写'}</p>
       {!item.sealed && mergeable.length > 0 && <button className="text-button" disabled={busy}
         onClick={()=>{setMergeError('');setMerge('')}}>合并其他事项</button>}
@@ -112,11 +107,12 @@ export function ExpenseDetail({ item, items, recognizing, onDelete, files, refre
     <section className="card" id="linked-materials"><div className="section-head"><h2>已关联材料 <span className="count">{item.attachments.length}</span></h2></div>
       {item.attachments.map(link => {
         const file = files.find(f => f.sha256 === link.sha256)
+        const locked = items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===link.sha256))
         return file && <div key={link.sha256} className="material-row"><FileInfo file={file} recognizing={recognizing.has(file.sha256)} />
-          <Thumbnail file={file} />
+          <Thumbnail file={file} refresh={refresh} locked={locked}/>
           <div className="file-meta"><b>{money(file.amount_cents)}</b><small>{roleNames[file.role]} · {file.event_date || '日期未知'}</small></div>
-          <div className="actions attachment-actions"><fieldset disabled={busy || item.sealed}>
-            <RoleSelect file={file} refresh={refresh}/><InvoiceReview file={file} refresh={refresh}/></fieldset>{file.format === 'pdf' && <OriginalPreview digest={file.sha256} label="查看原件" />}
+          <div className="actions attachment-actions"><fieldset disabled={busy || locked}>
+            <RoleSelect file={file} refresh={refresh}/><InvoiceReview file={file} refresh={refresh}/></fieldset>{file.format === 'pdf' && <OriginalPreview file={file} refresh={refresh} locked={locked} label="查看原件" />}
             {item.category === 'transport' && file.format === 'pdf' && file.role === 'itinerary' &&
               <button className="text-button" disabled={item.sealed && !link.derived} onClick={() => setEditingFile(file.sha256)}>{link.derived ? '预览事由副本' : '编辑行程事由'}</button>}
             <button className="text-button muted" disabled={busy || item.sealed} onClick={() => void changeLink(file.sha256, false)}>解除关联</button>{item.attachments.length > 1 && <button className="text-button" disabled={busy || item.sealed} onClick={() => void run(async () => { await mutate(attachmentPath(item.id, file.sha256) + '/split', 'POST'); notify('已拆出原件') })}>拆出原件</button>}</div>
@@ -131,8 +127,8 @@ export function ExpenseDetail({ item, items, recognizing, onDelete, files, refre
       <p className="hint inset">系统按发生日期与申报金额推荐，确认后才会关联。</p>
       {loading ? <p className="empty-text">正在查询候选…</p> : candidateError ? <p className="error inset" role="alert">{candidateError} <button className="text-button" onClick={() => setRetry(n => n + 1)}>重试</button></p> :
         candidates.length ? candidates.map(f => <div className="comparison" key={f.sha256}>
-          <div><small>本事项</small><strong>{item.title}</strong><span>{money(item.claim_amount_cents)} · {item.expense_date}</span></div>
-          <div className="candidate-file"><Thumbnail file={f} />
+          <div><small>本事项</small><strong>{item.title}</strong><span>{money(displayClaim(item))} · {item.expense_date}</span></div>
+          <div className="candidate-file"><Thumbnail file={f} refresh={refresh} locked={items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===f.sha256))}/>
             <div><small>候选 · {roleNames[f.role]}</small><strong>{f.item_title || roleNames[f.role]}</strong><small>原文件 · {f.original_name}</small><span>{money(f.amount_cents)} · {f.event_date}</span>
               <RecognitionNotes file={f} /></div></div>
           <button className="btn secondary" disabled={busy} onClick={() => void changeLink(f.sha256, true)}>确认关联</button></div>) :
