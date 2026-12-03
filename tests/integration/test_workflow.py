@@ -126,12 +126,15 @@ def test_full_reimbursement_package(api, pdf, xml, ofd, number):
         total = f"{cents / 100:.2f}"
         link(transport, vendor + "支付记录.jpg", (vendor + "支付成功\n支付金额 " + total + "\n支付时间 2026-11-25").encode())
         link(transport, vendor + "发票.xml", xml(total, str(3 + idx) + number[1:]))
-        path = link(transport, vendor + "行程单.pdf", pdf([vendor + "出行行程单", "2026-11-25", "合计 " + total]))
+        # The compact ticket has no free strip for an annotation on its first page.
+        page_size = (430, 84) if mode == "appendix" else (430, 320)
+        path = link(transport, vendor + "行程单.pdf",
+                    pdf([vendor + "出行行程单", "2026-11-25", "合计 " + total], size=page_size))
         assert api.request("GET", transport).json()["status"]["missing"] == ["itinerary_copy", "reason"]
         assert api.request("POST", path + "/reason").status == 422
         assert api.request("PATCH", transport, body={"reason": reason}).status == 200
         digest = path.rsplit("/", 1)[1]
-        copy = api.request("POST", path + "/reason", body={"mode": mode, "expected_reason": reason}).json()
+        copy = api.request("POST", path + "/reason", body={"mode": "overlay", "expected_reason": reason}).json()
         assert copy["mode"] == mode
         url = previews[transport] = path + "/preview?copy_hash=" + copy["sha256"]
         original = api.request("GET", f"/api/files/{digest}/preview")
@@ -140,15 +143,19 @@ def test_full_reimbursement_package(api, pdf, xml, ofd, number):
         assert api.request("HEAD", url).status == 204
         pages = PdfReader(BytesIO(preview.data)).pages
         assert len(pages) == (1 if mode == "overlay" else 2)
+        assert vendor + "出行行程单" in pages[0].extract_text()
         assert "出行事由：" + reason in pages[-1].extract_text()
         ready = api.request("GET", transport).json()
         assert ready["status"]["light"] == "green" and ready["confirmed_amount_cents"] == cents
         with ZipFile(BytesIO(api.request("GET", "/api/export?item_id=" + ready["id"]).data)) as single:
             documents = [p for p in single.namelist() if not p.endswith("/") and p != "报销清单.xlsx"]
+            annotated, = [p for p in documents if p.endswith("（事由副本）.pdf")]
+            assert single.read(annotated) == preview.data
             assert Counter(content_hash(single.read(p)) for p in documents) == Counter(
-                [a["sha256"] for a in ready["attachments"]] + [copy["sha256"]])
+                copy["sha256"] if a["sha256"] == digest else a["sha256"] for a in ready["attachments"])
             sheet = load_workbook(BytesIO(single.read("报销清单.xlsx")), data_only=True).active
             assert [r[1] for r in list(sheet.values)[1:]] == [cents / 100, cents / 100]
+        assert api.request("GET", f"/api/files/{digest}/original").data == originals[digest]
 
     items = api.request("GET", "/api/expenses").json()
     assert {i["status"]["light"] for i in items} == {"green"}
@@ -168,7 +175,7 @@ def test_full_reimbursement_package(api, pdf, xml, ofd, number):
             attachments = item["attachments"]
             paths = [p for p in archive.namelist() if p.startswith(folder) and p != folder]
             assert Counter(content_hash(archive.read(p)) for p in paths if "（事由副本）" not in p) == Counter(
-                a["sha256"] for a in attachments)
+                a["sha256"] for a in attachments if not a["derived"])
             assert Counter(content_hash(archive.read(p)) for p in paths if "（事由副本）" in p) == Counter(
                 a["derived"]["sha256"] for a in attachments if a["derived"])
         bills = api.request("GET", "/api/invoices").json()

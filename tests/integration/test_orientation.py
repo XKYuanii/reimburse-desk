@@ -296,6 +296,34 @@ def test_detection_publishes_only_trustworthy_final_text(tmp_path, texts, probes
 
 
 @native
+def test_standalone_itinerary_exports_original_upright_and_statement_together(server):
+    raw = png(exif=6)
+    with server(start_worker=False, ocr=AngleOCR({})) as api:
+        digest = api.add("扫描行程单.png", raw)
+        path = "/api/files/" + digest
+        assert api.request("PATCH", path + "/role", body={"role": "itinerary"}).status == 200
+        item = api.expense("现场车费", 2000, category="transport")
+        api.attach(item, digest)
+        statement = api.request("POST", item + "/itineraries/reason", body={
+            "reason": "现场验收", "expected_reason": "", "mode": "standalone", "expected_itineraries": [digest]})
+        assert statement.status == 200, statement.data
+        derived = statement.json()[digest]
+        assert derived["mode"] == "standalone"
+        preview = api.request("GET", path + "/preview")
+        assert preview.data == native_png(png(clockwise(ROWS)))
+        with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
+            folder, = [info.filename for info in archive.infolist() if info.is_dir()]
+            members = [n for n in archive.namelist() if n not in (folder, "报销清单.xlsx")]
+            original, = [n for n in members if n.endswith("（原件）.png")]
+            assert original.rsplit("/", 1)[0] + "/" == folder
+            upright = original.removesuffix("（原件）.png") + "（回正）.png"
+            expected = {original: digest, upright: sha256(preview.data).hexdigest(),
+                        folder + "出行事由说明.pdf": derived["sha256"]}
+            assert len(members) == len(expected)
+            assert {n: sha256(archive.read(n)).hexdigest() for n in members} == expected
+
+
+@native
 def test_preview_export_backup_and_orientation_api(server, tmp_path):
     raw = png()
     with server(start_worker=False, ocr=AngleOCR({})) as api:

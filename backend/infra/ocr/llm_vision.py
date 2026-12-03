@@ -15,11 +15,7 @@ from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler,
 from pydantic import TypeAdapter
 
 from backend.core.models import InvoiceNo, InvoiceRecord, ParseResult, Role, parse_cents, read_date
-from backend.infra.settings import VIRTUAL_HINT, public_address
-
-
-class VisionError(ValueError):
-    """Safe to persist in a receipt. Never include request/response text."""
+from backend.infra.settings import VirtualEndpointError, VisionError, public_address
 
 
 class VisionCancelled(VisionError):
@@ -35,7 +31,7 @@ def _connect_public(address, timeout, source_address=None, *, allow_virtual_ip=F
     if not addresses or any(not public_address(info[4][0], True) for info in addresses):
         raise VisionError("大模型端点解析到非公网地址")
     if not allow_virtual_ip and any(not public_address(info[4][0]) for info in addresses):
-        raise VisionError(VIRTUAL_HINT)
+        raise VirtualEndpointError()
     target = addresses[0][4][0]
     if not proxy_url:
         return socket.create_connection((target, port), timeout, source_address)

@@ -661,11 +661,11 @@ def _read_companion(ocr_image):
 
 @router.post("/files/{digest}/reprocess", status_code=202)
 def reprocess(digest: Digest, app: AppService, request: Request, ocr_image: UploadFile | None = None,
-              title_only: bool = False, local_repair: bool = False):
+              title_only: bool = False, local_repair: bool = False, text_only: bool = False):
     if local_repair:
         require_local(request)
     return app.reprocess(digest, _read_companion(ocr_image), getattr(request.state, "device_id", None),
-                         title_only=title_only, local_repair=local_repair)
+                         title_only=title_only, local_repair=local_repair, text_only=text_only)
 
 
 @router.post("/capture", status_code=201)

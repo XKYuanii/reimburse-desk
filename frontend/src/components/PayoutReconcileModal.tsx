@@ -97,11 +97,11 @@ export function PayoutReconcileModal({ids,close,refresh,notify}:{
         {result.truncated && <p>已达搜索上限，仅显示已找到的组合。请缩小范围或指定必含、排除事项。</p>}
         {result.kind==='above_maximum' && <p>超过可选合计，{differenceLabel(cents!-result.maximum_cents)}。</p>}
         {result.kind==='below_minimum' && <p>低于必含合计，{differenceLabel(cents!-result.minimum_cents)}。</p>}
-        {unique && plan && <><h4>本次未匹配事项（未报） · {money(unmatched.reduce((s,i)=>s+(i.amount_cents??0),0))}</h4>
+        {unique && plan && <><h4>本次未匹配事项 · {money(unmatched.reduce((s,i)=>s+(i.amount_cents??0),0))}</h4>
           <p>{names(unmatched.map(i=>i.id))}</p><h4>匹配到账 · {money(plan.amount_cents)}</h4><p>{names(plan.matched_ids)}</p></>}
-        {result.kind==='exact' && !unique && !result.truncated && <>{summary('一定未报',result.certain_unpaid)}
-          {summary('一定已报',result.certain_paid)}{summary('待确定',result.uncertain)}</>}
-        {result.zero_ids.length>0 && summary('零元 · 金额无法判断',result.zero_ids)}
+        {result.kind==='exact' && !unique && !result.truncated && <>{summary('所有匹配方案均不包含',result.certain_unpaid)}
+          {summary('所有匹配方案均包含',result.certain_paid)}{summary('随方案变化',result.uncertain)}</>}
+        {result.zero_ids.length>0 && summary('零元项，无法凭到账金额判断',result.zero_ids)}
         {result.kind==='approximate' && <p>没有精确匹配。以下按差额从小到大排列。</p>}
         {result.has_more && <p>精确方案超过 20 组，可调整约束继续收窄。</p>}
         {!unique && result.plans.map((p,n)=><label className="payout-plan" key={p.matched_ids.join(',')}><input type="radio" name="payout-plan"

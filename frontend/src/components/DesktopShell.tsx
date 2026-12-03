@@ -1,19 +1,19 @@
+import type { Notify } from '../api'
 import { useExpenseContextMenu } from './ExpenseMenu'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { errorText, get, money, type Expense } from '../api'
-import { hideToTray, isDesktop, isMaximized, localWorkspace, minimizeWindow, openDataDir, startWindowDrag, toggleMaximize } from '../desktop/bridge'
+import { errorText, money, phoneDestination, type Expense } from '../api'
+import { hideToTray, isDesktop, isMaximized, minimizeWindow, openDataDir, startWindowDrag, toggleMaximize } from '../desktop/bridge'
 import { ThemeImage, useAppearance } from '../theme/appearance'
 import { Icon, type IconName } from '../ui'
 
-type Notice = (message: string) => void
-export function TitleBar({ search, notify }: { search: () => void; notify: Notice }) {
+export function TitleBar({ search, notify }: { search: () => void; notify: Notify }) {
   const { dark, toggleDark, theme, toggleClean, ready } = useAppearance()
   const [max, setMax] = useState(false)
   const press = useRef<{ x: number; y: number } | null>(null)
-  function run(task: Promise<unknown>) { void task.catch(e => notify(errorText(e))) }
+  function run(task: Promise<unknown>) { void task.catch(e => notify(errorText(e),'error')) }
   useEffect(() => {
     if (!isDesktop()) return
-    const sync = () => { void isMaximized().then(setMax).catch(e => notify(errorText(e))) }
+    const sync = () => { void isMaximized().then(setMax).catch(e => notify(errorText(e),'error')) }
     sync(); window.addEventListener('resize', sync)
     return () => window.removeEventListener('resize', sync)
   }, [notify])
@@ -47,19 +47,13 @@ export function SkinLayer({ slot }: { slot: 'canvas' | 'sidebar' }) {
     {background.source === 'builtin' ? <div className="builtin-background" /> : background.asset_id && <ThemeImage id={background.asset_id} alt="" />}
   </div>
 }
+const phone = phoneDestination()
 const destinations: [string, string, IconName][] = [
-  ['board', '报销单', 'board'], ['materials', '材料库', 'folder'], [localWorkspace() ? 'inbox' : 'capture', '手机快传', 'phone'], ['settings', '设置与关于', 'settings'],
+  ['board', '工作台', 'board'], ['materials', '材料库', 'folder'], [phone.page, phone.name, 'phone'], ['settings', '设置与关于', 'settings'],
 ]
-export function Sidebar({ route, items, count, connection, notify }: { route: string; items: Expense[]; count: number; connection: string; notify: Notice }) {
+export function Sidebar({ route, items, count, connection, network, notify }: { route: string; items: Expense[]; count: number; connection: string; network:boolean|null; notify: Notify }) {
   const contextMenu = useExpenseContextMenu()
-  const [network, setNetwork] = useState<boolean | null>(null)
-  useEffect(() => {
-    if (!localWorkspace() || connection !== 'online') return
-    const abort = new AbortController()
-    get<{ listen_lan: boolean | null }>('/settings/runtime', abort.signal).then(r => setNetwork(r.listen_lan)).catch(() => { })
-    return () => abort.abort()
-  }, [connection])
-  const nav = route.startsWith('expense/') ? 'board' : route === 'capture' && localWorkspace() ? 'inbox' : route
+  const nav = route.startsWith('expense/') ? 'board' : route === 'capture' ? phone.page : route
   const active = items.filter(i => !i.sealed).reverse()
   return <aside className="sidebar"><SkinLayer slot="sidebar" />
     <div className="desk-brand"><span className="brand-mark"><Icon name="layers" size={23} /></span><div><b>个人工作区</b><small>本地报销账本</small></div></div>
@@ -69,7 +63,7 @@ export function Sidebar({ route, items, count, connection, notify }: { route: st
       <i /><span>{i.title}</span><small className="amount">{money(i.amount_source === 'pending' ? null : i.claim_amount_cents)}</small></a>)}{!active.length && <small>暂无进行中的事项</small>}</div>
     <div className="sidebar-foot">
       <div className="engine-card"><Icon name="storage" size={18} /><div><b><i className={'engine-dot ' + connection} />{connection === 'online' ? '本地引擎已连接' : connection === 'offline' ? '本地引擎离线' : connection === 'pairing' ? '设备待配对' : '正在连接'}</b>
-        <small>{network === null ? '局域网状态未知' : network ? 'iPhone 快传就绪' : '仅本机'}</small></div>{isDesktop() && <button className="icon-button" title="打开数据目录" aria-label="打开数据目录" onClick={() => void openDataDir().catch(e => notify(errorText(e)))}><Icon name="folder" size={15} /></button>}</div>
+        {connection === 'online' && network != null && <small>{network ? '局域网接收已开启' : '仅本机'}</small>}</div>{isDesktop() && <button className="icon-button" title="打开数据目录" aria-label="打开数据目录" onClick={() => void openDataDir().catch(e => notify(errorText(e),'error'))}><Icon name="folder" size={15} /></button>}</div>
     </div>
   </aside>
 }

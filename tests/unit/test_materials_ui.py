@@ -1,7 +1,14 @@
 import subprocess
+import json
 import os
 import shutil
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
+
+import pytest
 
 
 def test_materials_clipboard_and_receipt(tmp_path):
@@ -16,6 +23,58 @@ def test_materials_clipboard_and_receipt(tmp_path):
 
 
 def test_board_export_and_preview_in_one_page(tmp_path):
+    run_page(tmp_path, "board-export.test.ts", "board-regression-passed")
+
+
+def test_material_library_in_one_page(tmp_path):
+    run_page(tmp_path, "material-library.test.ts", "material-library-passed",
+             snapshot=os.environ.get("MATERIAL_LIBRARY_SNAPSHOT"))
+
+
+@pytest.mark.parametrize("view", ["panel", "comparison"])
+def test_expense_originals_in_one_page(tmp_path, view, pdf):
+    # Serve one real PDF for the deferred thumbnail without opening a workspace.
+    (tmp_path / "page").mkdir()
+    (tmp_path / "page/payment.pdf").write_bytes(pdf(["付款回单", "金额 38.00"]))
+    run_page(tmp_path, "expense-originals.test.ts", view + "-passed",
+             snapshot=os.environ.get("ORIGINAL_" + view.upper() + "_SNAPSHOT"),
+             view=view, window_size="1024,660")
+
+
+def test_item_preview_defers_only_generated_names():
+    from backend.core.exporter import ExportItem, project_expense
+    from backend.core.models import ExpenseItem
+
+    item = ExpenseItem(id="example", title="scan", claim_amount_cents=0, auto_created=True)
+    entry = ExportItem(item, [])
+    assert project_expense(entry, None)[1] == "导出时编号"
+    assert project_expense(entry, 9)[1] == "报销事项09"
+    manual = item.model_copy(update={"title": "报销事项01", "title_locked": True})
+    assert project_expense(ExportItem(manual, []), None)[1] == "报销事项01"
+
+
+def test_dialog_feedback_in_one_page(tmp_path):
+    from backend.core.reconcile import solve
+
+    amounts = {"print": 10000, "delivery": 1500, "postage": 1500, "books": 9000, "zero": 0}
+    titles = ["会议资料印制", "样品配送", "资料邮寄", "专业书籍", "免费补寄"]
+    candidates = [dict(id=key, title=title, amount_cents=cents, progress="submitted",
+                       expense_date="2026-11-25", amount_version=1, state_version=1)
+                  for (key, cents), title in zip(amounts.items(), titles, strict=True)]
+    data = {str(cents): dict(scope="submitted", fallback=False, total_cents=sum(amounts.values()),
+                             candidates=candidates, skipped=[], skipped_count=0, premise="按已提交事项的金额试算。",
+                             result=solve(amounts, cents)) for cents in (0, 11500)}
+    (tmp_path / "page").mkdir()
+    (tmp_path / "page/payout.json").write_text(json.dumps(data), encoding="utf-8")
+    run_page(tmp_path, "dialog-feedback.test.ts", "dialogs-passed", view="dialogs",
+             window_size="1120,800", snapshot=tmp_path / "payout-reconcile.png")
+
+
+def test_paired_browser_silent_refresh(tmp_path):
+    run_page(tmp_path, "paired-refresh.test.ts", "paired-refresh-passed", paired=True)
+
+
+def run_page(tmp_path, entry, expected, snapshot=None, view="", window_size=None, *, paired=False):
     frontend = Path(__file__).resolve().parents[2] / "frontend"
     browser = (os.environ.get("UI_AUDIT_BROWSER") or shutil.which("chromium") or shutil.which("google-chrome")
                or next((str(p) for p in (
@@ -23,17 +82,56 @@ def test_board_export_and_preview_in_one_page(tmp_path):
                    Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe",
                ) if p.is_file()), None))
     assert browser, "请通过 UI_AUDIT_BROWSER 指定 Chromium 浏览器"
-    build = ("require('esbuild').buildSync({entryPoints:['tests/board-export.test.ts'],bundle:true,"
-             "jsx:'automatic',loader:{'.svg':'dataurl'},outfile:process.argv[1]})")
-    subprocess.run(["node", "-e", build, str(tmp_path / "board.js")], cwd=frontend, check=True)
-    page = tmp_path / "board.html"
-    theme = (frontend / "public/appearance.js").as_uri()
-    page.write_text(f'<!doctype html><meta charset="utf-8"><script src="{theme}"></script>'
-                    '<link rel="stylesheet" href="board.css"><div id="root"></div><script src="board.js"></script>',
+    build = ("require('esbuild').buildSync({entryPoints:[process.argv[1]],bundle:true,"
+             "jsx:'automatic',loader:{'.svg':'dataurl'},outfile:process.argv[2]})")
+    assets = tmp_path / "page"
+    assets.mkdir(exist_ok=True)
+    subprocess.run(["node", "-e", build, "tests/" + entry, str(assets / "page.js")], cwd=frontend, check=True)
+    page = assets / "page.html"
+    shutil.copyfile(frontend / "public/appearance.js", assets / "appearance.js")
+    page.write_text('<!doctype html><meta charset="utf-8"><script src="appearance.js"></script>'
+                    '<link rel="stylesheet" href="page.css"><div id="root"></div><script src="page.js"></script>',
                     encoding="utf-8")
-    result = subprocess.run([browser, "--headless=new", "--disable-gpu", "--disable-extensions",
-                             "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
-                             f"--user-data-dir={tmp_path / 'browser'}", "--virtual-time-budget=20000", "--dump-dom",
-                             page.as_uri()], capture_output=True, timeout=30, check=True)
-    dom = result.stdout.decode("utf-8")
-    assert "<body>board-regression-passed</body>" in dom, dom[-4000:]
+    # A loopback origin exercises the desktop management session. API responses stay in memory.
+    completed = Queue()
+
+    class PageHandler(SimpleHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/test-result":
+                self.send_error(404)
+                return
+            result = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
+            self.send_response(204)
+            self.end_headers()
+            completed.put(result)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(PageHandler, directory=str(assets))) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host = "paired.test" if paired else "127.0.0.1"
+            url = f"http://{host}:{server.server_port}/page.html?view={view}"
+            capture_args = (["--remote-debugging-port=0", "about:blank"] if view else
+                            [*(["--window-size=1240,900", "--virtual-time-budget=10000", f"--screenshot={snapshot}"]
+                                if snapshot else []), url])
+            with subprocess.Popen([browser, "--headless=new", "--disable-gpu", "--disable-extensions",
+                                   "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
+                                   *(["--host-resolver-rules=MAP paired.test 127.0.0.1", "--no-proxy-server"] if paired else []),
+                                   f"--user-data-dir={tmp_path / 'browser'}",
+                                   *capture_args]) as chromium:
+                try:
+                    if view:
+                        subprocess.run(["node", frontend / "tests/fixture-snapshot.mjs",
+                                        tmp_path / "browser/DevToolsActivePort", url, window_size, snapshot or ""],
+                                       check=True, timeout=30)
+                    result = completed.get(timeout=30)
+                    if snapshot and not view:
+                        assert chromium.wait(timeout=30) == 0
+                except Empty:
+                    raise AssertionError("单页回归未在 30 秒内完成") from None
+                finally:
+                    chromium.terminate()
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result == expected, result

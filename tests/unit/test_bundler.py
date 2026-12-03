@@ -1,12 +1,28 @@
 from datetime import date, timedelta
 from hashlib import sha256
 from itertools import permutations
+from pathlib import Path
 
-from backend.core.bundler import Transaction, candidate_pairs, draft_title, reconcile_expense, relation, transaction_payment
+from backend.core.bundler import Transaction, candidate_pairs, draft_title, reconcile_expense, relation, transaction_fingerprint, transaction_payment
 from backend.core.models import ExpenseItem, InvoiceRecord, SourceFile
 
 
 DAY = date(2026, 1, 8)
+
+
+def test_v18_material_storage_and_transaction_fingerprint():
+    # Byte-for-byte round trip of JSON written by the previous strict SourceFile model.
+    legacy = (Path(__file__).parent / "fixtures/source-v18.json").read_text(encoding="utf8").strip()
+    record = SourceFile.model_validate_json(legacy)
+    assert record.source_json() == legacy
+    allocation = 100
+    fingerprint = sha256(repr(("t", "e", [(legacy, allocation)])).encode()).hexdigest()
+    diagnosed = record.model_copy(update={"llm_error_code": "vision", "text_llm_notice_code": "text"})
+    assert SourceFile.model_validate_json(diagnosed.source_json()) == diagnosed
+    for material in (record, diagnosed):
+        assert transaction_fingerprint(Transaction("t", "e", (material,), {material.sha256: allocation})) == fingerprint
+    changed = diagnosed.model_copy(update={"amount_cents": 141})
+    assert transaction_fingerprint(Transaction("t", "e", (changed,), {record.sha256: allocation})) != fingerprint
 
 
 def material(role, label, cents=7000, **fields):

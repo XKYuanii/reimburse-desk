@@ -1,3 +1,4 @@
+import type { Notify } from './api'
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   ApiError,
@@ -5,16 +6,18 @@ import {
   deviceToken,
   errorText,
   expensePath,
+  expenseProgress,
   friendlyMessage,
   findCapture,
   get,
   groupModeNames,
   jobStatusNames,
+  localDateTime,
   mutate,
   redeemCode,
   request,
   roleNames,
-  uploadCapture,
+  currentSessionGuard, uploadCapture,
   type CaptureReceipt,
   type Category,
   type Expense,
@@ -33,6 +36,8 @@ interface QueuedFile extends PendingCapture {
   error?: string
   invalidGroup?: boolean
 }
+
+type CaptureList = {status:'loading'} | {status:'failed'; error:string} | {status:'ready'; rows:CaptureReceipt[]}
 
 function PngUpload({ disabled, upload }: { disabled: boolean; upload: (file: File) => void }) {
   const input = useRef<HTMLInputElement>(null)
@@ -99,7 +104,7 @@ export function CaptureView({
   files: SourceFile[]
   productNameDigest: string | null
   refresh: () => Promise<void>
-  notify: (message: string) => void
+  notify: Notify
   token: string
   changeToken: (value: string) => void
 }) {
@@ -114,8 +119,7 @@ export function CaptureView({
   const [removing, setRemoving] = useState(false)
   const [removeError, setRemoveError] = useState('')
   const [uploading, setUploading] = useState(false)
-  const [captures, setCaptures] = useState<CaptureReceipt[]>([])
-  const [capturesError, setCapturesError] = useState('')
+  const [captures, setCaptures] = useState<CaptureList>({status:'loading'})
   const [processing, setProcessing] = useState<string | null>(null)
   const [quickReason, setQuickReason] = useState<Record<string, { value: string; original: string }>>({})
   const [savingReasonId, setSavingReasonId] = useState<string | null>(null)
@@ -131,34 +135,36 @@ export function CaptureView({
     return () => { active = false }
   }, [])
 
-  const listVersion = useRef(0)
-  const loadCaptures = useCallback(async () => {
-    const version = ++listVersion.current
+  const pageActive = useRef(false)
+  const listRequest = useRef<AbortController | null>(null)
+  const loadCaptures = useCallback(async (showLoading = false) => {
+    if (!pageActive.current) return
+    listRequest.current?.abort()
+    const request = new AbortController()
+    listRequest.current = request
+    if (showLoading) setCaptures({status:'loading'})
     try {
-      const list = await get<CaptureReceipt[]>('/captures')
-      if (version !== listVersion.current) return
-      setCaptures(list)
-      setCapturesError('')
+      const rows = await get<CaptureReceipt[]>('/captures',request.signal)
+      if (!request.signal.aborted) setCaptures({status:'ready',rows})
     } catch (e) {
-      if (version !== listVersion.current) return
-      setCaptures([])
-      setCapturesError(errorText(e))
+      if (!request.signal.aborted) setCaptures({status:'failed',error:errorText(e)})
     }
   }, [])
 
   useEffect(() => {
-    void loadCaptures()
-    return () => { listVersion.current++ }
+    pageActive.current = true
+    void loadCaptures(true)
+    return () => { pageActive.current = false; listRequest.current?.abort() }
   }, [loadCaptures, token])
   // Auto-poll while background recognition jobs are active.
   useEffect(() => {
-    const hasActive = captures.some(c => c.job_status === 'queued' || c.job_status === 'running')
+    const hasActive = captures.status === 'ready' && captures.rows.some(c => c.job_status === 'queued' || c.job_status === 'running')
     if (!hasActive) return
-    const timer = window.setInterval(() => {
+    const timer = window.setTimeout(() => {
       void loadCaptures()
       void refresh()
     }, 1500)
-    return () => window.clearInterval(timer)
+    return () => window.clearTimeout(timer)
   }, [captures, loadCaptures, refresh])
 
   function saveToken(event: FormEvent) {
@@ -173,8 +179,8 @@ export function CaptureView({
     event.target.value = ''
     if (!chosen.length) return
     const invalid = chosen.find(file => !file.size || file.size > 32 * 1024 * 1024)
-    if (invalid) { notify(invalid.name + ' 为空或超过 32 MiB，请重新选择本批文件'); return }
-    if (groupMode === 'expense' && !targetExpenseId) { notify('请先选择报销事项，再添加材料'); return }
+    if (invalid) { notify(invalid.name + ' 为空或超过 32 MiB，请重新选择本批文件','error'); return }
+    if (groupMode === 'expense' && !selectedExpense) { notify('请先选择可编辑的报销事项，再添加材料','error'); return }
     const first = makeCaptureId()
     const queuedAt = Date.now()
     const next = chosen.map((file, position) => ({
@@ -191,16 +197,18 @@ export function CaptureView({
 
   async function sendPending() {
     if (!token.trim()) {
-      notify('请先填写或粘贴设备凭据')
+      notify('请先填写或粘贴设备凭据','error')
       return
     }
     const targets = queue.filter(q => q.status === 'pending' || q.status === 'error')
     if (!targets.length) return
+    const current = currentSessionGuard()
     setUploading(true)
     const groups = new Map<string, string | null>()
     const failedParents = new Set<string>()
     let okCount = 0
     for (const entry of targets) {
+      if (!current()) return
       setQueue(prev => prev.map(q => q.captureId === entry.captureId ? { ...q, status: 'uploading', error: undefined } : q))
       const form = new FormData()
       form.append('file', entry.file, entry.file.name)
@@ -236,7 +244,9 @@ export function CaptureView({
         form.append('title', entry.title)
         form.append('category', entry.category)
         form.append('reason', entry.reason)
+        if (!current()) return
         const receipt = existingReceipt ?? await uploadCapture(form)
+        if (!current()) return
         if (receipt.capture_id !== entry.captureId || receipt.size_bytes !== entry.file.size || receipt.sha256 !== digest) {
           throw new Error('电脑回执与待传文件不符，已保留原件，请重试')
         }
@@ -245,8 +255,11 @@ export function CaptureView({
         okCount += 1
         setQueue(prev => prev.map(q => q.captureId === entry.captureId ? { ...q, status: 'done', receipt, error: undefined } : q))
       } catch (e) {
+        if (!current()) return
         failedParents.add(entry.captureId)
-        invalidGroup ||= e instanceof ApiError && e.status === 404 && Boolean(entry.parentId || entry.groupMode === 'expense')
+        if (e instanceof ApiError && (entry.parentId || entry.groupMode === 'expense')) {
+          invalidGroup ||= e.status === 404 || (e.status === 409 && /事项已提交或已报销|事项已封板/.test(e.message))
+        }
         setQueue(prev => prev.map(q => q.captureId === entry.captureId ? { ...q, status: 'error', invalidGroup, error: errorText(e) } : q))
       }
     }
@@ -284,7 +297,7 @@ export function CaptureView({
       await request('/files/' + digest + '/reprocess' + (titleOnly ? '?title_only=true' : ''), { method: 'POST', body: form })
       await Promise.all([loadCaptures(), refresh()])
       notify(titleOnly ? '已提交商品名补识别，可稍后在材料库查看' : '已提交重新识别')
-    } catch (e) { notify(errorText(e)) } finally { setProcessing(null) }
+    } catch (e) { notify(errorText(e),'error') } finally { setProcessing(null) }
   }
 
   async function saveQuickReason(item: Expense) {
@@ -297,7 +310,7 @@ export function CaptureView({
       await refresh()
       notify('事由已保存')
     } catch (e) {
-      notify(errorText(e))
+      notify(errorText(e),'error')
     } finally {
       setSavingReasonId(null)
     }
@@ -305,7 +318,9 @@ export function CaptureView({
 
   const pendingCount = queue.filter(q => q.status === 'pending' || q.status === 'error').length
   const failedCount = queue.filter(q => q.status === 'error').length
-  const recentExpenses = [...items].reverse().slice(0, 5)
+  const editableExpenses = items.filter(item => expenseProgress(item) === 'unsubmitted').reverse()
+  const selectedExpense = editableExpenses.find(item => item.id === targetExpenseId)
+  const recentExpenses = editableExpenses.slice(0, 5)
   const byDigest = new Map(files.map(file => [file.sha256, file]))
   const target = productNameDigest ? byDigest.get(productNameDigest) : undefined
 
@@ -325,7 +340,7 @@ export function CaptureView({
     <section className="card capture-card">
       <div className="section-head">
         <div className="heading-icon"><Icon name="phone" size={19} /><h2>上传材料</h2></div>
-        <span className={'badge ' + (token && !capturesError ? 'green' : 'red')}><i />{token ? (capturesError ? '请核对凭据或连接' : '已配对') : '未填凭据'}</span>
+        <span className={'badge ' + (token && captures.status !== 'failed' ? 'green' : 'red')}><i />{token ? (captures.status === 'failed' ? '请核对凭据或连接' : '已配对') : '未填凭据'}</span>
       </div>
 
       <details><summary>手动管理设备凭据</summary><form className="token-bar" onSubmit={saveToken}>
@@ -350,9 +365,9 @@ export function CaptureView({
 
         {groupMode === 'expense' && (
           <label className="capture-field">指定报销事项
-            <select value={targetExpenseId} onChange={e => setTargetExpenseId(e.target.value)}>
+            <select value={selectedExpense?.id ?? ''} onChange={e => setTargetExpenseId(e.target.value)}>
               <option value="">请选择事项…</option>
-              {[...items].reverse().map(it => <option key={it.id} value={it.id}>{it.title}</option>)}
+              {editableExpenses.map(it => <option key={it.id} value={it.id}>{it.title}</option>)}
             </select>
           </label>
         )}
@@ -392,7 +407,7 @@ export function CaptureView({
           accept=".pdf,.ofd,.xml,image/*,.heic,.heif"
           onChange={enqueueFiles}
         />
-        <button type="button" className="btn secondary" onClick={() => fileInput.current?.click()} disabled={uploading || !queueReady}>
+        <button type="button" className="btn secondary" onClick={() => fileInput.current?.click()} disabled={uploading || !queueReady || (groupMode === 'expense' && !selectedExpense)}>
           <Icon name="upload" size={16} />选择材料
         </button>
         <button type="button" className="btn primary" disabled={uploading || !pendingCount} onClick={() => void sendPending()}>
@@ -408,18 +423,20 @@ export function CaptureView({
       {queueError && <p className="error" role="alert">{queueError}</p>}
       {queue.length > 0 && (
         <ul className="queue-list" aria-label="本次上传队列">
-          {queue.map(entry => (
-            <li key={entry.captureId} className="queue-row" data-status={entry.status}>
+          {queue.map(entry => {
+            const canReassign = (entry.status === 'pending' || entry.status === 'error') && (entry.invalidGroup ||
+              (entry.groupMode === 'expense' && items.some(it => it.id === entry.expenseId && expenseProgress(it) !== 'unsubmitted')))
+            return <li key={entry.captureId} className="queue-row" data-status={entry.status}>
               <div>
                 <strong>{entry.file.name}</strong>
                 <small>{groupModeNames[entry.groupMode]} · {(entry.file.size / 1024).toFixed(1)} KB</small>
                 {entry.error && <p className="error">{entry.error}</p>}
-                {entry.status === 'error' && <div className="actions">
-                  {entry.invalidGroup && <>
+                {(canReassign || entry.status === 'error') && <div className="actions">
+                  {canReassign && <>
                     <button className="text-button" disabled={uploading} onClick={() => void changePending(entry, 'new')}>改派为新建</button>
                     <button className="text-button" disabled={uploading} onClick={() => void changePending(entry, 'none')}>改派为仅入库</button>
                   </>}
-                  <button className="text-button danger" disabled={uploading} onClick={() => { setRemoveError(''); setRemoveTarget(entry) }}>移除该待传项</button>
+                  {entry.status === 'error' && <button className="text-button danger" disabled={uploading} onClick={() => { setRemoveError(''); setRemoveTarget(entry) }}>移除该待传项</button>}
                 </div>}
               </div>
               <span className={'badge ' + (entry.status === 'done' ? 'green' : entry.status === 'error' ? 'red' : '')}>
@@ -429,24 +446,25 @@ export function CaptureView({
                       : '失败 · 可补传'}
               </span>
             </li>
-          ))}
+          })}
         </ul>
       )}
     </section>
 
     <section className="card capture-card">
       <div className="section-head">
-        <div className="heading-icon"><Icon name="clock" size={19} /><h2>最近手机采集与识别状态</h2></div>
-        <button type="button" className="text-button" onClick={() => { void loadCaptures(); void refresh() }}>
-          <Icon name="refresh" size={14} />刷新
+        <div className="heading-icon"><Icon name="clock" size={19} /><h2>最近上传与识别状态</h2></div>
+        <button type="button" className="text-button" onClick={() => { void loadCaptures(true); void refresh() }}>
+          <Icon name="refresh" size={14} />{captures.status === 'failed' ? '重试' : '刷新'}
         </button>
       </div>
-      {capturesError && <p className="error">{capturesError}</p>}
-      {!captures.length ? (
-        <p className="empty-text">暂无手机采集记录。配对后可通过 iPhone 快捷指令或上方按钮一键传图。</p>
+      {captures.status === 'loading' ? <p className="empty-text" role="status">正在读取采集记录…</p> :
+        captures.status === 'failed' ? <p className="error" role="alert">{captures.error}</p> :
+        !captures.rows.length ? (
+        <p className="empty-text">暂无上传记录。配对后可通过 iPhone 快捷指令或上方按钮一键传图。</p>
       ) : (
         <ul className="queue-list">
-          {captures.slice(0, 20).map(c => {
+          {captures.rows.slice(0, 20).map(c => {
             const source = byDigest.get(c.sha256)
             const needsReview = c.job_status === 'done' && source && source.status !== 'parsed'
             return (
@@ -455,7 +473,7 @@ export function CaptureView({
                 <strong>{source?.item_title || (source && roleNames[source.role]) || c.original_name}</strong>
                 {source && <small>原文件 · {c.original_name}</small>}
                 <small>
-                  {c.format.toUpperCase()} · {groupModeNames[c.group_mode]} · {c.received_at.replace('T', ' ').replace('Z', '')}
+                  {c.format.toUpperCase()} · {groupModeNames[c.group_mode]} · {localDateTime(c.received_at)}
                   {c.expense_id && <> · <a href={'#expense/' + c.expense_id}>查看事项</a></>}
                 </small>
                 {c.job_error && <p className="error">{friendlyMessage(c.job_error, '请核对原件并重新识别')}</p>}

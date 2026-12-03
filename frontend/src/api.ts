@@ -1,5 +1,8 @@
 import { getDesktopRuntimeInfo, isDesktop, localWorkspace, saveExportFile } from './desktop/bridge'
 
+export interface Notice { message:string; kind:'success'|'error'|'info' }
+export type Notify = (message:string, kind?:Notice['kind'])=>void
+
 export const roleNames = {
   payment: '支付记录', invoice: '发票', detail: '订单详情', itinerary: '行程单', other: '其他材料',
 } as const
@@ -36,7 +39,7 @@ export const jobStatusNames: Record<JobStatus, string> = {
 }
 export interface SyncState {
   revision: number
-  listen_lan: boolean
+  listen_lan: boolean | null
   active_jobs: {sha256: string; status: 'queued' | 'running'; title_only: boolean}[]
 }
 export interface DeviceRecord {
@@ -96,7 +99,9 @@ export interface SourceFile extends Pick<Orientation, 'rotation' | 'rotation_ver
   role_source?: 'filename' | 'llm' | null
   ocr_error: string | null
   llm_error?: string | null
+  llm_error_code?: string | null
   text_llm_notice?: string | null
+  text_llm_notice_code?: string | null
   status: keyof typeof parseNames
   amount_cents: number | null
   event_date: string | null
@@ -186,9 +191,22 @@ export interface Expense extends ExpenseFields {
   attachments: Attachment[]
 }
 
+export function expenseProgress(item: Expense) {
+  return item.legacy_sealed || (item.progress === 'unsubmitted' && item.sealed) ? 'legacy' : item.progress
+}
+export function isReadyForSubmission(item: Expense) {
+  return expenseProgress(item) === 'unsubmitted' && item.status.light === 'green'
+}
 export function confirmedClaim(item: Expense) {
   return item.progress === 'unsubmitted' ? item.confirmed_amount_cents : item.submitted_amount_cents
 }
+export function claimSummary(items: Expense[]) {
+  const known = items.map(confirmedClaim).filter(cents => cents != null)
+  const unknown = items.length - known.length
+  const cents = items.length && !known.length ? null : known.reduce((sum, amount) => sum + amount, 0)
+  return { cents, known: known.length, unknown, pending: unknown ? ' · 金额待核对 ' + unknown + ' 笔' : '' }
+}
+
 export function displayClaim(item: Expense) {
   return item.progress === 'unsubmitted' && item.amount_source !== 'pending' ? item.claim_amount_cents : confirmedClaim(item)
 }
@@ -263,11 +281,35 @@ export function storeToken(value: string) {
   else localStorage.removeItem(TOKEN_KEY)
 }
 
+export function localDateTime(value: string) {
+  return new Date(value).toLocaleString('zh-CN')
+}
+
+export function workspaceCredential(page = readRoute().page) {
+  return localWorkspace() && page !== 'capture' ? '' : deviceToken()
+}
+
+export function workspaceScope(page = readRoute().page) {
+  return localWorkspace() && page !== 'capture' ? 'local' : 'device'
+}
+
+// Requests in ordinary views share a generation until the workspace reconnects.
+let generation = 0
+export function invalidateWorkspaceSession() { generation++ }
+export function currentSessionGuard() {
+  const started = generation, scope = workspaceScope(), token = workspaceCredential()
+  return () => started === generation && !isWorkspaceExpired() && workspaceScope() === scope && workspaceCredential() === token
+}
+
+export function phoneDestination() {
+  return localWorkspace() ? {page:'inbox', name:'手机收件'} : {page:'capture', name:'手机快传'}
+}
+
 export function readRoute() {
   const [page, query] = location.hash.slice(1).split('?')
   const params = new URLSearchParams(query)
   const code = (page === 'capture' && params.get('code')) || new URLSearchParams(location.search).get('code')
-  return { page: page === 'settings/phone' ? 'settings' : page === 'inbox' && !localWorkspace() ? 'capture' : page || (code || location.pathname.replace(/\/$/, '') === '/capture' ? 'capture' : 'board'), code, settingsTab: page === 'settings/phone' ? 'network' : params.get('tab'), materialDigest: params.get('file'), productNameDigest: params.get('product_name') }
+  return { page: page === 'settings/phone' ? 'settings' : page === 'inbox' && !localWorkspace() ? 'capture' : page || (code || location.pathname.replace(/\/$/, '') === '/capture' ? 'capture' : 'board'), code, settingsTab: page === 'settings/phone' ? 'network' : params.get('tab'), modelFocus: params.get('virtual_ip'), materialDigest: params.get('file'), productNameDigest: params.get('product_name') }
 }
 
 export function clearPairingCode() {
@@ -281,7 +323,7 @@ export function clearPairingCode() {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) { super(message) }
+  constructor(readonly status: number, message: string, readonly code?: string) { super(message) }
 }
 
 export const staleWorkspaceMessage = '工作区或后台服务已变更，当前窗口已停止读写。请从托盘完全退出后重新打开报销台，或刷新窗口重新连接。'
@@ -290,7 +332,9 @@ export const isWorkspaceExpired = () => workspaceExpired
 
 export async function request(path: string, init?: RequestInit) {
   let response: Response
-  const token = !localWorkspace() || readRoute().page === 'capture' || path === '/session' || path === '/capture' ? deviceToken() : ''
+  const current = currentSessionGuard()
+  const requestToken = () => path === '/session' || path === '/capture' ? deviceToken() : workspaceCredential()
+  const token = new Headers(init?.headers).get('X-Device-Token') ?? requestToken()
   const desktop = isDesktop()
   if (workspaceExpired) throw new ApiError(409, staleWorkspaceMessage)
   try {
@@ -305,14 +349,15 @@ export async function request(path: string, init?: RequestInit) {
       base = info.backend_url
     }
     if (workspaceExpired) throw new ApiError(409, staleWorkspaceMessage)
+    if (!current() && !path.startsWith('/devices/')) throw new DOMException('工作区会话已切换', 'AbortError')
     response = await fetch(base + '/api' + path, { ...init, headers, redirect: 'error', cache: 'no-store' })
   } catch (e) {
     if (init?.signal?.aborted || e instanceof ApiError) throw e
     throw new Error('无法连接本地服务，请检查连接后重试')
   }
   if (!response.ok) {
-    if (response.status === 401 && !path.startsWith('/devices') && path !== '/session' && deviceToken() === token) {
-      window.dispatchEvent(new Event('workspace-unauthorized'))
+    if (response.status === 401 && !init?.signal?.aborted && !path.startsWith('/devices') && path !== '/session' && current() && workspaceCredential() === token) {
+      window.dispatchEvent(new CustomEvent('workspace-unauthorized', {detail:token}))
     }
     const data = await response.json().catch(() => ({}))
     if (desktop && response.status === 409 && data?.code === 'workspace_instance_changed') {
@@ -325,7 +370,7 @@ export async function request(path: string, init?: RequestInit) {
     const fallback = requestFailures[response.status] ?? '本地服务暂时无法完成请求，请稍后重试'
     const details = Array.isArray(data?.detail) ? data.detail.map((entry: { msg?: unknown } | null) => entry?.msg) : [data?.detail]
     const messages = details.map((detail: unknown) => friendlyMessage(detail, fallback))
-    throw new ApiError(response.status, [...new Set(messages)].join('；') || fallback)
+    throw new ApiError(response.status, [...new Set(messages)].join('；') || fallback, typeof data?.code === 'string' ? data.code : undefined)
   }
   // Title requests wake the scheduler once the submitting view has recorded the acknowledgement.
   if (init?.method === 'POST' && !path.endsWith('/reprocess?title_only=true') &&
@@ -361,16 +406,17 @@ export async function redeemCode(code: string): Promise<string> {
   return result.token
 }
 
-export async function authorizeLink(code: string) {
-  if (deviceToken()) {
+export async function authorizeLink(code: string, exchange = redeemCode) {
+  const token = deviceToken()
+  if (token) {
     try {
       await request('/session')
-      return
+      return token
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 401)) throw e
     }
   }
-  storeToken(await redeemCode(code))
+  return exchange(code)
 }
 export async function exportSelected(items: Expense[]) {
   if (!items.length) throw new Error('请先选择报销事项')
@@ -378,9 +424,11 @@ export async function exportSelected(items: Expense[]) {
   const pending = items.filter(i=>i.progress==='unsubmitted' && !i.sealed).map(i=>({
     version:expenseSnapshot(i), title:i.title, pendingAmount:i.confirmed_amount_cents===null,
   }))
+  const current = currentSessionGuard()
   const response = await mutate('/export','POST',snapshot)
-  const saved = await saveExportFile(response, '报销材料.zip')
-  if (!saved) return null
+  if (!current()) return null
+  const saved = await saveExportFile(response, '报销材料.zip', current)
+  if (!current() || !saved) return null
   return {...saved, pending, message: saved.path ? '报销材料已保存' : '已开始下载报销材料'}
 }
 export async function downloadZip(response: Response, filename: string) {

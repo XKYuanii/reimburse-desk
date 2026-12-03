@@ -268,7 +268,7 @@ def proposals(db, *, automatic=False):
     pending = db.execute("""SELECT 1 FROM recognition_jobs WHERE status IN ('queued','running') LIMIT 1""").fetchone()
 
     snapshots = {} if automatic else {owner: (tuple(items[owner]), tuple(transaction_fingerprint(t) for t in ts),
-                                             tuple(f.model_dump_json() for f in scoped.get(owner, ())))
+                                             tuple(f.source_json(diagnostics=False) for f in scoped.get(owner, ())))
                                       for owner, ts in owners.items() if owner in items}
 
     def key_for(kind, parts):

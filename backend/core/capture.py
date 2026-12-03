@@ -111,7 +111,7 @@ def merge_background_parse(current: SourceFile, parsed: SourceFile, *, first_cap
     if (current.manual_role and parsed.role != current.role
             and (parsed.vision_candidate or (current.role_version and not first_capture))):
         return current.model_copy(update={"vision_candidate": parsed.vision_candidate, "llm_error": parsed.llm_error,
-                                          "ocr_error": parsed.ocr_error})
+                                          "llm_error_code": parsed.llm_error_code, "ocr_error": parsed.ocr_error})
     semantics = {key: getattr(parsed, key) for key in (
         "merchant", "item_title", "order_no", "payment_no", "remarks", "paid_amount_cents",
         "list_amount_cents", "discount_amount_cents", "extracted_facts", "paid_at", "ordered_at",
@@ -120,6 +120,8 @@ def merge_background_parse(current: SourceFile, parsed: SourceFile, *, first_cap
     semantics["paid_amount_cents"] = parsed.paid_amount_cents
     semantics["extracted_facts"] = parsed.extracted_facts
     semantics["text_llm_notice"] = parsed.text_llm_notice
+    semantics["text_llm_notice_code"] = parsed.text_llm_notice_code
+    semantics["llm_error_code"] = parsed.llm_error_code
     semantics["vision_candidate"] = parsed.vision_candidate
     if parsed.llm_error:
         keep_role = current.manual_role or current.role != "other"

@@ -1,3 +1,4 @@
+import type { Notify } from '../api'
 import {createContext, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode} from 'react'
 import {createPortal} from 'react-dom'
 import {errorText, progressNames, progressRequest, type Expense, type Progress} from '../api'
@@ -39,17 +40,17 @@ export function useExpenseContextMenu() {
 export function ProgressBadge({item}:{item:Expense}) {
   const menu = useContext(MenuContext)
   const button = useRef<HTMLButtonElement>(null)
-  return <button ref={button} type="button" className="progress-badge" aria-label={'更改'+item.title+'的报销进度'}
+  return <button ref={button} type="button" className="progress-badge"
     aria-haspopup="menu" aria-expanded={menu?.popup?.kind==='progress' && menu.popup.item.id===item.id && menu.popup.trigger===button.current}
     onClick={e=>{
       e.stopPropagation()
       const trigger = e.currentTarget, box = trigger.getBoundingClientRect()
       menu?.open({item,kind:'progress',trigger,x:box.left,y:box.bottom+3})
-    }}><Status item={item}/></button>
+    }}><span className="visually-hidden">更改{item.title}的报销进度，当前状态：</span><Status item={item}/></button>
 }
 
 export function ExpenseMenus({children,refresh,notify,onExport,onDelete}:{
-  children:ReactNode; refresh:()=>Promise<void>; notify:(message:string)=>void
+  children:ReactNode; refresh:()=>Promise<void>; notify:Notify
   onExport:(ids:string[])=>Promise<void>; onDelete:(item:Expense)=>void
 }) {
   const [popup,setPopup] = useState<Popup|null>(null)
@@ -80,7 +81,7 @@ export function ExpenseMenus({children,refresh,notify,onExport,onDelete}:{
     if (changing.current.has(item.id)) return
     changing.current.add(item.id)
     try { await progressRequest(target,[item]); notify('已更改为'+progressNames[target]) }
-    catch(e) {notify(errorText(e))}
+    catch(e) {notify(errorText(e),'error')}
     finally {try {await refresh()} finally {changing.current.delete(item.id)}}
   }
   function navigate(e:KeyboardEvent<HTMLDivElement>) {

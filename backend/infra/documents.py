@@ -353,7 +353,8 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
                          and known_amount is None and evidence not in ("账单详情", "支付凭证", "付款记录", "订单详情"))
             candidate = VisionCandidate(role=result.role, amount_cents=result.amount_cents,
                                         event_date=result.event_date, invoice=result.invoice, conflicts=conflicts, weak_role=weak_role)
-            updates = {"vision_candidate": candidate, "role_review_required": local.role_review_required or weak_role}
+            updates = {"vision_candidate": candidate, "role_review_required": local.role_review_required or weak_role,
+                       "llm_error": None, "llm_error_code": None}
             if role == result.role and "payment" not in conflicts and "invoice" not in conflicts:
                 if local.event_date is None:
                     updates["event_date"] = result.event_date
@@ -379,4 +380,4 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
     except llm_vision.VisionCancelled:
         return local
     except llm_vision.VisionError as exc:
-        return local.model_copy(update={"llm_error": str(exc)})
+        return local.model_copy(update={"llm_error": str(exc), "llm_error_code": exc.code})

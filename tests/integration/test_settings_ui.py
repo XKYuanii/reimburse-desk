@@ -1,9 +1,11 @@
+import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
 from test_backup_and_settings import Registry
+from backend.infra.settings import VirtualEndpointError, VisionError
 
 
 def test_saved_settings_survive_tab_switches(server, tmp_path):
@@ -12,11 +14,13 @@ def test_saved_settings_survive_tab_switches(server, tmp_path):
     site.mkdir()
     bundle = (
         "require('esbuild').buildSync({entryPoints:['tests/settings.test.tsx'], bundle:true,"
-        "jsx:'automatic', outfile:process.argv[1]})"
+        "jsx:'automatic', loader:{'.svg':'dataurl'}, outfile:process.argv[1]})"
     )
     subprocess.run(["node", "-e", bundle, str(site / "settings.js")], cwd=frontend, check=True)
+    shutil.copyfile(frontend / "public/appearance.js", site / "appearance.js")
     (site / "index.html").write_text(
-        '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="/settings.js"></script>',
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><script src="/appearance.js"></script>'
+        '<link rel="stylesheet" href="/settings.css"><div id="root"></div><script src="/settings.js"></script>',
         encoding="utf-8",
     )
 
@@ -32,15 +36,23 @@ def test_saved_settings_survive_tab_switches(server, tmp_path):
 
     def model_reply(request, timeout):
         assert request.full_url.endswith("/v1/responses")
+        model = json.loads(request.data)["model"]
+        if model.startswith("virtual-"):
+            raise VirtualEndpointError()
+        errors = {"dns": "模型域名 DNS 解析失败，请检查服务地址", "auth": "模型服务鉴权失败（HTTP 401），请检查密钥与权限",
+                  "private": "大模型端点解析到非公网地址"}
+        if model in errors:
+            raise VisionError(errors[model])
         return b'{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\\"ok\\":true}"}]}]}'
 
     with server(static_dir=site, start_worker=False, llm_transport=model_reply, autostart_registry=Registry()) as api:
         page = subprocess.run(
             [str(browser), "--headless=new", "--disable-gpu", "--disable-extensions",
              "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
-             f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", "--virtual-time-budget=30000",
+             f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", "--window-size=1240,1160", "--virtual-time-budget=30000",
+             *([f"--screenshot={snapshot}"] if (snapshot := os.getenv("SETTINGS_UI_SNAPSHOT")) else []),
              f"http://127.0.0.1:{api.port}/#settings?tab=models"],
             capture_output=True, timeout=30, check=True,
         )
     dom = page.stdout.decode("utf-8")
-    assert "<body>settings-regression-passed</body>" in dom, dom
+    assert 'data-settings-test="passed"' in dom, dom

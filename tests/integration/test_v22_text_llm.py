@@ -107,6 +107,56 @@ def test_failure_keeps_local_evidence_and_receipt(tmp_path, failure):
         assert db.execute("SELECT COUNT(*) FROM text_llm_cache").fetchone()[0] == 0
 
 
+def test_parsed_detail_retries_text_only_and_preserves_local_fields(tmp_path, monkeypatch):
+    from backend.core.models import InvoiceRecord
+    from backend.infra.bundles import StateConflict
+
+    calls = []
+    def send(request, timeout):
+        calls.append(request)
+        if len(calls) <= 2:
+            raise TimeoutError()
+        return envelope({"item_title": "合成纸张"})
+
+    service = setup_service(tmp_path, send)
+    service.settings.update({"text_llm": {"enabled": True}})
+    record, receipt = intake(service, "订单详情\n订单编号:QA000199\n实付款:16.00\n品名:合成纸张")
+    assert record.status == "parsed" and record.role == "detail" and record.text_llm_notice
+    assert not record.llm_error and not record.ocr_error and receipt.job_status == "done"
+    digest = record.sha256
+    def read():
+        with service.db.transaction() as db:
+            return source(db, digest)
+    def retry(**options):
+        return service.reprocess(digest, None, None, **options)
+    monkeypatch.setattr(service, "_enhance_image", lambda *args: pytest.fail("字段整理重试调用了视觉模型"))
+    queued = retry()
+    assert retry(text_only=True)["job_id"] == queued["job_id"]
+    assert service.process_next_job()
+    failed = read()
+    excluded = {"text_llm_notice", "text_llm_notice_code"}
+    assert failed.text_llm_notice and failed.model_dump(exclude=excluded) == record.model_dump(exclude=excluded)
+    retry(text_only=True)
+    assert service.process_next_job()
+    saved = read()
+    assert saved.item_title == "合成纸张" and not saved.text_llm_notice and not saved.text_llm_notice_code
+    assert saved.order_no == record.order_no and saved.paid_amount_cents == record.paid_amount_cents == 1600
+    assert all(f in saved.extracted_facts for f in record.extracted_facts)
+    with pytest.raises(StateConflict):
+        retry(text_only=True)
+    with service.db.transaction(write=True) as db:
+        service._save_source(db, failed)
+    retry(text_only=True)
+    service.seal(receipt.expense_id, True)
+    with pytest.raises(StateConflict):
+        retry(text_only=True)
+    assert service.process_next_job() and read() == failed and len(calls) == 3
+    service.seal(receipt.expense_id, False)
+    service.verify_invoice(digest, InvoiceRecord(invoice_no="1"*20, amount_cents=1600))
+    with pytest.raises(StateConflict):
+        retry(text_only=True)
+
+
 def test_api_draft_secret_binding_and_test_budget(server):
     seen = []
     def send(request, timeout):
@@ -497,12 +547,14 @@ def test_virtual_opt_in_and_dns_error(monkeypatch):
     def unresolved(*args, **kwargs):
         raise socket.gaierror()
     monkeypatch.setattr(socket, "getaddrinfo", unresolved)
-    with pytest.raises(llm_vision.VisionError, match="DNS"):
+    with pytest.raises(llm_vision.VisionError, match="DNS") as dns:
         llm_vision._connect_public(("model.example.com", 443), 1)
+    assert dns.value.code is None
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("198.18.0.1", 443))])
     monkeypatch.setattr(socket, "create_connection", lambda address, *_: address)
-    with pytest.raises(llm_vision.VisionError, match="高级连接设置"):
+    with pytest.raises(llm_vision.VisionError, match="高级连接设置") as virtual:
         llm_vision._connect_public(("model.example.com", 443), 1)
+    assert virtual.value.code == "model_endpoint_virtual_ip"
     assert llm_vision._connect_public(("model.example.com", 443), 1, allow_virtual_ip=True) == ("198.18.0.1", 443)
 
 

@@ -1,6 +1,7 @@
 import { RoleSelect } from './components/RoleSelect'
+import { comparisonPartner, expenseOriginals } from './expenseOriginals'
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { ApiError, canPreview, errorText, get, mutate, progressNames, request, type Expense, type Orientation, type SourceFile } from './api'
+import { ApiError, canPreview, errorText, expenseProgress, get, isReadyForSubmission, mutate, progressNames, request, type Expense, type Orientation, type SourceFile } from './api'
 
 import { isDesktop, localWorkspace, openOriginalFile, openUprightFile } from './desktop/bridge'
 
@@ -20,10 +21,25 @@ function releasePreview(url: string) {
 }
 
 export function FileOriginal({file, close}: {file: SourceFile; close: (viewed: boolean) => void}) {
+  const [viewed,setViewed] = useState(false)
+  return <Modal title={file.original_name} wide onClose={() => close(viewed)}>
+    <OriginalFileContent file={file} viewed={setViewed} downloaded={() => close(true)}/>
+  </Modal>
+}
+
+function PreviewFailure({reason,retry,label='读取原件失败'}:{reason:string;retry:()=>void;label?:string}) {
+  return <div className="preview-failure"><details><summary>{label}</summary><p>{reason}</p></details>
+    <button type="button" className="text-button" onClick={retry}>重试</button></div>
+}
+function OriginalFileContent({file, viewed, downloaded}: {
+  file: SourceFile; viewed?: (value:boolean) => void; downloaded?: () => void
+}) {
   const [url, setUrl] = useState('')
   const [xml, setXml] = useState('')
   const [error, setError] = useState('')
+  const [retry,setRetry] = useState(0)
   useEffect(() => {
+    setError('')
     const abort = new AbortController()
     let objectUrl = ''
     async function load() {
@@ -31,36 +47,47 @@ export function FileOriginal({file, close}: {file: SourceFile; close: (viewed: b
       const content = file.format === 'xml' ? await data.text() : ''
       if (!abort.signal.aborted) {
         objectUrl = URL.createObjectURL(data)
-        setUrl(objectUrl); setXml(content)
+        setUrl(objectUrl); setXml(content); viewed?.(!!content)
       }
     }
     void load().catch(e => { if (!abort.signal.aborted) setError(errorText(e)) })
     return () => { abort.abort(); if (objectUrl) window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500) }
-  }, [file.sha256, file.format])
-  return <Modal title={file.original_name} wide onClose={() => close(!!xml)}><div className="form-body">
+  }, [file.sha256, file.format, viewed, retry])
+  return <div className="form-body">
     {xml && <pre className="original-xml">{xml}</pre>}
-    {error ? <p className="error" role="alert">{error}</p> : url ?
-      <a className="text-button" href={url} download={file.original_name} onClick={() => close(true)}>下载原件</a> :
+    {error ? <PreviewFailure reason={error} retry={()=>setRetry(n=>n+1)}/> : url ?
+      <a className="text-button" href={url} download={file.original_name} onClick={downloaded}>下载原件</a> :
       <p role="status">正在读取原件…</p>}
-  </div></Modal>
+  </div>
 }
 
 interface PreviewProps {
   file: SourceFile; label: string; refresh: () => Promise<void>; locked?: boolean; thumbnail?: boolean; inline?: boolean
+  itemId?: string; candidate?:boolean; defer?: boolean
 }
 interface PreviewAsset { blob: Blob; url: string; pdf: boolean; hash: string|null; version: number }
-type SelectedPreview = {digest: string; label: string; seed: PreviewAsset|null; locked: boolean}
+type SelectedPreview = {digest: string; secondary?: string; itemId?: string; candidate?:boolean; label: string; seed: PreviewAsset|null; locked: boolean}
 const PreviewContext = createContext<((selected: SelectedPreview) => void)|null>(null)
 
-export function PreviewProvider({ files, items, refresh, children }: {
-  files: SourceFile[]; items: Expense[]; refresh: () => Promise<void>; children: ReactNode
+export function PreviewProvider({ files, items, currentItemId, route, refresh, children }: {
+  files: SourceFile[]; items: Expense[]; currentItemId?: string; route:string; refresh: () => Promise<void>; children: ReactNode
 }) {
-  const [selected,setSelected] = useState<SelectedPreview|null>(null)
+  const [selected,setSelected] = useState<(SelectedPreview & {route:string})|null>(null)
   const file = selected && files.find(f=>f.sha256 === selected.digest)
-  return <PreviewContext.Provider value={setSelected}>{children}
-    {selected && file && (canPreview(file) ? <PreviewDialog key={file.sha256} file={file} label={selected.label}
-      seed={selected.seed} refresh={refresh} close={()=>setSelected(null)}
-      locked={selected.locked || items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===file.sha256))}/> : <FileOriginal file={file} close={()=>setSelected(null)}/>)}
+  const item = selected?.itemId ? items.find(i=>i.id === selected.itemId && i.id === currentItemId) : undefined
+  const active = !!file && selected?.route === route && (!selected.itemId || !!item && (selected.candidate || item.attachments.some(a=>a.sha256 === file.sha256)))
+  const choices = item && file && !selected?.candidate ? expenseOriginals(item, files).flatMap(row => row.file && row.file.sha256 !== file.sha256 ? [row.file] : []) : []
+  const secondary = choices.find(f=>f.sha256 === selected?.secondary)
+  function protectedOriginal(digest: string) { return items.some(i=>i.sealed && i.attachments.some(a=>a.sha256 === digest)) }
+  useEffect(() => {
+    if (selected && !active) setSelected(null)
+    else if (selected?.secondary && !secondary) setSelected({...selected, secondary:undefined})
+  }, [selected, active, secondary])
+  return <PreviewContext.Provider value={next=>setSelected({...next,route})}>{children}
+    {active && file && selected && <PreviewDialog key={file.sha256} file={file} label={selected.label}
+      seed={selected.seed} refresh={refresh} close={()=>setSelected(null)} choices={choices} secondary={secondary}
+      compare={digest=>setSelected({...selected,secondary:digest})} secondaryLocked={!!secondary && protectedOriginal(secondary.sha256)}
+      locked={selected.locked || protectedOriginal(file.sha256)}/>}
   </PreviewContext.Provider>
 }
 
@@ -114,50 +141,79 @@ export function OriginalPreview(props: PreviewProps) {
   return <PreviewTrigger key={props.file.sha256} {...props}/>
 }
 
-function PreviewTrigger({ file, label, refresh, locked=false, thumbnail=false, inline=false }: PreviewProps) {
+function PreviewTrigger({ file, label, refresh, locked=false, thumbnail=false, inline=false, itemId, candidate, defer=false }: PreviewProps) {
   const select = useContext(PreviewContext)
-  const {asset,error} = usePreviewAsset('/files/'+file.sha256,file.rotation_version ?? 0,thumbnail || inline,0,refresh)
-  return <button type="button" className={inline?'inline-original':thumbnail?'thumb-button':'text-button'} aria-label={label}
-    onClick={()=>select?.({digest:file.sha256,label:label==='查看原件' ? file.original_name : label,seed:asset,locked})}>{inline || thumbnail ? error || previewContent(asset,label,false) : label}
-    {inline && <span className="expand-original"><Icon name="expand" size={13}/>放大</span>}</button>
+  const ref = useRef<HTMLButtonElement>(null)
+  const [visible,setVisible] = useState(false)
+  const previewable = canPreview(file)
+  useEffect(() => {
+    if (!defer || !previewable || visible || !ref.current) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(e=>e.isIntersecting)) setVisible(true)
+    })
+    observer.observe(ref.current)
+    return () => observer.disconnect()
+  }, [defer, previewable, visible])
+  const load = previewable && (thumbnail || inline) && (!defer || visible)
+  const {asset,error} = usePreviewAsset('/files/'+file.sha256,file.rotation_version ?? 0,load,0,refresh)
+  return <button type="button" ref={ref} className={inline?'inline-original':thumbnail?'thumb-button':'text-button'} aria-label={label}
+    data-original={inline ? file.sha256 : undefined}
+    onClick={e=>{
+      e.currentTarget.focus({preventScroll:true})
+      select?.({digest:file.sha256,itemId,candidate,label:label==='查看原件' ? file.original_name : label,seed:asset,locked})
+    }}>{inline || thumbnail ? previewable ? error || previewContent(asset,label,false) : <b>{file.format.toUpperCase()}</b> : label}
+    {inline && <span className="expand-original"><Icon name="expand" size={13}/>{previewable ? '放大' : '查看原件'}</span>}</button>
 }
 
-function PreviewDialog({ file, label, refresh, locked, seed, close }: PreviewProps & {seed: PreviewAsset|null; close: ()=>void}) {
+function ComparisonAsset({file, refresh}: Pick<PreviewProps, 'file'|'refresh'>) {
+  const [retry,setRetry] = useState(0)
+  const {asset,error} = usePreviewAsset('/files/'+file.sha256,file.rotation_version ?? 0,canPreview(file),retry,refresh)
+  if (!canPreview(file)) return <OriginalFileContent file={file}/>
+  return error ? <PreviewFailure reason={error} retry={()=>setRetry(n=>n+1)}/>
+    : previewContent(asset?.version === (file.rotation_version ?? 0) ? asset : null,file.original_name,true)
+}
+
+function PreviewDialog({ file, refresh, locked, seed, close, choices, secondary, secondaryLocked, compare }: PreviewProps & {
+  seed: PreviewAsset|null; close: ()=>void; choices: SourceFile[]; secondary?: SourceFile
+  secondaryLocked: boolean; compare: (digest?: string)=>void
+}) {
   const path = '/files/' + file.sha256
   const [direction,setDirection] = useState<Orientation|null>(null)
   const [notice,setNotice] = useState('')
+  const [failure,setFailure] = useState('')
   const [retry,setRetry] = useState(0)
   const [busy,setBusy] = useState(false)
   const [remoteOriginal,setRemoteOriginal] = useState('')
   const version = Math.max(file.rotation_version ?? 0,direction?.rotation_version ?? 0)
-  const {asset,error} = usePreviewAsset(path,version,true,retry,refresh,seed)
+  const previewable = canPreview(file)
+  const {asset,error} = usePreviewAsset(path,version,previewable,retry,refresh,seed)
   const [view,setView] = useState({version,angle:0})
   const angle = view.version === asset?.version ? view.angle : 0
   const pdf = file.format.toLowerCase()==='pdf'
   useEffect(()=>{
-    if (pdf) return
+    if (pdf || !previewable) return
     const controller = new AbortController()
     get<Orientation>(path+'/orientation',controller.signal).then(value=>{
       if (!controller.signal.aborted) setDirection(value)
-    }).catch(e=>{if(!controller.signal.aborted)setNotice(errorText(e))})
+    }).catch(e=>{if(!controller.signal.aborted)setFailure(errorText(e))})
     return ()=>controller.abort()
-  },[path,pdf,file.rotation_version,locked,retry])
+  },[path,pdf,previewable,file.rotation_version,locked,retry])
   useEffect(()=>{
-    if (isDesktop() || localWorkspace()) return
+    if (!previewable || isDesktop() || localWorkspace()) return
     const controller = new AbortController()
     let url = ''
     request(path+'/original',{signal:controller.signal}).then(r=>r.blob()).then(blob=>{
       if (!controller.signal.aborted) { url=URL.createObjectURL(blob);setRemoteOriginal(url) }
-    }).catch(e=>{if (!controller.signal.aborted)setNotice(errorText(e))})
+    }).catch(e=>{if (!controller.signal.aborted)setFailure(errorText(e))})
     return ()=>{controller.abort();releasePreview(url);setRemoteOriginal('')}
-  },[path])
+  },[path,previewable,retry])
   function turn(delta:number) {
     setView(previous => ({version, angle:((previous.version === version ? previous.angle : 0) + delta + 360) % 360}))
     setNotice('')
   }
   async function applyDirection(action:'save' | 'auto' | 'recognize') {
     if (!direction || busy || direction.rotation_version !== version) return
-    setBusy(true);setNotice('')
+    setBusy(true);setNotice('');setFailure('')
     try {
       const change = action === 'auto' ? {mode:'auto'} : {rotation:(direction.rotation+angle)%360}
       const body = {...change, expected_rotation_version:version}
@@ -173,7 +229,7 @@ function PreviewDialog({ file, label, refresh, locked, seed, close }: PreviewPro
       await refresh()
       window.dispatchEvent(new Event('workspace-sync'))
     } catch(e) {
-      setNotice(errorText(e))
+      setFailure(errorText(e))
       if(e instanceof ApiError && e.status===409) {setRetry(n=>n+1);await refresh()}
     } finally {setBusy(false)}
   }
@@ -182,19 +238,31 @@ function PreviewDialog({ file, label, refresh, locked, seed, close }: PreviewPro
   const originalUrl = localWorkspace() ? '/api'+path+'/original' : remoteOriginal
   const ready = !busy && direction?.supports_rotation && direction.rotation_version===version && asset?.version===version
   async function repair() {
-    setBusy(true)
+    setBusy(true);setFailure('')
     try {
       const response = await mutate(path+'/reprocess?local_repair=true','POST')
       const job = await response.json()
       setNotice(job.job_status==='done' ? '已完成本地重读' : '已排入本地重读')
       await refresh()
-    } catch(e) {setNotice(errorText(e))} finally {setBusy(false)}
+    } catch(e) {setFailure(errorText(e))} finally {setBusy(false)}
   }
-  return <Modal wide title={label} busy={busy} onClose={close}
-    header={<><h2 title={label}>{label}</h2><RoleSelect file={file} refresh={refresh} locked={busy || protectedFile}/></>}>
-    <div className="original-lightbox">{error ? <p className="error">{error} <button className="text-button" onClick={()=>setRetry(n=>n+1)}>重试</button></p>
-      : previewContent(asset,label,true,angle)}</div>
-    <div className="modal-foot original-foot"><div className="preview-controls">
+  const content = !previewable ? <OriginalFileContent file={file} downloaded={secondary ? undefined : close}/> :
+    error ? <PreviewFailure reason={error} retry={()=>setRetry(n=>n+1)}/>
+    : previewContent(secondary && asset?.version !== version ? null : asset,file.original_name,true,secondary ? 0 : angle)
+  const title = secondary ? '并排对比' : file.original_name
+  return <Modal wide title={title} busy={busy} onClose={close}
+    header={<><h2 title={title}>{title}</h2>
+      {!secondary && previewable && <RoleSelect file={file} refresh={refresh} locked={busy || protectedFile}/>}
+      {!!choices.length && <button type="button" className="btn secondary" disabled={busy}
+        onClick={()=>compare(secondary ? undefined : comparisonPartner(file, choices)?.sha256)}>{secondary ? '返回单件' : '并排对比'}</button>}</>}>
+    {secondary ? <div className="original-comparison">
+      <section><div className="comparison-caption"><strong title={file.original_name}>{file.original_name}</strong>{protectedFile && <small>关联事项受保护</small>}</div>
+        <div className="original-lightbox">{content}</div></section>
+      <section><div className="comparison-caption"><select title={secondary.original_name} aria-label="选择对比材料" value={secondary.sha256} onChange={e=>compare(e.target.value)}>
+        {choices.map(f=><option key={f.sha256} value={f.sha256}>{f.original_name}</option>)}</select>{secondaryLocked && <small>关联事项受保护</small>}</div>
+        <div className="original-lightbox"><ComparisonAsset key={secondary.sha256} file={secondary} refresh={refresh}/></div></section>
+    </div> : previewable ? <div className="original-lightbox">{content}</div> : content}
+    {!secondary && previewable && <div className="modal-foot original-foot"><div className="preview-controls">
       {!pdf && <fieldset disabled={!ready}>
         <button className="btn secondary" onClick={()=>turn(-90)}>向左旋转</button>
         <button className="btn secondary" onClick={()=>turn(90)}>向右旋转</button>
@@ -207,11 +275,14 @@ function PreviewDialog({ file, label, refresh, locked, seed, close }: PreviewPro
       {copy && asset?.version===version && asset.hash && <OpenPreviewFile url={asset.url} label="单独打开" className="btn secondary" open={()=>openUprightFile(file.sha256,asset.hash!,version)}/>}
       {originalUrl ? <OpenPreviewFile url={originalUrl} label={copy?'打开原始文件':'单独打开原件'} className={copy?'text-button':'btn secondary'} open={()=>openOriginalFile(file.sha256)}/> :
         <button disabled className="btn secondary">单独打开原件</button>}
-    </div><small className="preview-status" role="status">{notice || direction?.rotation_reason || (protectedFile?'关联事项受保护':'')}</small></div>
+    </div>{failure ? <details className="preview-status error"><summary>操作未完成</summary><p>{failure}</p>
+      <button className="text-button" disabled={busy} onClick={()=>{setFailure('');setRetry(n=>n+1)}}>重新读取原件</button></details> :
+      <small className="preview-status" role="status">{notice || direction?.rotation_reason || (protectedFile?'关联事项受保护':'')}</small>}</div>}
   </Modal>
 }
 
 const paths = {
+  alert: 'M12 3 2 21h20L12 3z M12 9v5m0 3h.01',
   sun: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
   moon: 'M20 15A9 9 0 0 1 9 4a8.5 8.5 0 1 0 11 11z',
   briefcase: 'M3 7h18v13H3z M8 7V4h8v3 M3 11q9 7 18 0m-9 2v3',
@@ -262,10 +333,11 @@ export function WorkspaceEmpty({ icon, title, description, className = 'empty-st
     {title && <strong>{title}</strong>}{description && <p>{description}</p>}</div>
 }
 export function Status({ item }: { item: Expense }) {
-  if (item.legacy_sealed) return <span className="badge progress-legacy">历史封板·进度待确认</span>
-  const next = item.status.light === 'green' ? '可申报' : item.payment_warning || item.status.materials_complete ? '待核对' : '待补齐'
-  return <span className={'badge progress-' + item.progress}>{progressNames[item.progress]}
-    {item.progress==='unsubmitted' && <span className="progress-hint">· {next}</span>}</span>
+  const progress = expenseProgress(item)
+  if (progress === 'legacy') return <span className="badge progress-legacy" title="进度待确认">历史封板<span className="visually-hidden">，进度待确认</span></span>
+  if (progress !== 'unsubmitted') return <span className={'badge progress-' + progress}>{progressNames[progress]}</span>
+  if (isReadyForSubmission(item)) return <span className="badge progress-ready">可申报</span>
+  return <span className="badge progress-warn">{item.payment_warning || item.status.materials_complete ? '待核对' : '待补齐'}</span>
 }
 export async function copyText(text: string): Promise<boolean> {
   try {
@@ -275,6 +347,7 @@ export async function copyText(text: string): Promise<boolean> {
     return false
   }
 }
+const openModals: HTMLDialogElement[] = []
 export function Modal({ title, header, onClose, children, wide = false, busy = false }: {
   title: string; header?: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean; busy?: boolean
 }) {
@@ -289,15 +362,26 @@ export function Modal({ title, header, onClose, children, wide = false, busy = f
   useLayoutEffect(() => {
     const dialog = ref.current!
     const trigger = document.activeElement
+    const previous = openModals.at(-1)
+    const review = trigger?.closest('.review-pane')
+    const scroll = trigger?.closest('.review-pane') ? ['.review-body','.review-pane','.workspace'].flatMap(selector => {
+      const pane = trigger.closest<HTMLElement>(selector)
+      return pane ? [{pane, top:pane.scrollTop}] : []
+    }) : []
     dialog.showModal()
+    openModals.push(dialog)
     dialog.querySelector<HTMLElement>('[data-initial-focus]')?.focus()
     return () => {
+      openModals.splice(openModals.indexOf(dialog),1)
       dialog.close()
       queueMicrotask(() => {
-        if (document.querySelector('dialog[open]')) return
+        if (openModals.at(-1) !== previous) return
+        const digest = trigger instanceof HTMLElement && trigger.dataset.original
+        const card = review?.isConnected && digest ? review.querySelector<HTMLElement>('[data-original="'+CSS.escape(digest)+'"]') : null
         const target = trigger instanceof HTMLElement && trigger !== document.body && trigger.isConnected && !trigger.matches(':disabled')
-          ? trigger : document.querySelector<HTMLElement>('nav [aria-current="page"]')
+          ? trigger : card ?? previous?.querySelector<HTMLElement>('button:enabled,input:enabled,select:enabled') ?? document.querySelector<HTMLElement>('nav [aria-current="page"]')
         target?.focus({ preventScroll: true })
+        if (target === trigger || card) for (const {pane,top} of scroll) pane.scrollTop = top
       })
     }
   }, [])
@@ -317,21 +401,41 @@ export function Modal({ title, header, onClose, children, wide = false, busy = f
       outsideDown.current = false
       if (close) onClose()
     }}
-    onCancel={event => { event.preventDefault(); if (!busy) onClose() }}>
-    <div className="modal-head">{header ?? <h2 id={id}>{title}</h2>}<button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={onClose}><Icon name="close" /></button></div>
+    onCancel={event => { event.preventDefault(); if (event.target===event.currentTarget && !busy) onClose() }}>
+    <div className="modal-head">{header ?? <h2 id={id} title={title}>{title}</h2>}<button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={onClose}><Icon name="close" /></button></div>
     {children}
   </dialog>
 }
-export function formProblem(form: HTMLFormElement) {
-  const field = form.querySelector<HTMLInputElement>('input:invalid, select:invalid, textarea:invalid')
-  if (!field) return ''
-  const name = field.labels?.[0]?.textContent?.trim() || '此项'
-  const state = field.validity
-  requestAnimationFrame(() => field.focus())
-  if (state.badInput || state.stepMismatch) return name + '需要填写有效的整数'
-  if (state.valueMissing) return '请填写' + name
-  if (state.rangeUnderflow || state.rangeOverflow) return name + '应在 ' + field.min + ' 至 ' + field.max + ' 之间'
-  return field.title || ('请检查' + name + '的格式')
+export function useFormProblem(error?:string) {
+  const errorId = useId()
+  const [problem,setProblem] = useState<{field:HTMLElement; message:string}|null>(null)
+  useLayoutEffect(()=>{
+    if (!problem || problem.message!==error) return
+    const {field} = problem
+    const described = field.getAttribute('aria-describedby')
+    field.setAttribute('aria-describedby',[described,errorId].filter(Boolean).join(' '))
+    field.setAttribute('aria-invalid','true')
+    field.focus()
+    return ()=>{
+      if (described) field.setAttribute('aria-describedby',described)
+      else field.removeAttribute('aria-describedby')
+      field.removeAttribute('aria-invalid')
+    }
+  },[problem,error,errorId])
+  function fieldProblem(field:HTMLElement, message:string) { setProblem({field,message}); return message }
+  function formProblem(form:HTMLFormElement) {
+    const field = form.querySelector<HTMLInputElement>('input:invalid, select:invalid, textarea:invalid')
+    if (!field) { setProblem(null); return '' }
+    const label = field.labels?.[0]?.cloneNode(true) as HTMLElement|undefined
+    label?.querySelectorAll('input,select,textarea,small,[aria-hidden="true"]').forEach(el=>el.remove())
+    const name = field.getAttribute('aria-label') || label?.textContent?.trim() || '此项'
+    const state = field.validity
+    if (state.badInput || state.stepMismatch) return fieldProblem(field,name+'需要填写有效的整数')
+    if (state.valueMissing) return fieldProblem(field,'请填写'+name)
+    if (state.rangeUnderflow || state.rangeOverflow) return fieldProblem(field,name+'应在 '+field.min+' 至 '+field.max+' 之间')
+    return fieldProblem(field,field.title || '请检查'+name+'的格式')
+  }
+  return {formProblem,fieldProblem,errorId}
 }
 
 export function ListCheck({ checked, mixed = false, onChange, name, caption, className = '', disabled = false }: {

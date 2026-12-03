@@ -1,9 +1,10 @@
+import type { Notify } from '../api'
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { get, mutate, errorText, type DeviceRecord, type DeviceListResponse } from '../api'
+import { get, mutate, errorText, localDateTime, type DeviceRecord, type DeviceListResponse } from '../api'
 import { getDesktopRuntimeInfo } from '../desktop/bridge'
-import { copyText, Icon } from '../ui'
+import { copyText, Icon, Modal } from '../ui'
 
-export function DeviceManager({ notify }: { notify: (message: string) => void }) {
+export function DeviceManager({ notify }: { notify: Notify }) {
   const [port, setPort] = useState<string | null>(null)
   const [devices, setDevices] = useState<DeviceRecord[] | null>(null)
   const [lanIps, setLanIps] = useState<string[]>([])
@@ -14,6 +15,9 @@ export function DeviceManager({ notify }: { notify: (message: string) => void })
   const [pairLink, setPairLink] = useState('')
   const [shortCode, setShortCode] = useState<{ deviceId: string; code: string; expires: number } | null>(null)
   const [issuing, setIssuing] = useState(false)
+  const [revoking,setRevoking] = useState<DeviceRecord|null>(null)
+  const [revokeError,setRevokeError] = useState('')
+  const [revokeBusy,setRevokeBusy] = useState(false)
   const [deletingDevices, setDeletingDevices] = useState(false)
   useEffect(() => {
     if (!shortCode) return
@@ -56,16 +60,16 @@ export function DeviceManager({ notify }: { notify: (message: string) => void })
   }
 
   async function revoke(id: string) {
+    if (revokeBusy) return
+    setRevokeBusy(true); setRevokeError('')
     try {
       await mutate('/devices/' + encodeURIComponent(id), 'DELETE')
       setPairLink('')
       if (shortCode?.deviceId === id) setShortCode(null)
       if (minted?.device.device_id === id) setMinted(null)
       await loadDevices()
-      notify('已吊销该设备凭据')
-    } catch (e) {
-      setDeviceError(errorText(e))
-    }
+      setRevoking(null); notify('已吊销该设备凭据')
+    } catch (e) { setRevokeError(errorText(e)) } finally { setRevokeBusy(false) }
   }
 
   async function deleteRevoked(id?: string) {
@@ -105,7 +109,7 @@ export function DeviceManager({ notify }: { notify: (message: string) => void })
       const result = await (await mutate('/devices/' + encodeURIComponent(id) + '/pairing-code', 'POST')).json()
       const link = base + '?code=' + encodeURIComponent(result.code)
       if (await copyText(link)) notify('已复制配对链接，5 分钟内可兑换一次')
-      else { setPairLink(link); notify('请选中并复制配对链接') }
+      else { setPairLink(link); notify('请选中并复制配对链接','error') }
       setDeviceError('')
     } catch (e) { setDeviceError(errorText(e)) }
   }
@@ -128,7 +132,7 @@ export function DeviceManager({ notify }: { notify: (message: string) => void })
         <button className="btn secondary" onClick={async () => {
           try {
             const copied = await copyText(dailyAddress())
-            notify(copied ? '已复制手机日常访问地址' : '请选中地址并手动复制')
+            notify(copied ? '已复制手机日常访问地址' : '请选中地址并手动复制',copied ? 'success' : 'error')
             setDeviceError('')
           } catch { setDeviceError('请先填写有效的服务根地址') }
         }}>复制访问地址</button></div>
@@ -148,7 +152,7 @@ export function DeviceManager({ notify }: { notify: (message: string) => void })
         <strong>新设备「{minted.device.name}」设备凭据（请立即复制，刷新后不再显示明文）：</strong>
         <code>{minted.token}</code>
         <div className="minted-actions">
-          <button type="button" className="btn secondary" onClick={async () => notify(await copyText(minted.token) ? '已复制设备凭据' : '复制失败，请手动选中')}>
+          <button type="button" className="btn secondary" onClick={async () => { const copied=await copyText(minted.token); notify(copied ? '已复制设备凭据' : '复制失败，请手动选中',copied ? 'success' : 'error') }}>
             复制设备凭据（给快捷指令）
           </button>
         </div>
@@ -161,7 +165,7 @@ export function DeviceManager({ notify }: { notify: (message: string) => void })
             <div>
               <strong>{d.name}</strong>
               {shortCode?.deviceId === d.device_id && <output className="pairing-digits" aria-label="6 位配对码">{shortCode.code}</output>}
-              <small>创建：{d.created_at.replace('T', ' ').replace('Z', '')} · 最近活跃：{d.last_seen_at ? d.last_seen_at.replace('T', ' ').replace('Z', '') : '尚未使用'}</small>
+              <small>创建：{localDateTime(d.created_at)} · 最近活跃：{d.last_seen_at ? localDateTime(d.last_seen_at) : '尚未使用'}</small>
             </div>
             {d.revoked_at ? (
               <div className="actions">
@@ -173,12 +177,18 @@ export function DeviceManager({ notify }: { notify: (message: string) => void })
               <div className="actions">
                 <button type="button" className="btn secondary" disabled={issuing} onClick={() => void generateShortCode(d.device_id)}>生成 6 位配对码</button>
                 <button type="button" className="text-button" onClick={() => void copyPairingLink(d.device_id)}>复制一键配对链接</button>
-                <button type="button" className="text-button danger" onClick={() => void revoke(d.device_id)}>吊销</button>
+                <button type="button" className="text-button danger" onClick={() => { setRevokeError(''); setRevoking(d) }}>吊销</button>
               </div>
             )}
           </li>
         ))}
       </ul>
     )}
+    {revoking && <Modal title="吊销设备凭据" busy={revokeBusy} onClose={()=>setRevoking(null)}>
+      <div className="form-body"><p>吊销「{revoking.name}」后，此设备需重新配对才能上传材料。</p>
+        {revokeError && <p className="error" role="alert">{revokeError}</p>}</div>
+      <div className="modal-foot"><button className="btn secondary" data-initial-focus disabled={revokeBusy} onClick={()=>setRevoking(null)}>取消</button>
+        <button className="btn danger" disabled={revokeBusy} onClick={()=>void revoke(revoking.device_id)}>确认吊销</button></div>
+    </Modal>}
   </section>
 }

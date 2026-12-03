@@ -71,8 +71,10 @@ class ParseResult(Model):
     role_source: Literal["filename", "llm"] | None = None
     ocr_error: str | None = None
     llm_error: str | None = None
+    llm_error_code: str | None = None
     vision_candidate: VisionCandidate | None = None
     text_llm_notice: str | None = None
+    text_llm_notice_code: str | None = None
     invoice: InvoiceRecord | None = None
     amount_cents: Cents | None = None
     event_date: date | None = None
@@ -121,6 +123,12 @@ class SourceFile(ParseResult):
     original_name: str
     format: str
     manual_role: bool = False
+
+    def source_json(self, *, diagnostics=True) -> str:
+        # Keep the v18 field order and nulls for existing fields. Diagnostic codes
+        # are optional storage metadata and never part of a transaction fingerprint.
+        codes = ("llm_error_code", "text_llm_notice_code")
+        return self.model_dump_json(exclude={key for key in codes if not diagnostics or getattr(self, key) is None})
 
     @property
     def payment_exceptions(self) -> list[str]:

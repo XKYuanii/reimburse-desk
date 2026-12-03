@@ -157,7 +157,7 @@ class Service:
                     # Invalidate the old evidence in the same transaction that queues its replacement.
                     pending = record.model_copy(update={"paid_amount_cents": None, "extracted_facts": [
                         f for f in record.extracted_facts if f.get("field") != "paid_amount_cents"]})
-                    db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (pending.model_dump_json(), record.sha256))
+                    db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (pending.source_json(), record.sha256))
                     if record.manually_verified:
                         continue
                     db.execute("""UPDATE recognition_jobs SET text_role_check=0 WHERE sha256=?
@@ -217,7 +217,7 @@ class Service:
                 if self._material_sealed(db, record.sha256):
                     continue
                 db.execute("""UPDATE sources SET role=?, parse_json=? WHERE sha256=? AND role=? AND parse_json=?""",
-                           (record.role, record.model_dump_json(), record.sha256, row["role"], row["parse_json"]))
+                           (record.role, record.source_json(), record.sha256, row["role"], row["parse_json"]))
         with self.db.transaction(write=True) as db:
             db.execute("PRAGMA user_version=2")
 
@@ -261,7 +261,7 @@ class Service:
         with self._review_lock(digest), self.db.transaction(write=True) as db:
             self.store.put(self.store.originals, data)
             inserted = db.execute("INSERT INTO sources VALUES (?, ?, ?) ON CONFLICT(sha256) DO NOTHING",
-                                  (digest, record.role, record.model_dump_json())).rowcount
+                                  (digest, record.role, record.source_json())).rowcount
             changed = bool(inserted)
             if not inserted:
                 current = source(db, digest)
@@ -303,7 +303,7 @@ class Service:
         if (record.role, record.role_review_required) != (previous.role, previous.role_review_required):
             record = record.model_copy(update={"role_version": max(record.role_version, previous.role_version + 1)})
         db.execute("UPDATE sources SET role=?, parse_json=? WHERE sha256=?",
-                   (record.role, record.model_dump_json(), record.sha256))
+                   (record.role, record.source_json(), record.sha256))
         if record.role not in bundles.SUPPORTING and previous.role != record.role:
             for (owner,) in db.execute("SELECT expense_id FROM attachments WHERE sha256=? AND transaction_id IS NULL",
                                        (record.sha256,)).fetchall():
@@ -444,7 +444,7 @@ class Service:
                 record = current.model_copy(update={"rotation": angle, "rotation_source": change.mode,
                                                     "auto_rotation": automatic, "local_repair_version": 0,
                                                     "rotation_version": current.rotation_version + 1})
-                db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (record.model_dump_json(), digest))
+                db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (record.source_json(), digest))
             return self._orientation_status(record, info, mime, False)
 
     @staticmethod
@@ -513,14 +513,14 @@ class Service:
                            paid_at=None, paid_at_precision=None, ordered_at=None, ordered_at_precision=None,
                            extracted_facts=keep_warnings if role in ("payment","detail") else [],
                            item_title=None, merchant=None, provider=None,
-                           status="unrecognized", text_llm_notice=None)
+                           status="unrecognized", text_llm_notice=None, text_llm_notice_code=None)
             if not current.manually_verified:
                 changes["invoice"] = None
             elif role == "invoice" and current.invoice:
                 changes.update(status="parsed", amount_cents=current.invoice.amount_cents, event_date=current.invoice.issue_date)
         candidate = current.vision_candidate
         if candidate and candidate.weak_role:
-            changes.update(vision_candidate=None, llm_error=None)
+            changes.update(vision_candidate=None, llm_error=None, llm_error_code=None)
             if candidate.role == role and role in ("detail", "payment") and current.amount_cents is None:
                 changes.update(amount_cents=candidate.amount_cents, event_date=current.event_date or candidate.event_date)
                 changes["extracted_facts"] = [*changes.get("extracted_facts", current.extracted_facts),
@@ -528,7 +528,7 @@ class Service:
         elif not candidate:
             # Old releases stored only this role/field conflict as a string.
             if current.llm_error == "大模型结果与本地材料不一致，请人工核对":
-                changes["llm_error"] = None
+                changes.update(llm_error=None, llm_error_code=None)
         record = current.model_copy(update=changes)
         self._save_source(db, record, reconcile=False)
         if role != "itinerary":
@@ -552,7 +552,7 @@ class Service:
             record = current.model_copy(update={
                 "role": "invoice", "status": "parsed", "invoice": invoice, "amount_cents": invoice.amount_cents,
                 "event_date": invoice.issue_date, "manually_verified": True, "role_review_required": False,
-                "role_version": current.role_version+1, "vision_candidate": None, "llm_error": None})
+                "role_version": current.role_version+1, "vision_candidate": None, "llm_error": None, "llm_error_code": None})
             self._save_source(db, record)
             db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (digest,))
             return record
@@ -875,7 +875,7 @@ class Service:
                     and all(t["paid_cents"] is not None for t in e.transactions)):
                 review_total = sum(t["paid_cents"] for t in e.transactions)
             result.append(dict(review_amount_cents=review_total, **e.item.model_dump(), transactions=e.transactions, invoice_total_cents=invoice_total,
-                               excel_project=project_expense(e, 1)[1],
+                               excel_project=project_expense(e, None)[1],
                                status=bundles.material_status(e.item, files, conflicts,
                                       {f.source.sha256 for f in e.files if f.copy}, covered[e.item.id],
                                       {f.source.sha256: f.link.transaction_id for f in e.files}),
@@ -1634,7 +1634,7 @@ class Service:
                     )
                     db.execute(
                         "INSERT INTO sources VALUES (?, ?, ?)",
-                        (digest, placeholder.role, placeholder.model_dump_json()),
+                        (digest, placeholder.role, placeholder.source_json()),
                     )
                     needs_job = True
                 elif not self._material_sealed(db, digest):
@@ -1811,7 +1811,7 @@ class Service:
             return
         facts = [fact for fact in current.extracted_facts if fact.get("field") != "item_title"]
         updated = current.model_copy(update={"item_title": parsed.item_title, "extracted_facts": facts + evidence})
-        db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (updated.model_dump_json(), current.sha256))
+        db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (updated.source_json(), current.sha256))
         owners = db.execute("""SELECT e.id,e.reason FROM expenses e JOIN attachments a ON a.expense_id=e.id
                             WHERE a.sha256=? AND e.auto_created AND NOT e.title_locked AND NOT e.sealed""",
                             (current.sha256,)).fetchall()
@@ -1831,6 +1831,29 @@ class Service:
                     raise llm_vision.VisionCancelled("纯文本字段整理授权已变更")
                 yield
         return self.text_assistant.enhance(local, text, config, authorize)
+
+    def _retry_text_fields(self, data, src):
+        if src.manually_verified or not src.text_llm_notice:
+            raise StateConflict("材料的核定或整理状态已变更")
+        config = self.settings.load().text_llm
+        if not config.enabled:
+            raise ValueError("请先启用纯文本字段整理")
+        text = []
+        inspect_source(data, src.original_name, src.sha256, self.store, self.ocr, src.format,
+                       orientation=src, collect_ocr=text.append)
+        if not text or not text[0].strip():
+            raise ValueError("未读到可整理的本地文字")
+        base = src.model_copy(update={"text_llm_notice": None, "text_llm_notice_code": None})
+        try:
+            result, notice = self._enhance_text(base, src, text[0], config)
+        except Exception:
+            result, notice = base, "纯文本字段整理暂不可用"
+        # Text retry only fills missing fields. Keep the original evidence if
+        # the returned classification or amounts contradict the stored result.
+        if any(getattr(base, key) is not None and getattr(result, key) != getattr(base, key)
+               for key in ("role", "paid_amount_cents", "list_amount_cents", "amount_cents")):
+            result, notice = base, "字段整理与已有结果不一致，请核对"
+        return result.model_copy(update={"text_llm_notice": notice}), notice
 
     @staticmethod
     def _repair_fields(previous, local):
@@ -1861,9 +1884,9 @@ class Service:
             if (candidate.role == local.role and candidate.amount_cents == local.amount_cents
                     and (not candidate.event_date or candidate.event_date == local.event_date)
                     and set(candidate.conflicts) <= {"role", "amount", "date"}):
-                updates.update(vision_candidate=None, llm_error=None)
+                updates.update(vision_candidate=None, llm_error=None, llm_error_code=None)
         elif local.amount_cents is not None:
-            updates["llm_error"] = None
+            updates.update(llm_error=None, llm_error_code=None)
         if previous.role_review_required and not previous.manual_role and not updates.get("vision_candidate", previous.vision_candidate):
             updates.update(role_review_required=False, role_source=local.role_source)
         # Rebuild invoice order evidence as a unit: stale remarks or facts may carry a second order.
@@ -1932,6 +1955,8 @@ class Service:
                                        requested_role=src.role if src.manual_role else None, ocr_image_path=ocr_path)
                 repaired = merge_background_parse(src, local, first_capture=True) if first_capture else self._repair_fields(src, local)
                 parsed = repaired if src.manually_verified else self._with_direction(repaired, local, src)
+            elif job["text_only"]:
+                parsed, notice = self._retry_text_fields(data, src)
             elif job["text_role_check"]:
                 # An earlier OCR result may depend on a now-retired sidecar.
                 # Update it only when the original text proves the role changed.
@@ -1955,7 +1980,7 @@ class Service:
                         # Adapter, cache and provider diagnostics may contain private text.
                         notice = "纯文本字段整理暂不可用"
             latest = local if job["local_repair"] else parsed or src
-            error = latest.llm_error or latest.ocr_error
+            error = notice if job["text_only"] else latest.llm_error or latest.ocr_error
         except Exception as exc:
             parsed = None
             error = str(exc) or type(exc).__name__
@@ -1972,7 +1997,7 @@ class Service:
                 current = source(db, digest) if claimed else None
                 editable = (current and current.rotation_version == src.rotation_version
                             and current.role_version == src.role_version and not self._material_sealed(db, digest))
-                finish_capture = claimed and job["orientation_version"] is None and not job["title_only"] and not job["local_repair"]
+                finish_capture = claimed and job["orientation_version"] is None and not job["title_only"] and not job["local_repair"] and not job["text_only"]
                 if job["orientation_version"] is not None:
                     # Jobs queued by older releases also use the non-destructive writeback.
                     if editable and current == src and not current.manually_verified and parsed is not None:
@@ -1984,6 +2009,9 @@ class Service:
                         self._save_source(db, parsed, reconcile=False)
                     finish_capture = db.execute("""SELECT 1 FROM captures WHERE sha256=? AND group_mode='auto'
                                                 AND auto_handled=0 LIMIT 1""", (digest,)).fetchone() is not None
+                elif job["text_only"]:
+                    if editable and current == src and not current.manually_verified and parsed is not None:
+                        self._save_source(db, parsed, reconcile=False)
                 elif editable and parsed is not None and job["title_only"]:
                     self._save_product_name(db, src, parsed)
                 elif editable and parsed is not None and not current.manually_verified:
@@ -2021,7 +2049,7 @@ class Service:
                        (str(failure), _utc_now(), failure.job_id, failure.attempt))
         self._cleanup_ocr_staging(failure.companion)
 
-    def reprocess(self, digest: str, companion: bytes | None, device_id: str | None, *, title_only=False, local_repair=False):
+    def reprocess(self, digest: str, companion: bytes | None, device_id: str | None, *, title_only=False, local_repair=False, text_only=False):
         if local_repair and (companion is not None or title_only or device_id is not None):
             raise ValueError("本地重解析仅使用工作区原件")
         if companion is not None and preview_type(companion) != "image/png":
@@ -2042,12 +2070,19 @@ class Service:
                         return {"sha256": digest, "job_id": last["id"], "job_status": last["status"]}
                     if last and last["status"] in ("queued", "running"):
                         raise StateConflict("材料正在识别中")
+                if not (title_only or local_repair or companion) and record.status == "parsed" and record.text_llm_notice and not (record.llm_error or record.ocr_error):
+                    text_only = True
+                if text_only:
+                    if title_only or local_repair or companion is not None or record.status != "parsed" or not record.text_llm_notice:
+                        raise StateConflict("当前材料没有可重试的字段整理")
+                    if last and last["status"] in ("queued", "running") and not last["text_only"]:
+                        raise StateConflict("材料正在识别中")
                 if title_only and (record.status != "parsed" or not needs_product_name(record.item_title)):
                     raise StateConflict("仅可对缺少品名或品名疑似截断的已解析材料补识别")
                 needs_png = title_only and record.format.lower() in HEIF_FORMATS
                 if needs_png and companion is None:
                     raise ValueError(_MISSING_TITLE_PNG)
-                if not local_repair and not title_only and (record.status == "parsed" and record.role != "payment"
+                if not local_repair and not title_only and not text_only and (record.status == "parsed" and record.role != "payment"
                                        and not (last and not last["title_only"] and last["status"] == "failed")):
                     raise StateConflict("材料已有识别或核定结果")
                 if title_only and last and last["status"] in ("queued", "running"):
@@ -2060,9 +2095,9 @@ class Service:
                 if last and not last["title_only"] and last["status"] in ("queued", "running") and (not copy_hash or copy_hash == last["ocr_copy_hash"]):
                     return {"sha256": digest, "job_id": last["id"], "job_status": last["status"]}
                 now = _utc_now()
-                job_id = db.execute("""INSERT INTO recognition_jobs(sha256, ocr_copy_hash, title_only, local_repair,
-                                     status, created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)""",
-                                    (digest, copy_hash, title_only, local_repair, now, now)).lastrowid
+                job_id = db.execute("""INSERT INTO recognition_jobs(sha256, ocr_copy_hash, title_only, local_repair, text_only,
+                                     status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)""",
+                                    (digest, copy_hash, title_only, local_repair, text_only, now, now)).lastrowid
         except Exception:
             self._cleanup_ocr_staging(copy_hash)
             raise

@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS recognition_jobs (
     capture_id TEXT REFERENCES captures(capture_id) ON DELETE SET NULL,
     ocr_copy_hash TEXT,
     text_role_check INTEGER NOT NULL DEFAULT 0,
+    text_only INTEGER NOT NULL DEFAULT 0,
     title_only INTEGER NOT NULL DEFAULT 0,
     local_repair INTEGER NOT NULL DEFAULT 0,
     orientation_version INTEGER,
@@ -237,6 +238,8 @@ class Database:
                     db.execute("ALTER TABLE captures ADD COLUMN auto_handled INTEGER NOT NULL DEFAULT 0")
                 if "text_role_check" not in {r[1] for r in db.execute("PRAGMA table_info(recognition_jobs)")}:
                     db.execute("ALTER TABLE recognition_jobs ADD COLUMN text_role_check INTEGER NOT NULL DEFAULT 0")
+                if "text_only" not in {r[1] for r in db.execute("PRAGMA table_info(recognition_jobs)")}:
+                    db.execute("ALTER TABLE recognition_jobs ADD COLUMN text_only INTEGER NOT NULL DEFAULT 0")
                 if "title_only" not in {r[1] for r in db.execute("PRAGMA table_info(recognition_jobs)")}:
                     db.execute("ALTER TABLE recognition_jobs ADD COLUMN title_only INTEGER NOT NULL DEFAULT 0")
                 if "local_repair" not in {r[1] for r in db.execute("PRAGMA table_info(recognition_jobs)")}:

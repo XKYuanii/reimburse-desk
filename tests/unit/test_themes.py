@@ -35,18 +35,23 @@ def test_theme_text_contrast(preset, mode):
     if preset != "warm-craft":
         assert f":root[data-preset={preset}]" in css
 
-    def color(token):
+    def color(token, background=None):
         value = tokens[token]
         reference = re.fullmatch(r"var\((--[\w-]+)(?:,(#[\da-fA-F]{6}))?\)", value)
         if reference:
             name, fallback = reference.groups()
-            value = color(name) if name in tokens else fallback
+            if name in tokens:
+                return color(name, background)
+            value = fallback
+        rgba = re.fullmatch(r"rgba\((\d+),(\d+),(\d+),([\d.]+)\)", value)
+        if rgba:
+            r, g, b, alpha = map(float, rgba.groups())
+            return tuple(a * alpha + base * (1 - alpha) for a, base in zip((r, g, b), color(background)))
         assert re.fullmatch(r"#[\da-fA-F]{6}", value), (token, value)
-        return value
+        return bytes.fromhex(value[1:])
 
-    def luminance(token):
-        rgb = bytes.fromhex(color(token)[1:])
-        channels = [v / 255 for v in rgb]
+    def luminance(token, background=None):
+        channels = [v / 255 for v in color(token, background)]
         linear = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in channels]
         return sum(v * weight for v, weight in zip(linear, (.2126, .7152, .0722)))
 
@@ -54,13 +59,16 @@ def test_theme_text_contrast(preset, mode):
         ("--ink-primary", ["--surface-canvas", "--surface-card"]),
         ("--accent-fg", ["--accent"]),
         ("--accent-ink", ["--surface-canvas", "--surface-card"]),
+        ("--ink-muted", ["--surface-card", "--surface-canvas", "--surface-sidebar", "--surface-titlebar",
+                         "--surface-subtle", "--accent-soft"]),
+        ("--status-warn-fg", ["--surface-card", "--surface-canvas", "--surface-subtle", "--status-warn-bg"]),
     ]
     if preset == "classic-cobalt":
         pairs.extend([("--accent-fg", ["--accent-hover"]), ("--accent-ink", ["--accent-soft"]),
-                      ("--ink-muted", ["--surface-sidebar"]), ("--ink-secondary", ["--surface-titlebar"])])
+                      ("--ink-secondary", ["--surface-titlebar"])])
     for ink, surfaces in pairs:
         for surface in surfaces:
-            low, high = sorted([luminance(ink), luminance(surface)])
+            low, high = sorted([luminance(ink), luminance(surface, "--surface-card")])
             ratio = (high + .05) / (low + .05)
             assert ratio >= 4.5, (preset, mode, ink, surface, ratio)
 

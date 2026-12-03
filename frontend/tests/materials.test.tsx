@@ -10,13 +10,26 @@ import { mergeSuggestions } from '../src/components/BundleSuggestions'
 import type { BundleSuggestion, Transaction } from '../src/api'
 import { progressOptions } from '../src/components/ExpenseMenu'
 import { ReviewPane } from '../src/components/ReviewPane'
-import { friendlyMessage, readRoute, type Expense, type JobStatus, type SourceFile } from '../src/api'
+import { friendlyMessage, localDateTime, readRoute, type Expense, type JobStatus, type SourceFile } from '../src/api'
 import { CaptureView } from '../src/CaptureView'
 import { expensePatch } from '../src/ExpenseForm'
 import { ExpenseDetail } from '../src/ExpenseDetail'
 import { commonReasons, ItineraryEditor, saveItineraryReason } from '../src/ItineraryEditor'
 
 const idleTitles = { active: new Set<string>(), submit: () => {} }
+
+test('receipt and device timestamps cross midnight in the local time zone', () => {
+  const previous = process.env.TZ
+  try {
+    process.env.TZ = 'Asia/Shanghai'
+    const expected = new Date(2026,11,4,0,30).toLocaleString('zh-CN')
+    assert.equal(localDateTime('2026-12-03T16:30:00Z'), expected)
+    assert.equal(localDateTime('2026-12-03T17:30:00+01:00'), expected)
+  } finally {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  }
+})
 
 test('invoice review and pending title jobs follow the material role and digest', () => {
   for (const role of ['invoice','other','payment','detail','itinerary'] as const) {
@@ -47,14 +60,16 @@ test('clipboard rejects the whole batch before calling upload', async () => {
   const upload = async (files: File[], auto: boolean) => {
     assert.equal(auto, true)
     uploads.push(files)
-    return 'ok'
+    return {message:'ok',kind:'success' as const}
   }
   const files = (sizes: number[]) => sizes.map(size => ({size} as File))
-  assert.match(await uploadClipboardFiles(files(Array(21).fill(1)), upload), /20 份/)
-  assert.match(await uploadClipboardFiles(files([limit / 2, limit / 2 + 1]), upload), /64 MiB/)
+  assert.deepEqual(await uploadClipboardFiles(files(Array(21).fill(1)), upload), {kind:'error',message:'一次最多粘贴 20 份材料，请分批粘贴'})
+  const overflow = await uploadClipboardFiles(files([limit / 2, limit / 2 + 1]), upload)
+  assert.equal(overflow.kind, 'error')
+  assert.match(overflow.message, /64 MiB/)
   assert.equal(uploads.length, 0)
   const boundary = files([limit - 19, ...Array(19).fill(1)])
-  assert.equal(await uploadClipboardFiles(boundary, upload), 'ok')
+  assert.deepEqual(await uploadClipboardFiles(boundary, upload), {message:'ok',kind:'success'})
   assert.deepEqual(uploads, [boundary])
 })
 
@@ -62,7 +77,8 @@ function materialReceipt(jobStatus: JobStatus, status: SourceFile['status']) {
   const file = {sha256: 'test-digest', original_name: 'receipt.png', format: 'png', role: 'other',
     status, amount_cents: null} as SourceFile
   const batch: ReturnType<typeof useImport> = {batchId: 1, progress: '', receipts: [{rowId: 1, id: 'paste', digest: file.sha256, jobStatus, name: file.original_name}],
-    retry: async () => {}, dismiss: () => {}, clear: () => {}, forget: () => {}, nativePaste: async () => '', upload: async () => ''}
+    retry: async () => {}, dismiss: () => {}, collapsed: false, setCollapsed: () => {}, suggestionId: null,
+    setSuggestionId: () => {}, forget: () => {}, nativePaste: async () => ({message:'',kind:'info'}), upload: async () => ({message:'',kind:'info'})}
   return renderToStaticMarkup(<ImportPanel batch={batch} files={[file]} refresh={async () => {}} />)
 }
 
@@ -115,7 +131,7 @@ test('legacy HEIC and HEIF links open the PNG upload for the matching original',
   for (const file of files) {
     const library = renderToStaticMarkup(<Library titleJobs={idleTitles} files={[file]} items={[]} refresh={async () => {}} onDeleted={() => {}} />)
     assert.doesNotMatch(library, />补识别商品名<\/button>/)
-    const link = library.match(/href="([^"]+)">去手机采集页补传识别 PNG<\/a>/)
+    const link = library.match(/href="([^"]+)">去手机快传补传识别 PNG<\/a>/)
     assert.ok(link)
     url.hash = link[1]
     const {page, productNameDigest} = readRoute()
@@ -140,8 +156,7 @@ test('diagnostics retain actionable Chinese while suppressing provider and valid
 test('the materials panel offers retry only after recognition finishes without a result', () => {
   for (const status of ['unrecognized', 'failed', 'limited'] as const) {
     const html = materialReceipt('done', status)
-    assert.match(html, /已收件，未识别出有效信息/)
-    assert.match(html, /<div class="actions">[\s\S]*?<button[^>]*class="text-button"[^>]*>重新识别<\/button>/)
+    assert.match(html, /<details[^>]*><summary>已入库，(?:未识别出有效信息|识别失败)[\s\S]*?重新识别<\/button><\/details>/)
     assert.doesNotMatch(materialReceipt('running', status), /重新识别/)
   }
   assert.doesNotMatch(materialReceipt('done', 'parsed'), /未识别出有效信息|重新识别/)
@@ -153,9 +168,28 @@ test('progress, readiness and frozen amounts are independent', () => {
     {...base,progress:'reimbursed',sealed:true,submitted_amount_cents:null},{...base,status:{light:'red'}}] as Expense[]
   assert.deepEqual(byProgress(rows,'submitted'),[rows[2]])
   assert.deepEqual(byProgress(rows,'legacy'),[rows[1]])
+  assert.deepEqual(byProgress(rows,'unsubmitted'),[base, rows[4]])
   assert.deepEqual(readyForSubmission(rows),[base])
   const html=renderToStaticMarkup(<Summary items={rows}/>)
   assert.match(html,/5\.50/);assert.match(html,/已知申报额 ¥2\.50/)
+})
+
+test('amount cards distinguish unknown frozen snapshots, a real zero and a mixed total', () => {
+  const submitted = {progress:'submitted', sealed:true, confirmed_amount_cents:12500,
+    submitted_amount_cents:null, status:{light:'green'}} as Expense
+  const zero = {...submitted, submitted_amount_cents:0}
+  const summary = (items: Expense[]) => renderToStaticMarkup(<Summary items={items}/>).replace(/<[^>]+>/g, '')
+
+  const unknown = summary([submitted])
+  assert.ok(unknown.includes('已核定金额合计—已核定 0 笔 · 金额待核对 1 笔'))
+  assert.ok(unknown.includes('已知申报额 — · 金额待核对 1 笔'))
+  const known = summary([zero])
+  assert.ok(known.includes('已核定金额合计¥0.00已核定 1 笔'))
+  assert.ok(known.includes('已知申报额 ¥0.00'))
+  assert.doesNotMatch(known, /金额待核对/)
+  const mixed = summary([zero, submitted])
+  assert.ok(mixed.includes('已核定金额合计¥0.00已核定 1 笔 · 金额待核对 1 笔'))
+  assert.ok(mixed.includes('已知申报额 ¥0.00 · 金额待核对 1 笔'))
 })
 test('badge menu permits only direct transitions and requires a choice for legacy sealed items', () => {
   const transitions = [
@@ -235,8 +269,8 @@ test('trip actions and amount reflect a failed save followed by a successful ret
     const props = {item, items:[item], files:[file], refresh:empty, notify:noop, edit:noop, editReason:noop, onDelete:noop, onExport:empty}
     return [
       renderToStaticMarkup(<Board {...props} newExpense={noop} rangeOpen={false} setRangeOpen={noop} ids={[]} suggestions={[]} review={null} onCurrent={noop} setSelected={noop} />),
-      renderToStaticMarkup(<ReviewPane {...props} detail manage={noop} titleJobs={idleTitles}/>),
-      renderToStaticMarkup(<ExpenseDetail {...props} recognizing={new Set()}/>)
+      renderToStaticMarkup(<ReviewPane {...props} detail={false} manage={noop} titleJobs={idleTitles}/>),
+      renderToStaticMarkup(<ExpenseDetail {...props} titleJobs={idleTitles} reviewAmount={noop} recognizing={new Set()}/>)
     ]
   }
   const [board, pane, detail] = views()
@@ -288,9 +322,8 @@ test('closing one skip or a whole reason preserves successful and unrelated rece
   const render = (receipts: typeof rows) => renderToStaticMarkup(<ImportPanel files={[]} refresh={async () => {}}
     batch={{receipts, progress: ''} as ReturnType<typeof useImport>} />)
   const html = render(rows)
-  assert.match(html, /3 个项目未导入 · 格式不支持/)
-  assert.match(html, /aria-expanded="false">展开查看/)
-  assert.doesNotMatch(html, /same.txt|other.txt/)
+  assert.match(html, /<details[^>]*><summary>3 份材料导入失败[\s\S]*?same.txt[\s\S]*?other.txt[\s\S]*?<\/details>/)
+  assert.equal(html.split('格式不支持').length, 2)
   assert.match(html, /missing.png[\s\S]*关闭此提示/)
   assert.deepEqual(groupReceipts(rows).map(g => g.map(r => r.rowId)), [[1,2,3], [4], [5]])
   const remaining = dismissReceipts(rows, [2])
@@ -303,10 +336,10 @@ test('empty slots open a role-specific picker and pending export has no numeric 
   const item = {id:'a', title:'合成事项', category:'general', progress:'unsubmitted', attachments:[],
     confirmed_amount_cents:null, status:{light:'red'}} as unknown as Expense
   const refresh = async () => {}
-  const html = renderToStaticMarkup(<ReviewPane item={item} items={[item]} detail files={[]} refresh={refresh}
+  const html = renderToStaticMarkup(<ReviewPane item={item} items={[item]} detail={false} files={[]} refresh={refresh}
     edit={() => {}} manage={() => {}} onDelete={() => {}} titleJobs={idleTitles} />)
-  for (const role of ['订单详情', '电子发票', '支付记录']) {
-    assert.ok(html.includes('待关联' + role + '</small></button>'))
+  for (const role of ['订单详情', '发票', '支付记录']) {
+    assert.ok(html.includes('>关联' + role + '</button>'))
   }
   assert.match(html, /申报合计<\/th><td[^>]*>待核对/)
   assert.doesNotMatch(html, /¥0\.00/)

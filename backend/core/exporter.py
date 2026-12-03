@@ -54,13 +54,13 @@ def _truncate(name: str, units: int) -> str:
     return name.encode("utf-16-le")[:2 * units].decode("utf-16-le", errors="ignore").rstrip(". ")
 
 
-def _take_name(prefix, description, marker, ending, used, limit, *, reserve=0):
-    """Only the description may shrink. Reserve room for paired itinerary markers."""
+def _take_name(prefix, description, marker, ending, used, limit):
+    """Only the description may shrink; keep markers, collision numbers and extensions intact."""
     counter = 1
     while True:
         collision = f"（{counter}）" if counter > 1 else ""
         suffix = marker + collision + ending
-        available = limit - len((prefix + suffix).encode("utf-16-le")) // 2 - reserve
+        available = limit - len((prefix + suffix).encode("utf-16-le")) // 2
         name = prefix + _truncate(description, available) + suffix
         if name.casefold() not in used:
             used.add(name.casefold())
@@ -116,11 +116,12 @@ def project_expense(entry, index):
                 title = reason + "（车费）"
             else:
                 title += "（" + reason + "）"
-    title = title or f"报销事项{index:02d}"
+    title = title or (f"报销事项{index:02d}" if index is not None else "导出时编号")
     display = title
     if combined:
         title += f"（合报{len(names)}笔）"
-        display = "\n".join([title, *(name or f"报销事项{n:02d}" for n, name in enumerate(names, 1))])
+        display = "\n".join([title, *(name or (f"报销事项{n:02d}" if index is not None else "导出时编号")
+                                      for n, name in enumerate(names, 1))])
     return title, display, names
 
 
@@ -201,31 +202,34 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
                 description = "－" + _clean(brief) if brief else ""
                 review = "（待核对）" if src.role_review_required or (src.role == "invoice" and not src.invoice) else ""
                 ext = _EXTENSIONS.get(src.format.lower(), ".bin")
-                original = "（原件）" if src.role == "itinerary" else ""
-                filename = _take_name(prefix + role, description, review + original, ext, names, 96,
-                                      reserve=2 if f.copy and src.role == "itinerary" else 0)
                 raw = _verified(read_original(src.sha256), src.sha256, "原件")
-                info = image_info(raw)
-                if src.rotation or info.needs_upright(0):
-                    if info.reason or not read_upright:
-                        raise ValueError("无法生成回正副本：" + (info.reason or "缺少图像编码器"))
-                    png, sha = read_upright(raw, src.sha256, info.exif, src.rotation)
-                    if not png.startswith(b"\x89PNG\r\n\x1a\n"):
-                        raise ValueError("回正副本不是有效的 PNG 图片")
-                    upright = _take_name(prefix + role, description, review + "（回正）", ".png", names, 96)
-                    archive.writestr(folder + "/" + upright, _verified(png, sha, "回正副本"))
-                    original_dir = folder if f.copy and f.copy.mode == "standalone" else folder + "/原始文件"
+                replaces_original = (src.role == "itinerary" and ext == ".pdf" and f.copy is not None
+                                     and f.copy.mode in ("overlay", "appendix"))
+                if not replaces_original:
+                    original = "（原件）" if src.role == "itinerary" else ""
+                    filename = _take_name(prefix + role, description, review + original, ext, names, 96)
+                    original_dir = folder
+                    info = image_info(raw)
+                    if src.rotation or info.needs_upright(0):
+                        if info.reason or not read_upright:
+                            raise ValueError("无法生成回正副本：" + (info.reason or "缺少图像编码器"))
+                        png, sha = read_upright(raw, src.sha256, info.exif, src.rotation)
+                        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                            raise ValueError("回正副本不是有效的 PNG 图片")
+                        upright = _take_name(prefix + role, description, review + "（回正）", ".png", names, 96)
+                        archive.writestr(folder + "/" + upright, _verified(png, sha, "回正副本"))
+                        if not (f.copy and f.copy.mode == "standalone"):
+                            original_dir += "/原始文件"
                     archive.writestr(original_dir + "/" + filename, raw)
-                else:
-                    archive.writestr(folder + "/" + filename, raw)
                 if f.copy and f.copy.mode == "standalone":
                     if f.copy.sha256 not in statements:
                         name = _take_name("", "出行事由说明", "", ".pdf", names, 96)
                         archive.writestr(folder + "/" + name, _verified(read_copy(f.copy.sha256), f.copy.sha256, "出行事由说明"))
                         statements.add(f.copy.sha256)
                 elif f.copy:
+                    annotated = _verified(read_copy(f.copy.sha256), f.copy.sha256, "行程单副本")
                     copy = _take_name(prefix + role, description, review + "（事由副本）", ".pdf", names, 96)
-                    archive.writestr(folder + "/" + copy, _verified(read_copy(f.copy.sha256), f.copy.sha256, "行程单副本"))
+                    archive.writestr(folder + "/" + copy, annotated)
         label = f"已核定小计（{pending} 笔待核对）" if 0 < pending < len(items) else "申报合计"
         _row(expenses, [label, "待核对" if pending and pending == len(items) else Decimal(yuan(claim_total))])
         excel = BytesIO()

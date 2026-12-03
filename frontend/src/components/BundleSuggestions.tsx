@@ -25,17 +25,21 @@ function GroupEvidence({card, files, refresh}: {
   const rows = new Map(card.rows?.map(r=>[r.transaction_id, r]))
   const hashes = new Set(card.members.flatMap(t=>t.source_hashes))
   const supporting = files.filter(f=>hashes.has(f.sha256) && f.role!=='payment')
+  const trip = card.kind === 'trip'
   return <div className="bundle-group">
     <table><thead><tr><th>{card.kind==='trip' ? '行程日期' : '支付日期'}</th><th>支付明细</th>
       {card.kind==='trip' && <th>行程金额</th>}<th>实付</th></tr></thead>
       <tbody>{card.members.filter(t=>t.roles.includes('payment')).map(t=>{
         const row=rows.get(t.id)
         const payments=files.filter(f=>t.source_hashes.includes(f.sha256) && f.role==='payment')
-        return <tr key={t.id}><td>{row?.date || t.date || '日期未知'}</td><td>{t.merchant || t.title}
-          <Originals files={payments} refresh={refresh}/></td>
+        const title = trip && payments.some(f => f.original_name === t.title) ? '支付记录' : t.title
+        return <tr key={t.id}><td>{row?.date || t.date || '日期未知'}</td><td>{t.merchant || title}
+          {!trip && <Originals files={payments} refresh={refresh}/>}</td>
           {card.kind==='trip' && <td>{money(row?.amount_cents ?? null)}</td>}<td>{money(t.paid_cents)}</td></tr>
       })}</tbody></table>
-    <Originals files={supporting} refresh={refresh}/>
+    {trip ? <details className="trip-materials" key={card.id}><summary>材料明细</summary>
+      <Originals files={files.filter(f => hashes.has(f.sha256))} refresh={refresh}/></details> :
+      <Originals files={supporting} refresh={refresh}/>}
   </div>
 }
 
@@ -58,14 +62,20 @@ export function mergeSuggestions(local: BundleSuggestion[], assisted: BundleSugg
   return [...extra, ...local]
 }
 
-export function BundleSuggestions({ cards, files, refresh, notify }: {
+export function BundleSuggestions({ cards, files, refresh, notify, selectedId, onSelect }: {
+  selectedId?: string | null; onSelect?: (id: string) => void
   cards: BundleSuggestion[]; files: SourceFile[]; refresh: () => Promise<void>; notify?: (message: string) => void
 }) {
   const [page, setPage] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const index = Math.min(page, cards.length - 1)
+  const selected = selectedId ? cards.findIndex(card => card.id === selectedId) : -1
+  const index = selected >= 0 ? selected : Math.min(page, cards.length - 1)
   const card = cards[index]
+  function select(next: number) {
+    setPage(next)
+    onSelect?.(cards[next].id)
+  }
   if (!card) return null
   const grouped = card.kind === 'trip' || card.kind === 'multi_order' || card.kind === 'multi_invoice'
   const members = suggestionMembers(card)
@@ -82,9 +92,9 @@ export function BundleSuggestions({ cards, files, refresh, notify }: {
   return <section className="bundle-card card" aria-label="归集建议">
     <div className="section-head"><div className="bundle-heading"><h3>{title}</h3>{card.source === 'llm' &&
       <span className="bundle-source">大模型辅助建议</span>}</div>{cards.length > 1 && <div className="actions">
-      <button className="icon-button pager" disabled={busy || !index} aria-label="上一条建议" onClick={()=>setPage(index-1)}><Icon name="back"/></button>
+      <button className="icon-button pager" disabled={busy || !index} aria-label="上一条建议" onClick={()=>select(index-1)}><Icon name="back"/></button>
       <small>{index+1} / {cards.length}</small>
-      <button className="icon-button pager" disabled={busy || index+1>=cards.length} aria-label="下一条建议" onClick={()=>setPage(index+1)}><Icon name="chevron"/></button></div>}</div>
+      <button className="icon-button pager" disabled={busy || index+1>=cards.length} aria-label="下一条建议" onClick={()=>select(index+1)}><Icon name="chevron"/></button></div>}</div>
     {grouped ? <GroupEvidence card={card} files={files} refresh={refresh}/> :
       <div className="bundle-compare">{members.map(tx=><Evidence key={tx.id} tx={tx} files={files.filter(f=>tx.source_hashes.includes(f.sha256))} refresh={refresh}/>)}</div>}
     <div className="bundle-proof">

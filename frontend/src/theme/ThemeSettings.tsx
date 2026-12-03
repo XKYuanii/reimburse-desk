@@ -50,6 +50,7 @@ export function ThemeSettings() {
   const input = useRef<HTMLInputElement>(null)
   const destination = useRef<Preset | 'icon'>(theme.preset)
   const background = theme.preset_backgrounds[theme.preset]
+  const backgroundInactive = theme.clean_office_mode || background.source === 'none'
   const load = useCallback(async () => setAssets(await get<ThemeAsset[]>('/theme/assets')), [])
   useEffect(() => { void load().catch(e => setMessage(errorText(e))) }, [load])
   useEffect(() => setAccent(theme.custom_accent), [theme.custom_accent])
@@ -132,11 +133,11 @@ export function ThemeSettings() {
             ? { source: v, asset_id: null } : { source: 'asset', asset_id: v }) }}>
           {(!['classic-cobalt','slate-mist','graphite-gray'].includes(theme.preset) || background.source === 'builtin') && <option value="builtin">内置背景</option>}<option value="none">关闭背景</option>
           {assets.map(a => <option key={a.asset_id} value={a.asset_id}>本地图片 · {a.asset_id.slice(0, 8)}</option>)}</select></label>
-          <label>显示位置<select value={background.slot} onChange={e => changeBackground({ slot: e.target.value as BackgroundConfig['slot'] })}>
+          <label>显示位置<select disabled={backgroundInactive} value={background.slot} onChange={e => changeBackground({ slot: e.target.value as BackgroundConfig['slot'] })}>
             <option value="sidebar">侧边栏</option><option value="canvas">主工作区</option></select></label>
-          <label>透明度 <output>{Math.round(background.opacity * 100)}%</output><input type="range" min={5} max={45}
+          <label>透明度 <output>{Math.round(background.opacity * 100)}%</output><input type="range" disabled={backgroundInactive} min={5} max={45}
             value={Math.round(background.opacity * 100)} onChange={e => changeBackground({ opacity: Number(e.target.value) / 100 })} /></label>
-          <label>模糊度 <output>{background.blur} px</output><input type="range" min={0} max={20}
+          <label>模糊度 <output>{background.blur} px</output><input type="range" disabled={backgroundInactive} min={0} max={20}
             value={background.blur} onChange={e => changeBackground({ blur: Number(e.target.value) })} /></label></div>
       </section>
       <details className="asset-library"><summary>本地图片（{assets.length}）</summary>

@@ -1,18 +1,20 @@
+import type { Notice, Notify } from './api'
 import { RoleSelect } from './components/RoleSelect'
+import { isVirtualMaterialError, VirtualEndpointNotice } from './VirtualEndpointNotice'
 import { BundleSuggestions, suggestionMembers } from './components/BundleSuggestions'
 import type { BundleSuggestion } from './api'
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
 import { canPreview, progressNames, deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
-import { formProblem, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
+import { useFormProblem, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
 import { isDesktop, pickImportFiles, readSelectedFile } from './desktop/bridge'
 import { archiveSummary, droppedFiles, folderFiles, folderLimit, materialAccept, rarHint, uploadMaterial } from './materialFiles'
 
 type Refresh = () => Promise<void>
 interface Receipt { rowId: number; id?: string; jobStatus?: CaptureReceipt['job_status']; jobError?: string; name: string; record?: SourceFile; digest?: string; duplicate?: boolean; error?: string; note?: string }
 
-export async function uploadClipboardFiles(files: File[], upload: (files: File[], auto: boolean) => Promise<string>) {
-  if (files.length > 20) return '一次最多粘贴 20 份材料，请分批粘贴'
-  if (files.reduce((bytes, file) => bytes + file.size, 0) > 64 * 1024 * 1024) return '粘贴材料总大小超过 64 MiB，请分批粘贴'
+export async function uploadClipboardFiles(files: File[], upload: (files: File[], auto: boolean) => Promise<Notice>):Promise<Notice> {
+  if (files.length > 20) return {message:'一次最多粘贴 20 份材料，请分批粘贴',kind:'error'}
+  if (files.reduce((bytes, file) => bytes + file.size, 0) > 64 * 1024 * 1024) return {message:'粘贴材料总大小超过 64 MiB，请分批粘贴',kind:'error'}
   return upload(files, true)
 }
 
@@ -25,6 +27,14 @@ export function useImport(refresh: Refresh, reader: RefObject<((signal: AbortSig
   const importing = useRef(false)
   const nextRowId = useRef(1)
   const [batchId, setBatchId] = useState(0)
+  const [collapsed, setCollapsed] = useState(false)
+  const [suggestionId, setSuggestionId] = useState<string | null>(null)
+
+  function beginBatch() {
+    setBatchId(n => n + 1)
+    setCollapsed(false)
+    setSuggestionId(null)
+  }
 
   const jobs = useRef(new Set<string>())
   useLayoutEffect(() => {
@@ -65,25 +75,25 @@ export function useImport(refresh: Refresh, reader: RefObject<((signal: AbortSig
     return { rowId: nextRowId.current++, id: receipt.capture_id, ...jobFields(receipt),
       name: receipt.original_name, digest: receipt.sha256, duplicate: receipt.file_reused }
   }
-  async function nativePaste() {
+  async function nativePaste():Promise<Notice> {
     const response = await request('/clipboard/paste', { method: 'POST' })
     const result: { receipts: CaptureReceipt[]; message: string; errors: string[] } = await response.json()
     const errors = result.errors.map(error => friendlyMessage(error, '读取剪贴板材料失败，请重新选择文件'))
-    setBatchId(n => n + 1)
+    beginBatch()
     setReceipts([...result.receipts.map(track), ...errors.map(error => ({rowId: nextRowId.current++, name: '剪贴板', error}))])
     if (result.receipts.length) await refresh()
-    return [friendlyMessage(result.message, ''), result.receipts.length && '已粘贴导入 ' + result.receipts.length + ' 份材料，后台识别归集中',
-      ...new Set(errors)].filter(Boolean).join('；')
+    return {kind:errors.length ? 'error' : result.receipts.length ? 'success' : 'info',message:[friendlyMessage(result.message, ''), result.receipts.length && '已粘贴导入 ' + result.receipts.length + ' 份材料，后台识别归集中',
+      ...new Set(errors)].filter(Boolean).join('；')}
   }
 
-  async function upload(files: (File | string)[], auto = false) {
-    if (!files.length) return '没有可导入的材料'
-    if (importing.current) return '正在导入材料，请稍后重试'
+  async function upload(files: (File | string)[], auto = false):Promise<Notice> {
+    if (!files.length) return {message:'没有可导入的材料',kind:'error'}
+    if (importing.current) return {message:'正在导入材料，请稍后重试',kind:'error'}
     let imported = 0, reused = 0, skipped = 0, failed = 0
     let stopped = ''
     let error = ''
     importing.current = true
-    setBatchId(n => n + 1)
+    beginBatch()
     setReceipts([])
     try {
       for (const [i, selected] of files.entries()) {
@@ -109,22 +119,19 @@ export function useImport(refresh: Refresh, reader: RefObject<((signal: AbortSig
         setReceipts(previous => [...previous, ...rows])
       }
       await refresh()
-      return ['已导入 ' + imported + ' 份材料', reused && '复用 ' + reused + ' 份', skipped && '跳过 ' + skipped + ' 份',
-        failed && failed + ' 份失败', error, stopped].filter(Boolean).join('；')
+      return {kind:failed || stopped ? 'error' : imported || reused ? 'success' : 'info',message:['已导入 ' + imported + ' 份材料', reused && '复用 ' + reused + ' 份', skipped && '跳过 ' + skipped + ' 份',
+        failed && failed + ' 份失败', error, stopped].filter(Boolean).join('；')}
     } finally {
       importing.current = false
       setProgress('')
     }
   }
-  async function retry(row: Receipt) {
-    if (!row.digest || !row.id) return
-    try {
-      await request('/files/' + row.digest + '/reprocess', {method: 'POST'})
-      jobs.current.add(row.id)
-      setReceipts(previous => previous.map(r => r.id === row.id ? {...r, jobStatus: 'queued', jobError: undefined} : r))
-    } catch (e) {
-      setReceipts(previous => previous.map(r => r.id === row.id ? {...r, jobError: errorText(e)} : r))
-    }
+  async function retry(digest: string, textOnly=false) {
+    await request('/files/' + digest + (textOnly ? '/reprocess?text_only=true' : '/reprocess'), {method: 'POST'})
+    const ids = receipts.flatMap(row => row.digest === digest && row.id ? [row.id] : [])
+    for (const id of ids) jobs.current.add(id)
+    setReceipts(previous => previous.map(row => row.id && ids.includes(row.id) ? {...row, jobStatus: 'queued', jobError: undefined} : row))
+    if (ids.length) window.dispatchEvent(new Event('workspace-sync'))
   }
   function forget(digests: Set<string>) {
     setReceipts(previous => previous.filter(row => !digests.has(row.digest || row.record?.sha256 || '')))
@@ -132,7 +139,7 @@ export function useImport(refresh: Refresh, reader: RefObject<((signal: AbortSig
   function dismiss(ids: number[]) {
     setReceipts(previous => dismissReceipts(previous, ids))
   }
-  return { batchId, receipts, progress, upload, nativePaste, retry, forget, dismiss, clear: () => setReceipts([]) }
+  return { batchId, receipts, progress, upload, nativePaste, retry, forget, dismiss, collapsed, setCollapsed, suggestionId, setSuggestionId }
 }
 
 export function InvoiceReview({ file, refresh }: { file: SourceFile; refresh: Refresh }) {
@@ -148,12 +155,13 @@ function InvoiceForm({ file, refresh, close }: { file: SourceFile; refresh: Refr
   const [date, setDate] = useState(file.invoice?.issue_date ?? file.event_date ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const {formProblem,fieldProblem,errorId} = useFormProblem(error)
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const problem = formProblem(event.currentTarget)
     if (problem) { setError(problem); return }
     const cents = inputCents(amount)
-    if (cents === null) { setError('请输入含税金额，最多保留两位小数'); return }
+    if (cents === null) { setError(fieldProblem(event.currentTarget.elements.namedItem('amount') as HTMLInputElement,'请输入含税金额，最多保留两位小数')); return }
     setBusy(true)
     setError('')
     try {
@@ -170,24 +178,63 @@ function InvoiceForm({ file, refresh, close }: { file: SourceFile; refresh: Refr
         <OriginalPreview file={file} refresh={refresh} label="查看原件核对" />}
       <label>20 位发票号码<input data-initial-focus required title="请输入完整的 20 位数字发票号码" inputMode="numeric" pattern="[0-9]{20}" maxLength={20}
         value={number} onChange={e => setNumber(e.target.value)} /></label>
-      <div className="form-grid"><label>价税合计（元）<input required inputMode="decimal"
+      <div className="form-grid"><label>价税合计（元）<input name="amount" required inputMode="decimal"
         value={amount} onChange={e => setAmount(e.target.value)} /></label>
       <label>开票日期<input type="date" value={date} onChange={e => setDate(e.target.value)} /></label></div>
       {file.role !== 'invoice' && <p className="hint">核定后，此材料将作为发票计入关联事项。</p>}
-      {error && <p className="error" role="alert">{error}</p>}
+      {error && <p id={errorId} className="error" role="alert">{error}</p>}
     </fieldset><div className="modal-foot"><button type="button" className="btn secondary" onClick={close} disabled={busy}>取消</button>
       <button className="btn primary" disabled={busy}>{busy ? '保存中…' : '确认核定'}</button></div></form>
   </Modal>
 }
 
-export function RecognitionNotes({ file }: { file: SourceFile }) {
-  if (!file.ocr_error && !file.llm_error && !file.text_llm_notice && !file.vision_candidate) return null
-  return <div className="recognition-notes">
-    {file.ocr_error && <p><b>本地识别</b>{friendlyMessage(file.ocr_error, '本地识别未完成，请核对原件')}</p>}
-    {file.vision_candidate && <p><b>模型建议</b>{roleNames[file.vision_candidate.role]} · {money(file.vision_candidate.amount_cents)} {file.vision_candidate.event_date}，请核对原件</p>}
-    {[...new Set([file.llm_error, file.text_llm_notice].filter(Boolean).map(reason => friendlyMessage(reason, '请核对材料信息')))]
-      .map(reason => <p key={reason}>在线增强未完成（{reason}），已保留本地结果</p>)}
-  </div>
+function recognitionSummary(file: SourceFile, receipt?: Receipt) {
+  const online = file.llm_error || file.text_llm_notice
+  const jobError = receipt?.jobError
+  const sameOnlineError = [file.llm_error, file.text_llm_notice].some(reason => reason && friendlyMessage(reason, '请核对材料信息') === jobError)
+  if (file.ocr_error || (jobError && !sameOnlineError) || (!online && (receipt?.jobStatus === 'failed' || file.status === 'failed'))) return '已入库，识别失败'
+  if (online) {
+    const hasResult = file.status === 'parsed' || file.amount_cents != null || file.paid_amount_cents != null || !!file.invoice
+    return '已入库，在线识别未完成' + (hasResult ? '，已保留本地结果' : '')
+  }
+  if (file.vision_candidate) return '已入库，模型建议待核对'
+  if (receipt?.jobStatus === 'done' && file.status !== 'parsed') return '已入库，未识别出有效信息'
+  return ''
+}
+
+export function RecognitionNotes({ file, receipt, compact, retry }: {
+  file: SourceFile; receipt?: Receipt; compact?: boolean; retry?: (digest: string, textOnly?:boolean) => Promise<void>
+}) {
+  const [sending, setSending] = useState(false)
+  const [retryError, setRetryError] = useState('')
+  const summary = recognitionSummary(file, receipt)
+  if (!summary) return null
+  if (!compact && !file.ocr_error && !file.vision_candidate && !file.llm_error && !file.text_llm_notice) return null
+  const virtualVision = file.llm_error && isVirtualMaterialError(file.llm_error_code, file.llm_error)
+  const virtualText = file.text_llm_notice && isVirtualMaterialError(file.text_llm_notice_code, file.text_llm_notice)
+  const virtualReason = virtualVision ? file.llm_error : virtualText ? file.text_llm_notice : null
+  const details = new Set([file.ocr_error, !virtualVision && file.llm_error, !virtualText && file.text_llm_notice, receipt?.jobError]
+    .filter(Boolean).map(reason => friendlyMessage(reason, '请核对材料信息')))
+  const virtualDetail = friendlyMessage(virtualReason, '请核对模型地址')
+  if (virtualReason) details.delete(virtualDetail)
+  const candidate = file.vision_candidate
+  const textRetry = file.status === 'parsed' && !!file.text_llm_notice && !file.ocr_error && !file.llm_error
+  const canRetry = textRetry || file.status !== 'parsed' || file.role === 'payment' || !!file.llm_error || !!file.ocr_error || receipt?.jobStatus === 'failed'
+  const reasons = <>
+    {virtualReason && <VirtualEndpointNotice model={virtualVision ? 'vision' : 'text'} bothModels={!!virtualVision && !!virtualText}
+      detail={virtualDetail} insideDetails={compact}/>}
+    {[...details].map(detail => <p key={detail}>{compact ? detail : file.ocr_error && detail === friendlyMessage(file.ocr_error, '请核对材料信息') ?
+      <><b>本地识别</b>{detail}</> : <>在线增强未完成（{detail}）{file.status === 'parsed' && '，已保留本地结果'}</>}</p>)}
+    {candidate && <p><b>模型建议</b>{roleNames[candidate.role]} · {money(candidate.amount_cents)} {candidate.event_date}，请核对原件</p>}
+    {!virtualReason && !details.size && !candidate && <p>{parseNames[file.status]}，请核对原件</p>}
+    {retry && canRetry && <button type="button" className="text-button" disabled={sending} onClick={async () => {
+      setSending(true); setRetryError('')
+      try { await retry(file.sha256,textRetry) } catch (e) { setRetryError(errorText(e)) } finally { setSending(false) }
+    }}>{textRetry ? '重试字段整理' : '重新识别'}</button>}
+    {retryError && <p role="alert">{retryError}</p>}
+  </>
+  if (!compact) return <div className="recognition-notes">{reasons}</div>
+  return <details className="recognition-notes material-diagnostic"><summary>{summary} <span>详情</span></summary>{reasons}</details>
 }
 
 export function needsProductName(file: SourceFile) {
@@ -207,7 +254,7 @@ export interface ProductNameJobs {
 export function ProductNameAction({ file, jobs, locked=false }: { file: SourceFile; jobs: ProductNameJobs; locked?:boolean }) {
   const busy = jobs.active.has(file.sha256)
   if (!locked && !busy && requiresProductNamePng(file)) {
-    return <a className="text-button" href={'#capture?product_name=' + file.sha256}>去手机采集页补传识别 PNG</a>
+    return <a className="text-button" href={'#capture?product_name=' + file.sha256}>去手机快传补传识别 PNG</a>
   }
   return <button className="text-button product-name-action" disabled={busy || locked} onClick={() => jobs.submit(file.sha256)}>
     {busy ? '识别中…' : '补识别商品名'}</button>
@@ -221,7 +268,7 @@ function LinkedProgress({owners}: {owners:Expense[]}) {
   return <details className="linked-progress"><summary>关联 {owners.length} 项</summary>
     {owners.map(i=><small key={i.id}>{i.title} · {label(i)}</small>)}</details>
 }
-export function FileInfo({ file, recognizing = false, owners }: { file: SourceFile; recognizing?: boolean; owners?:Expense[] }) {
+export function FileInfo({ file, recognizing = false, owners, notes }: { file: SourceFile; recognizing?: boolean; owners?:Expense[]; notes?: ReactNode }) {
   return <div className="file-info"><span className="file-tile"><Icon name="file" /></span>
     <div><strong>{file.item_title?.trim() || (recognizing ? file.original_name : roleNames[file.role])}</strong><small>{recognizing ? '正在识别中…' : <>{roleNames[file.role]} · {file.format.toUpperCase()} · {file.manually_verified && file.role === 'invoice' ? '已人工核定' : parseNames[file.status]}
       {file.role_review_required && (file.vision_candidate ? ' · 材料角色待核对' : file.role_source === 'llm' ? ' · 角色由 AI 识别建议，请核对'
@@ -229,7 +276,8 @@ export function FileInfo({ file, recognizing = false, owners }: { file: SourceFi
       {file.invoice && <> · 票号 <span className="number">{file.invoice.invoice_no}</span></>}</>}</small>
       {file.order_no && <small>订单号 <span className="number">{file.order_no}</span></small>}
       {file.merchant && <small>{file.merchant}</small>}<small>原文件 · {file.original_name}</small>
-      {owners && <LinkedProgress owners={owners}/>}<RecognitionNotes file={file} /></div>
+      {owners && <LinkedProgress owners={owners}/>}
+      {notes === undefined ? <RecognitionNotes file={file}/> : notes}</div>
   </div>
 }
 export function partitionSuggestions(receipts: Receipt[], cards: BundleSuggestion[]) {
@@ -264,61 +312,70 @@ export function groupReceipts(receipts: Receipt[]) {
 }
 
 function ImportFailures({rows, dismiss}: {rows: Receipt[]; dismiss: (ids: number[]) => void}) {
-  const [expanded, setExpanded] = useState(false)
-  const many = rows.length > 1
-  return <div className="import-failures">{many && <div className="import-error-row">
-    <span>{rows.length} 个项目未导入 · {rows[0].error}</span>
-    <button className="text-button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开查看'}</button>
-    <button className="icon-button" aria-label="关闭这组提示" title="关闭这组提示" onClick={() => dismiss(rows.map(r => r.rowId))}>×</button></div>}
-    {(!many || expanded) && rows.map(row => <div className="import-error-row" key={row.rowId}>
-      <span>{row.name} · {row.error}</span><button className="icon-button" aria-label="关闭此提示" title="关闭此提示"
-        onClick={() => dismiss([row.rowId])}>×</button></div>)}</div>
+  const multiple = rows.length > 1
+  return <div className="import-error-row"><details className="material-diagnostic">
+    <summary>{multiple ? rows.length + ' 份材料导入失败' : rows[0].name + ' · 导入失败'} <span>详情</span></summary>
+    <p>{friendlyMessage(rows[0].error, '无法导入，请重新选择文件')}</p>
+    {multiple && rows.map(row => <div className="import-error-row" key={row.rowId}><span>{row.name}</span>
+      <button className="icon-button" aria-label={'关闭 ' + row.name + ' 的提示'} onClick={() => dismiss([row.rowId])}>×</button></div>)}
+  </details><button className="icon-button" aria-label={multiple ? '关闭这组提示' : '关闭此提示'}
+    onClick={() => dismiss(rows.map(row => row.rowId))}>×</button></div>
 }
 
-export function ImportPanel({ batch, files, refresh, pick, items=[], cards=[], notify }: {
-  items?:Expense[]; cards?: BundleSuggestion[]; notify?: (message: string)=>void;
+export function ImportPanel({ batch, files, refresh, pick, items=[], cards=[], notify, inLibrary=false }: {
+  inLibrary?: boolean
+  items?:Expense[]; cards?: BundleSuggestion[]; notify?: Notify;
   pick?: () => void; batch: ReturnType<typeof useImport>; files: SourceFile[]; refresh: Refresh
 }) {
   const input = useRef<HTMLInputElement>(null)
   const folder = useRef<HTMLInputElement>(null)
+  const resultsId = useId()
   async function importSelection(selection: {materials: (File|string)[]; limited: boolean}, auto = false) {
-    const message = await batch.upload(selection.materials, auto)
-    notify?.([message, selection.limited && folderLimit].filter(Boolean).join('；'))
+    const result = await batch.upload(selection.materials, auto)
+    notify?.([result.message, selection.limited && folderLimit].filter(Boolean).join('；'),selection.limited ? 'error' : result.kind)
   }
   async function chooseFolder() {
     if (!isDesktop()) { folder.current?.click(); return }
     try {
       const selection = await pickImportFiles(true)
       if (selection.materials.length || selection.limited) await importSelection(selection)
-    } catch (e) { notify?.(errorText(e)) }
+    } catch (e) { notify?.(errorText(e),'error') }
   }
   const [dragging, setDragging] = useState(false)
   const pending = !!batch.progress || batch.receipts.some(r=>r.jobStatus === 'queued' || r.jobStatus === 'running')
   const autoHashes = new Set(batch.receipts.filter(r=>r.id && !r.duplicate).map(r=>r.digest))
   const autoCount = items.filter(item=>item.transactions?.some(t=>t.source_hashes.length > 1 &&
     t.auto_bound_hashes?.some(h=>autoHashes.has(h)))).length
+  const received = batch.receipts.filter(row => row.id || row.record || row.digest).length
+  const failures = batch.receipts.filter(row => row.error).length
   return <section className="import-section" aria-label="批量导入材料">
     <input ref={input} type="file" hidden multiple accept={materialAccept}
       onChange={e => { void batch.upload(Array.from(e.target.files || [])); e.target.value = '' }} />
-    <button className={'dropzone' + (dragging ? ' dragging' : '')} disabled={!!batch.progress}
-      onClick={pick || (() => input.current?.click())}
+    <div className={'dropzone' + (dragging ? ' dragging' : '')}
       onDragOver={e => { e.preventDefault(); setDragging(true) }}
       onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDragging(false) }}
       onDrop={e => { e.preventDefault(); setDragging(false)
-        if (!isDesktop()) void droppedFiles(e.dataTransfer).then(result => importSelection(result, true)).catch(() => notify?.('无法读取拖入的材料'))
+        if (!isDesktop()) void droppedFiles(e.dataTransfer).then(result => importSelection(result, true)).catch(() => notify?.('无法读取拖入的材料','error'))
       }}>
       <span className="upload-icon"><Icon name="upload" size={27} /></span>
       <span className="drop-copy"><strong>{batch.progress || (dragging ? '松开即可导入' : '拖入报销材料')}</strong>
-        <small>拖入或 Ctrl+V 自动建草稿，选择文件可仅入材料库</small></span>
-      <span className="btn secondary choose"><Icon name="plus" size={15} />选择文件</span>
-    </button>
+        <small>拖入或粘贴会创建草稿；选择文件或文件夹仅入材料库</small></span>
+      <div className="import-choices"><button type="button" className="btn secondary" disabled={!!batch.progress}
+        onClick={pick || (() => input.current?.click())}><Icon name="plus" size={15} />选择文件</button>
+        <button type="button" className="btn secondary" disabled={!!batch.progress} onClick={() => void chooseFolder()}>
+          <Icon name="folder" size={15}/>选择文件夹</button></div>
+    </div>
     <input ref={node => { folder.current = node; node?.setAttribute('webkitdirectory', '') }} type="file" hidden multiple
       onChange={e => { const files = Array.from(e.target.files || []); e.target.value = ''
-        if (files.length) void importSelection(folderFiles(files)).catch(e => notify?.(errorText(e))) }} />
-    <button type="button" className="text-button" disabled={!!batch.progress} onClick={() => void chooseFolder()}>选择文件夹</button>
+        if (files.length) void importSelection(folderFiles(files)).catch(e => notify?.(errorText(e),'error')) }} />
     {batch.receipts.length > 0 && <div className="card results" key={batch.batchId}>
-      <div className="section-head"><h3>本次导入 <span className="count">{batch.receipts.filter(row => !row.note).length}</span></h3>
-        <button className="text-button" disabled={!!batch.progress} onClick={batch.clear}>收起结果</button></div>
+      <div className="section-head"><h3>本次导入 {received} 份{batch.collapsed && ' · 待确认 ' + cards.length + ' 条'}{batch.collapsed && failures > 0 && ' · ' + failures + ' 份导入失败'}</h3>
+        <button className="text-button" aria-expanded={!batch.collapsed} aria-controls={resultsId}
+          onClick={() => {
+            if (!batch.collapsed && !batch.suggestionId && cards.length) batch.setSuggestionId(cards[0].id)
+            batch.setCollapsed(!batch.collapsed)
+          }}>{batch.collapsed ? '展开结果' : '收起结果'}</button></div>
+      <div id={resultsId} hidden={batch.collapsed}>
       <div className="batch-bundles" role="status">
         {pending && <span>识别中…</span>}
         {autoCount > 0 && <span>已自动归集 {autoCount} 项</span>}
@@ -326,30 +383,35 @@ export function ImportPanel({ batch, files, refresh, pick, items=[], cards=[], n
           !pending && <span>{batch.receipts.some(r=>r.id) ? '暂无待确认建议' :
             batch.receipts.some(r=>r.record) ? '仅入材料库' : '导入未完成'}</span>}
       </div>
-      <BundleSuggestions cards={cards} files={files} refresh={refresh} notify={notify}/>
+      <BundleSuggestions cards={cards} files={files} refresh={refresh} notify={notify}
+        selectedId={batch.suggestionId} onSelect={batch.setSuggestionId}/>
       {groupReceipts(batch.receipts).map(rows => {
         const receipt = rows[0]
         if (receipt.note) return <p key={receipt.rowId} role="status">{receipt.name} · {receipt.note}</p>
         if (receipt.error) return <ImportFailures key={receipt.error} rows={rows} dismiss={batch.dismiss} />
-        const file = files.find(f => f.sha256 === (receipt.digest || receipt.record?.sha256)) || receipt.record
+        const stored = files.find(f => f.sha256 === (receipt.digest || receipt.record?.sha256))
+        const file = stored || receipt.record
         const locked = items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===file?.sha256))
-        const needsReview = receipt.jobStatus === 'done' && file && file.status !== 'parsed'
+        const recognizing = receipt.jobStatus === 'queued' || receipt.jobStatus === 'running'
+        const summary = !recognizing && file && recognitionSummary(file, receipt)
         return <div className="material-row" key={receipt.rowId}>{file ? <>
-          <FileInfo file={file} recognizing={receipt.jobStatus === 'queued' || receipt.jobStatus === 'running'}/><div className="file-meta"><b>{money(file.amount_cents)}</b>
-            {(receipt.jobError || needsReview) && <small role="alert">{receipt.jobError ? '已收件，识别失败 · ' + receipt.jobError : '已收件，未识别出有效信息'}
-              </small>}
+          <FileInfo file={file} recognizing={recognizing} notes={summary ? inLibrary && stored ?
+            <a className="receipt-detail-link" href={'#materials?file=' + file.sha256}>查看材料</a> :
+            <RecognitionNotes compact file={file} receipt={receipt} retry={!file.manually_verified && !locked ? batch.retry : undefined}/> : null}/>
+          <div className="file-meta"><b>{money(file.amount_cents)}</b>
             <small>{receipt.duplicate ? '重复文件，已去重' : '已导入'}{receipt.name !== file.original_name && ' · ' + receipt.name}</small></div>
-          <div className="actions">{(receipt.jobError || needsReview) &&
+          <div className="actions">{summary &&
             <button className="icon-button" aria-label="关闭此提示" title="关闭此提示" onClick={() => batch.dismiss([receipt.rowId])}>×</button>}
-            {(receipt.jobError || needsReview) && !file.manually_verified && !locked &&
-            <button type="button" className="text-button" onClick={() => void batch.retry(receipt)}>重新识别</button>}
             <fieldset className="material-controls" disabled={locked}><RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} /></fieldset></div>
-        </> : <p>{receipt.name} · 已收件</p>}</div>
+        </> : <p>{receipt.name} · 已收件</p>}{!file && receipt.jobStatus === 'failed' &&
+          <details className="material-diagnostic"><summary>识别失败 <span>详情</span></summary>
+            <p>{friendlyMessage(receipt.jobError, '请核对原件')}</p></details>}</div>
       })}
-    </div>}
+    </div></div>}
   </section>
 }
-export function Library({ files, items, refresh, onDeleted, focusFile, recognizing, titleJobs }: {
+export function Library({ files, items, refresh, onDeleted, focusFile, recognizing, titleJobs, receipts=[], retry }: {
+  receipts?: Receipt[]; retry?: (digest: string, textOnly?:boolean) => Promise<void>
   titleJobs: ProductNameJobs
   recognizing?: ReadonlySet<string>; focusFile?: string|null; files: SourceFile[]; items: Expense[]; refresh: Refresh; onDeleted: (digests: Set<string>) => void
 }) {
@@ -358,14 +420,23 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
   const [format,setFormat] = useState('')
   const formats = [...new Set(files.map(f=>f.format))].sort()
   const [focused,setFocused] = useState(focusFile)
-  useEffect(()=>{setFocused(focusFile);setSearch('');setRole('');setFormat('')},[focusFile])
   const [selected, setSelected] = useState(new Set<string>())
+  const previousFocus = useRef(focusFile)
+  useLayoutEffect(() => {
+    if (previousFocus.current === focusFile) return
+    previousFocus.current = focusFile
+    setFocused(focusFile); setSearch(''); setRole(''); setFormat(''); setSelected(new Set())
+  }, [focusFile])
   const [pending, setPending] = useState<SourceFile[]>([])
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState('')
   const list = files.filter(f => (!focused || f.sha256===focused) && (!role || f.role===role) && (!format || f.format===format) && [f.item_title, f.merchant, roleNames[f.role], f.original_name, f.invoice?.invoice_no].join(' ').toLowerCase().includes(search.trim().toLowerCase())).reverse()
   const checked = list.filter(file => selected.has(file.sha256))
   const sealed = new Set(items.filter(item => item.sealed).flatMap(item => item.attachments.map(link => link.sha256)))
+  const allChecked = list.length > 0 && checked.length === list.length
+  const protectedCount = checked.filter(file => sealed.has(file.sha256)).length
+  const protectionId = useId()
+  const latestReceipt = new Map(receipts.map(row => [row.digest || row.record?.sha256, row]))
   const targets = new Set(pending.map(file => file.sha256))
   const affected = items.filter(item => item.attachments.some(a => targets.has(a.sha256)))
 
@@ -409,22 +480,30 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
       {focused && list.length > 0 && <button className="text-button" onClick={clearFilters}>显示全部材料</button>}
       <label className="search"><Icon name="search" size={16} /><input aria-label="搜索材料" placeholder="搜商品、文件名或票号" value={search}
         onChange={e => { setFocused(null); setSearch(e.target.value); setSelected(new Set()) }} /></label>
-      {checked.length > 0 && <>
-        <ListCheck name={search.trim() ? '全选搜索结果' : '全选当前列表'} caption checked={checked.length === list.length}
-          mixed={checked.length < list.length}
-          onChange={() => setSelected(new Set(checked.length === list.length ? [] : list.map(file => file.sha256)))} />
-        <button className="text-button danger" disabled={checked.some(f=>sealed.has(f.sha256))} onClick={() => setPending(checked)}>删除选中（{checked.length}）</button>
-      </>}
+    </div>
+    <div className="material-row library-selection" role="group" aria-label="选择材料">
+      <ListCheck name={search.trim() ? '全选搜索结果' : '全选当前列表'} caption checked={allChecked}
+        mixed={checked.length > 0 && !allChecked} disabled={!list.length}
+        onChange={() => setSelected(new Set(allChecked ? [] : list.map(file => file.sha256)))} />
+      <button className="text-button danger" disabled={!checked.length || protectedCount > 0}
+        aria-describedby={protectedCount ? protectionId : undefined} onClick={() => setPending(checked)}>删除选中{checked.length > 0 && '（' + checked.length + '）'}</button>
+      {protectedCount > 0 && <small id={protectionId} role="status">所选材料中有 {protectedCount} 份被已封板事项引用，无法批量删除</small>}
     </div>
     {result && <div className="library-result" role="status">{result}
       <button className="icon-button" aria-label="关闭删除结果" onClick={() => setResult('')}><Icon name="close" size={16} /></button></div>}
-    <div className="panel-scroll">{list.map(file => <div className="material-row library-row" key={file.sha256}>
+    <div className="panel-scroll">{list.map(file => {
+      const receipt = latestReceipt.get(file.sha256)
+      const processing = recognizing?.has(file.sha256) || receipt?.jobStatus === 'queued' || receipt?.jobStatus === 'running'
+      return <div className="material-row library-row" key={file.sha256}>
       <ListCheck name={'选择 ' + file.original_name} checked={selected.has(file.sha256)} onChange={() => toggle(file.sha256)} />
-      <FileInfo file={file} recognizing={recognizing?.has(file.sha256)} owners={items.filter(i=>i.attachments.some(a=>a.sha256===file.sha256))}/><div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
-      <div className="actions">{canPreview(file) && <OriginalPreview file={file} refresh={refresh} locked={sealed.has(file.sha256)} label="查看原件"/>}<fieldset className="material-controls" disabled={sealed.has(file.sha256)}><RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
+      <FileInfo file={file} recognizing={processing} owners={items.filter(i=>i.attachments.some(a=>a.sha256===file.sha256))}
+        notes={processing ? null : <RecognitionNotes compact file={file} receipt={receipt}
+          retry={file.manually_verified || sealed.has(file.sha256) ? undefined : retry}/>}/>
+      <div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
+      <div className="actions"><OriginalPreview file={file} refresh={refresh} locked={sealed.has(file.sha256)} label="查看原件"/><fieldset className="material-controls" disabled={sealed.has(file.sha256)}><RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
         {needsProductName(file) && <ProductNameAction file={file} locked={sealed.has(file.sha256)} jobs={titleJobs} />}
         <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></fieldset></div>
-    </div>)}
+    </div>})}
     {!list.length && (files.length > 0 ? <div className="library-empty empty-state"><Icon name="folder" size={28}/>
       <strong>没有匹配的材料</strong><button className="text-button" onClick={clearFilters}>清除筛选</button></div> :
       <WorkspaceEmpty className="library-empty empty-state" icon="folder" title="暂无材料"

@@ -18,7 +18,7 @@ from .infra.themes import ThemeStore
 from .infra.db import MissingRecord
 from .infra.backup import active_workspace, workspace_lease
 from .infra.ocr.llm_vision import transport
-from .infra.settings import EndpointChanged
+from .infra.settings import EndpointChanged, VirtualEndpointError
 from .infra.ocr import LocalOCR, OCRProvider
 from .infra.service import DeviceAuthError, Service, StateConflict
 from .infra.worker import RecognitionWorker
@@ -87,6 +87,10 @@ def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
     @app.exception_handler(EndpointChanged)
     async def conflict(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(VirtualEndpointError)
+    async def virtual_endpoint(request, exc):
+        return JSONResponse({"code": exc.code, "detail": str(exc)}, status_code=422)
 
     @app.exception_handler(ValueError)
     async def invalid(request, exc):

@@ -404,7 +404,7 @@ def group_plans(groups, standalone_details=None, include_order_group=None, trans
 
 
 def transaction_fingerprint(t):
-    parts = sorted((f.model_dump_json(), t.allocations.get(f.sha256)) for f in t.files)
+    parts = sorted((f.source_json(diagnostics=False), t.allocations.get(f.sha256)) for f in t.files)
     return sha256(repr((t.id, t.expense_id, parts)).encode()).hexdigest()
 
 

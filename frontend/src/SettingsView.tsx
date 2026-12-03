@@ -1,9 +1,11 @@
-import { useEffect, useEffectEvent, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import type { Notify } from './api'
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
+import { VirtualEndpointNotice, virtualEndpointCode } from './VirtualEndpointNotice'
 import { ApiError, downloadZip, errorText, friendlyMessage, get, mutate, readRoute, request, type ModelConnection, type TextModelSettings } from './api'
 import { ThemeSettings } from './theme/ThemeSettings'
 import { DeviceManager } from './components/DeviceManager'
 import { getExportDir,pickExportDir,clearExportDir,getAutostart,getDesktopRuntimeInfo,isDesktop,onFileDrop,openDataDir,readSelectedFile,setAutostart } from './desktop/bridge'
-import { copyText, formProblem, Icon, type IconName } from './ui'
+import { copyText, useFormProblem, Icon, type IconName } from './ui'
 
 interface NetworkSettings { listen_lan: boolean; port: number }
 interface ModelOptions extends ModelConnection {
@@ -25,11 +27,15 @@ interface StorageStats {
 interface Settings extends Preferences { storage: StorageStats }
 type Verification = { ok: true; counts: { originals: number; derived: number; ocr_staging: number } }
   | { ok: false; errors: string[] }
-type Feedback = { ok: boolean; message: string } | null
+type Feedback = { ok: boolean; message: string; code?: string } | null
 type DescribeError = (error: unknown) => string
 
-function FeedbackLine({ result }: { result: Feedback }) {
-  return result && <p className={'setting-feedback ' + (result.ok ? 'success' : 'failure')} role="status">
+function FeedbackLine({ result, model, locate, id }: { id?:string; result: Feedback; model?: 'vision' | 'text'; locate?: () => void }) {
+  if (result?.code === virtualEndpointCode && model && locate) {
+    return <div className="setting-feedback failure" role="status">
+      <VirtualEndpointNotice model={model} detail={result.message} locate={locate}/></div>
+  }
+  return result && <p id={id} className={'setting-feedback ' + (result.ok ? 'success' : 'failure')} role="status">
     <Icon name={result.ok ? 'circleCheck' : 'info'} size={15} />{result.message}</p>
 }
 
@@ -60,6 +66,7 @@ function DesktopCard({ saved, storage, onSaved, describe }: {
   const port = portDraft ?? String(saved.port)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<Feedback>(null)
+  const {formProblem,errorId} = useFormProblem(feedback?.message)
   const dirty = lan !== saved.listen_lan || Number(port) !== saved.port
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -97,7 +104,7 @@ function DesktopCard({ saved, storage, onSaved, describe }: {
         <button className="btn secondary" disabled={!dirty || busy}>保存网络设置</button></div>
     </fieldset></form>
     {!storage.font.compliant && <p className="field-hint">{storage.font.detail}</p>}
-    <FeedbackLine result={feedback} />
+    <FeedbackLine id={errorId} result={feedback} />
   </section>
 }
 
@@ -127,24 +134,51 @@ function requestAddress(connection: ModelConnection, savedBase: string) {
   } catch { return '' }
 }
 
-function ConnectionFields({draft, savedBase, change, required}: {
+function useConnectionDisclosure(focused: boolean) {
+  const [expanded, setExpanded] = useState(focused)
+  const [focusRequest, requestFocus] = useState(0)
+  const advanced = useRef<HTMLDetailsElement>(null)
+  function locate() {
+    setExpanded(true)
+    requestFocus(n => n + 1)
+  }
+  useLayoutEffect(() => { if (focused) locate() }, [focused])
+  useLayoutEffect(() => {
+    if (!focusRequest || !advanced.current) return
+    advanced.current.open = true
+    const toggle = advanced.current.querySelector<HTMLInputElement>('[role=switch]')
+    toggle?.focus({ preventScroll: true })
+    toggle?.scrollIntoView({ block: 'center' })
+  }, [focusRequest])
+  return { expanded, setExpanded, advanced, locate }
+}
+
+function ConnectionField({ title, hint, full, children }: {
+  title: string; hint?: string; full?: boolean; children: ReactNode
+}) {
+  return <label className={'connection-field' + (full ? ' full-field' : '')}>
+    <span>{title}{hint && <small>{hint}</small>}</span>{children}</label>
+}
+
+function ConnectionFields({draft, savedBase, change, required, advanced}: {
   draft: ModelConnection; savedBase: string; required?: boolean
+  advanced: RefObject<HTMLDetailsElement | null>
   change: (patch: Partial<ModelConnection>) => void
 }) {
   const address = requestAddress(draft, savedBase)
   return <>
-    <label className="full-field">服务地址 <span>仅支持 HTTPS</span>
+    <ConnectionField title="服务地址" hint="仅支持 HTTPS" full>
       <input type="url" name="base_url" pattern="https://.+" title="请输入 https:// 开头的服务地址" required={required}
         placeholder="https://api.example.com/v1" maxLength={2048} spellCheck={false} autoCapitalize="none"
-        value={draft.base_url} onChange={e => change({base_url: e.target.value})} /></label>
-    <label>接口协议<select name="api_protocol" value={draft.api_protocol}
+        value={draft.base_url} onChange={e => change({base_url: e.target.value})} /></ConnectionField>
+    <ConnectionField title="接口协议" full><select name="api_protocol" value={draft.api_protocol}
       onChange={e => change({api_protocol: e.target.value as ModelConnection['api_protocol']})}>
       <option value="chat_completions">Chat Completions</option><option value="responses">Responses</option>
-    </select></label>
-    {address && <p className="full-field field-hint" style={{overflowWrap: 'anywhere'}}>最终请求地址 <output>{address}</output></p>}
-    <details className="full-field"><summary>高级连接设置</summary>
-      <label>本机 HTTP 代理<input name="proxy_url" value={draft.proxy_url} placeholder="http://127.0.0.1:端口"
-        spellCheck={false} autoComplete="off" onChange={e => change({proxy_url: e.target.value})} /></label>
+    </select></ConnectionField>
+    {address && <p className="full-field field-hint request-address">最终请求地址 <output>{address}</output></p>}
+    <details className="full-field" ref={advanced}><summary>高级连接设置</summary>
+      <ConnectionField title="本机 HTTP 代理"><input name="proxy_url" value={draft.proxy_url} placeholder="http://127.0.0.1:端口"
+        spellCheck={false} autoComplete="off" onChange={e => change({proxy_url: e.target.value})} /></ConnectionField>
       <Toggle label="虚拟地址兼容" hint="允许模型域名解析到 198.18.0.0/15" checked={draft.allow_virtual_ip}
         change={value => change({allow_virtual_ip: value})} />
     </details>
@@ -156,17 +190,18 @@ function modelOptions(settings: ModelSettings): ModelOptions {
   return options
 }
 
-function ModelCard({ saved, onSaved, describe }: {
-  saved: ModelSettings; onSaved: (value: ModelSettings) => void; describe: DescribeError
+function ModelCard({ saved, onSaved, describe, focused }: {
+  saved: ModelSettings; onSaved: (value: ModelSettings) => void; describe: DescribeError; focused: boolean
 }) {
   const [baseline, setBaseline] = useState(saved)
   const [draft, setDraft] = useState(() => modelOptions(saved))
   const [seconds, setSeconds] = useState(String(saved.timeout_seconds))
   const [key, setKey] = useState('')
   const [clearKey, setClearKey] = useState(false)
-  const [expanded, setExpanded] = useState(false)
+  const { expanded, setExpanded, advanced, locate } = useConnectionDisclosure(focused)
   const [action, setAction] = useState<'test' | 'save' | null>(null)
   const [result, setResult] = useState<Feedback>(null)
+  const {formProblem,errorId} = useFormProblem(result?.message)
   const form = useRef<HTMLFormElement>(null)
   if (baseline !== saved) {
     setBaseline(saved); setDraft(modelOptions(saved)); setSeconds(String(saved.timeout_seconds))
@@ -207,7 +242,7 @@ function ModelCard({ saved, onSaved, describe }: {
         onSaved(reply.llm)
         setResult({ ok: true, message: '识别设置已保存' })
       }
-    } catch (e) { setResult({ ok: false, message: describe(e) }) }
+    } catch (e) { setResult({ ok: false, message: describe(e), code: e instanceof ApiError ? e.code : undefined }) }
     finally { setAction(null) }
   }
 
@@ -219,16 +254,16 @@ function ModelCard({ saved, onSaved, describe }: {
       <fieldset className="settings-fields" disabled={!!action}>
         <Toggle label="启用视觉识图" hint="可分别设置允许发送的图片类型" checked={draft.enabled}
           change={value => { update({enabled: value}); if (value) setExpanded(true) }} />
-        <FeedbackLine result={result} />
+        <FeedbackLine id={errorId} result={result} model="vision" locate={locate} />
         <button className="disclosure" type="button" aria-expanded={expanded} aria-controls="vision-options"
           onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
         <div id="vision-options" hidden={!expanded}>
           <div className="model-fields">
-            <ConnectionFields draft={draft} savedBase={saved.base_url} change={update} />
-            <label>模型名称<input value={draft.model} onChange={e => update({model: e.target.value})}
-              placeholder="服务商提供的模型名" maxLength={256} spellCheck={false} autoCapitalize="none" /></label>
-            <label>超时时间（秒）<input type="number" min="1" max="120" inputMode="numeric" required value={seconds}
-              onChange={e => { setSeconds(e.target.value); setResult(null) }} /></label>
+            <ConnectionFields draft={draft} savedBase={saved.base_url} change={update} advanced={advanced} />
+            <ConnectionField title="模型名称"><input value={draft.model} onChange={e => update({model: e.target.value})}
+              placeholder="服务商提供的模型名" maxLength={256} spellCheck={false} autoCapitalize="none" /></ConnectionField>
+            <ConnectionField title="超时时间（秒）"><input type="number" min="1" max="120" inputMode="numeric" required value={seconds}
+              onChange={e => { setSeconds(e.target.value); setResult(null) }} /></ConnectionField>
             <div className="full-field secret-field"><label htmlFor="vision-key">密钥</label>
               {saved.has_api_key && <span className="masked-key">{clearKey ? '待清除' : '已配置 ' + saved.api_key_mask}</span>}
               <input id="vision-key" type="password" autoComplete="new-password" spellCheck={false} maxLength={4096}
@@ -255,17 +290,18 @@ function ModelCard({ saved, onSaved, describe }: {
   </section>
 }
 
-function TextModelCard({ saved, onSaved, onUsage, describe }: {
+function TextModelCard({ saved, onSaved, onUsage, describe, focused }: {
   saved: TextModelSettings; onSaved: (value: TextModelSettings) => void
-  onUsage: (value: TextModelSettings['usage']) => void; describe: DescribeError
+  onUsage: (value: TextModelSettings['usage']) => void; describe: DescribeError; focused: boolean
 }) {
   const [enabledDraft, setEnabled] = useState<boolean>()
   const enabled = enabledDraft ?? saved.enabled
   const [assistDraft, setAssist] = useState<boolean>()
   const assist = assistDraft ?? saved.bundle_assist_enabled
-  const [expanded, setExpanded] = useState(false)
+  const { expanded, setExpanded, advanced, locate } = useConnectionDisclosure(focused)
   const [busy, setBusy] = useState<'save' | 'test' | null>(null)
   const [feedback, setFeedback] = useState<Feedback>(null)
+  const {formProblem,errorId} = useFormProblem(feedback?.message)
   const [dirty, setDirty] = useState(false)
   const [clearKey, setClearKey] = useState(false)
   const form = useRef<HTMLFormElement>(null)
@@ -306,7 +342,7 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
         setEnabled(undefined); setAssist(undefined); setDirty(false); setClearKey(false)
         setFeedback({ ok: true, message: '字段整理设置已保存' })
       }
-    } catch (e) { setFeedback({ ok: false, message: describe(e) }) }
+    } catch (e) { setFeedback({ ok: false, message: describe(e), code: e instanceof ApiError ? e.code : undefined }) }
     finally {
       if (mode === 'test') {
         try { onUsage((await get<Settings>('/settings')).text_llm.usage) } catch { /* Keep last known usage. */ }
@@ -326,18 +362,18 @@ function TextModelCard({ saved, onSaved, onUsage, describe }: {
         <Toggle label="大模型辅助归集" hint="仅在点击分析时发送脱敏摘要，归集建议需手动确认。" checked={assist}
           disabled={!enabled} change={setAssist} />
         <p className="field-hint">模型 {saved.model || '未配置'} · 本月 {saved.usage.calls} / {saved.monthly_max_calls} 次</p>
-        <FeedbackLine result={feedback} />
+        <FeedbackLine id={errorId} result={feedback} model="text" locate={locate} />
         <button type="button" className="disclosure" aria-expanded={expanded} aria-controls="text-model-options"
           onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
         <div id="text-model-options" hidden={!expanded}><div className="model-fields">
-          <ConnectionFields draft={connection} savedBase={saved.base_url} required={enabled} change={patch => {
+          <ConnectionFields draft={connection} savedBase={saved.base_url} advanced={advanced} required={enabled} change={patch => {
             if ('base_url' in patch && secret.current) secret.current.value = ''
             setConnection(previous => ({...previous, ...patch}))
           }} />
-          <label>模型名称<input name="model" required={enabled} placeholder="服务商提供的模型名" maxLength={256} defaultValue={saved.model} spellCheck={false} /></label>
-          <label>月度调用上限<input name="monthly_max_calls" type="number" min="0" max="100000" required defaultValue={saved.monthly_max_calls} /></label>
-          <label>最长输入（字符）<input name="max_input_chars" type="number" min="1" max="32000" required defaultValue={saved.max_input_chars} /></label>
-          <label>超时时间（秒）<input name="timeout_seconds" type="number" min="1" max="120" required defaultValue={saved.timeout_seconds} /></label>
+          <ConnectionField title="模型名称"><input name="model" required={enabled} placeholder="服务商提供的模型名" maxLength={256} defaultValue={saved.model} spellCheck={false} /></ConnectionField>
+          <ConnectionField title="月度调用上限"><input name="monthly_max_calls" type="number" min="0" max="100000" required defaultValue={saved.monthly_max_calls} /></ConnectionField>
+          <ConnectionField title="最长输入（字符）"><input name="max_input_chars" type="number" min="1" max="32000" required defaultValue={saved.max_input_chars} /></ConnectionField>
+          <ConnectionField title="超时时间（秒）"><input name="timeout_seconds" type="number" min="1" max="120" required defaultValue={saved.timeout_seconds} /></ConnectionField>
           <div className="full-field secret-field"><label htmlFor="text-key">密钥</label>
             {saved.has_api_key && <span className="masked-key">{clearKey ? '待清除' : '已配置'}</span>}
             <input ref={secret} id="text-key" type="password" autoComplete="new-password" maxLength={4096}
@@ -366,7 +402,7 @@ function storageSize(bytes: number) {
 
 const restoreCommand = 'python -m backend.infra.backup restore "备份.zip" "目标数据目录"'
 
-function ExportDirectory({notify}: {notify: (message: string) => void}) {
+function ExportDirectory({notify}: {notify: Notify}) {
   const [directory,setDirectory] = useState<string | null>()
   const [busy,setBusy] = useState(true)
   const [error,setError] = useState('')
@@ -398,7 +434,7 @@ function ExportDirectory({notify}: {notify: (message: string) => void}) {
     {error && directory !== undefined && <span role="alert">{error}</span>}</div>
 }
 
-function BackupCard({ storage, describe, notify }: { storage: StorageStats; describe: DescribeError; notify: (message: string) => void }) {
+function BackupCard({ storage, describe, notify }: { storage: StorageStats; describe: DescribeError; notify: Notify }) {
   const [exporting, setExporting] = useState(false)
   const [exportResult, setExportResult] = useState<Feedback>(null)
   const [verifying, setVerifying] = useState(false)
@@ -484,8 +520,10 @@ function BackupCard({ storage, describe, notify }: { storage: StorageStats; desc
           : report.errors.map((error, i) => <p key={i}>{friendlyMessage(error, '备份文件无法通过校验，请重新选择备份包')}</p>)}</div>}</div>
     </div>
     <details className="restore-guide"><summary>从备份恢复工作区</summary><p>先校验备份并退出托盘中的报销台，再使用项目的离线恢复命令。恢复工具会保留原工作区目录。</p>
-      <div className="restore-command"><code>{restoreCommand}</code><button className="btn secondary" onClick={async () =>
-        notify(await copyText(restoreCommand) ? '已复制恢复命令' : '复制失败，请选中命令后复制')}>复制命令</button></div></details>
+      <div className="restore-command"><code>{restoreCommand}</code><button className="btn secondary" onClick={async () => {
+        const copied = await copyText(restoreCommand)
+        notify(copied ? '已复制恢复命令' : '复制失败，请选中命令后复制',copied ? 'success' : 'error')
+      }}>复制命令</button></div></details>
   </section>
 }
 
@@ -526,7 +564,7 @@ function AboutCard({autostart, onSaved}: {autostart:boolean; onSaved:(value:bool
     <FeedbackLine result={feedback}/></section>
 }
 const tabs = {appearance:'外观与主题',network:'手机与网络',models:'识别与模型',backup:'数据与备份',about:'关于'} as const
-export function SettingsView({section, notify}: {section:string|null; notify:(message:string)=>void}) {
+export function SettingsView({section, modelFocus, notify}: {section:string|null; modelFocus?:string|null; notify:Notify}) {
   const tab = section && Object.hasOwn(tabs,section) ? section : 'appearance'
   const [data, setData] = useState<Settings | null>(null)
   const [restricted, setRestricted] = useState(false)
@@ -553,7 +591,7 @@ export function SettingsView({section, notify}: {section:string|null; notify:(me
   if (restricted) {
     content = <section className="card local-only"><span className="local-seal"><Icon name="lock" size={27} /></span>
       <h2>请在本机管理</h2><p>系统设置与数据备份仅限在 Windows 本机桌面端操作</p>
-      <a className="btn secondary" href="#capture"><Icon name="phone" size={16} />前往手机采集</a></section>
+      <a className="btn secondary" href="#capture"><Icon name="phone" size={16} />前往手机快传</a></section>
   } else if (!data) {
     content = <div className="card local-only" role="status">{error || '正在读取本机设置…'}
       {error && <button className="btn secondary" onClick={() => { setError(''); setRevision(n => n + 1) }}>重新加载</button>}</div>
@@ -562,8 +600,8 @@ export function SettingsView({section, notify}: {section:string|null; notify:(me
       {tab==='appearance' && <ThemeSettings/>}
       {tab==='network' && <><DesktopCard saved={data.desktop} storage={data.storage} describe={describe}
         onSaved={desktop => updatePreferences({ desktop })}/><DeviceManager notify={notify}/></>}
-      {tab==='models' && <div className="settings-grid"><ModelCard saved={data.llm} describe={describe}
-        onSaved={llm => updatePreferences({ llm })}/><TextModelCard saved={data.text_llm} describe={describe}
+      {tab==='models' && <div className="settings-grid"><ModelCard saved={data.llm} describe={describe} focused={modelFocus==='vision'}
+        onSaved={llm => updatePreferences({ llm })}/><TextModelCard saved={data.text_llm} describe={describe} focused={modelFocus==='text'}
         onSaved={text_llm => updatePreferences({ text_llm })} onUsage={updateTextUsage}/></div>}
       {tab==='backup' && <BackupCard storage={data.storage} describe={describe} notify={notify}/>}
       {tab==='about' && <AboutCard autostart={data.autostart} onSaved={autostart => updatePreferences({ autostart })}/>}</>

@@ -5,6 +5,7 @@ import {runInNewContext} from 'node:vm'
 
 const bootstrap = readFileSync(new URL('../public/appearance.js', import.meta.url), 'utf8')
 const desktopCss = readFileSync(new URL('../src/components/desktop.css', import.meta.url), 'utf8')
+const themeCss = readFileSync(new URL('../src/theme/tokens.css', import.meta.url), 'utf8')
 
 test('scheduled first paint and live resolver agree at local minute boundaries', () => {
   for (const [start,end,boundaries] of [
@@ -60,13 +61,19 @@ test('custom controls, total gradient and tinted surfaces retain contrast across
       assert.deepEqual(first.colors,live.colors)
       assert.deepEqual(first.root.dataset,live.root.dataset)
       const token = name => first.colors.get('--custom-'+name)
+      const modeSelector = dark ? '[data-mode=dark]' : ''
+      const rule = selector => themeCss.split('}').find(block => block.trimStart().startsWith(':where(:root' + selector + ','))
+      const muted = rule('[data-preset=custom]' + modeSelector).match(/--ink-muted:(#\w{6})/)[1]
+      const warn = rule(modeSelector).match(/--status-warn-fg:(#\w{6})/)[1]
       assert.equal(token('color'),color)
       if (color === '#7AB3A6') assert.equal(token('fg'),'#000000')
       for (const surface of ['color','hover']) assert.ok(ratio(token('fg'),token(surface))>=4.5)
       const resolve = css => css.trim().replace(/var\(--accent(?:-(fg|hover))?\)/g, (_,key)=>token(key || 'color'))
       for (const stop of gradientStops) assert.ok(ratio(resolve(foreground),resolve(stop))>=4.5)
       for (const surface of ['card','canvas','soft','sidebar','titlebar','subtle']) {
-        assert.ok(ratio(token('ink'),token(surface))>=4.5, [color,dark,clean,surface].join('/'))
+        for (const ink of [token('ink'), muted, warn]) {
+          assert.ok(ratio(ink,token(surface))>=4.5, [color,dark,clean,surface,ink].join('/'))
+        }
       }
     }
   }

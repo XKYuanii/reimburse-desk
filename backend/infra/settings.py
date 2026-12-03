@@ -33,6 +33,18 @@ VIRTUAL_HINT = "端点解析到虚拟地址，请在高级连接设置开启虚�
 PROTOCOL_PATH = {"chat_completions": "/chat/completions", "responses": "/responses"}
 
 
+class VisionError(ValueError):
+    """Safe to persist in a receipt. Never include request/response text."""
+    code: str | None = None
+
+
+class VirtualEndpointError(VisionError):
+    code = "model_endpoint_virtual_ip"
+
+    def __init__(self):
+        super().__init__(VIRTUAL_HINT)
+
+
 def public_address(host, allow_virtual_ip=False):
     ip = ipaddress.ip_address(host)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
@@ -77,7 +89,7 @@ class ModelEndpoint(StrictSettings):
         else:
             public = public_address(host, info.data.get("allow_virtual_ip", False))
             if not public and ip in VIRTUAL_NETWORK:
-                raise ValueError(VIRTUAL_HINT)
+                raise VirtualEndpointError()
         if not public:
             raise ValueError("端点须使用公网域名或地址")
         base = value.rstrip("/")
@@ -178,7 +190,10 @@ class Settings(StrictSettings):
                 "LLMSettings": self.llm.base_url, "TextLLMSettings": self.text_llm.base_url})
         except ValidationError as exc:
             # Never echo submitted values (including keys) in API errors.
-            message = exc.errors(include_input=False, include_context=False)[0]["msg"]
+            failure = exc.errors(include_input=False)[0]
+            if isinstance(failure.get("ctx", {}).get("error"), VirtualEndpointError):
+                raise VirtualEndpointError() from None
+            message = failure["msg"]
             raise ValueError(f"设置无效：{message}") from None
 
 

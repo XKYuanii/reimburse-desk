@@ -92,14 +92,18 @@ export function onFileDrop(handler: (drop: DroppedFiles) => void): Promise<Unlis
     : Promise.resolve(() => {})
 }
 
-export async function saveExportFile(response: Response, filename = '报销材料.zip'): Promise<{path:string|null} | null> {
+export async function saveExportFile(response: Response, filename = '报销材料.zip', current = () => true): Promise<{path:string|null} | null> {
   if (isDesktop()) {
-    const path = await invoke<string | null>('save_export_file', await response.arrayBuffer(), {
+    const bytes = await response.arrayBuffer()
+    if (!current()) return null
+    const path = await invoke<string | null>('save_export_file', bytes, {
       headers: { 'X-Export-Filename': encodeURIComponent(filename) },
     })
     return path ? {path} : null
   }
-  const url = URL.createObjectURL(await response.blob())
+  const blob = await response.blob()
+  if (!current()) return null
+  const url = URL.createObjectURL(blob)
   const link = Object.assign(document.createElement('a'), { href: url, download: filename })
   document.body.append(link)
   link.click()

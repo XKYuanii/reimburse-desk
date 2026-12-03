@@ -299,12 +299,10 @@ def test_decision_merge_split_seal_and_export(api, xml):
 
 
 def test_cross_platform_batch_annotation(api, pdf, xml):
-    originals = {}
     for num, (platform, cents) in enumerate([("滴滴",1099), ("曹操",3740)]):
         order = f"RIDE000{num}"
         upload(api,"pay.png",payment(cents,order))
         trip = pdf([platform+"行程单", "2026-11-25", "订单编号 "+order, f"合计 {cents/100:.2f}"])
-        originals[sha256(trip).hexdigest()] = trip
         upload(api,"ride.pdf",trip)
         upload(api,"bill.xml",bill(xml,cents,str(num+1).zfill(20),order))
     assert not get(api, "/bundle/suggestions")
@@ -312,25 +310,29 @@ def test_cross_platform_batch_annotation(api, pdf, xml):
     assert len(items) == 2
     conflict = change(api, "/expenses/merge", {"expense_ids":[i["id"] for i in items]}, status=409)
     assert "不同行程单" in conflict["detail"]
-    copies = {}
+    companions_by_copy = {}
     for item in items:
         path = "/expenses/" + item["id"]
         generated = change(api, path + "/itineraries/reason",
                            {"reason":"合成业务出行", "expected_reason":"", "mode":"appendix"})
         digest, = generated
-        copies.update(generated)
+        assert generated[digest]["mode"] == "appendix"
+        companions_by_copy[generated[digest]["sha256"]] = sorted(
+            a["sha256"] for a in item["attachments"] if a["sha256"] != digest)
         preview = api.request("GET", "/api"+path+"/attachments/"+digest+"/preview?copy_hash="+generated[digest]["sha256"])
         assert "合成业务出行" in PdfReader(BytesIO(preview.data)).pages[-1].extract_text()
         assert get(api, path)["status"]["light"] == "green"
     with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
         rows = list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)
         assert sorted(r[1] for r in rows[1:-1]) == [10.99, 37.40] and rows[-1][1] == 48.39
-        trips = [n for n in archive.namelist() if n.endswith("（原件）.pdf")]
+        trips = [n for n in archive.namelist() if n.endswith("（事由副本）.pdf")]
         assert len({n.split("/")[0] for n in trips}) == len(trips) == 2
         for name in trips:
-            digest = sha256(archive.read(name)).hexdigest()
-            assert archive.read(name) == originals[digest]
-            assert sha256(archive.read(name.replace("（原件）","（事由副本）"))).hexdigest() == copies[digest]["sha256"]
+            folder = name.split("/")[0] + "/"
+            other_files = [n for n in archive.namelist() if n.startswith(folder) and n not in (folder, name)]
+            copy_hash = sha256(archive.read(name)).hexdigest()
+            assert sorted(sha256(archive.read(n)).hexdigest() for n in other_files) == companions_by_copy.pop(copy_hash)
+        assert not companions_by_copy
 
 
 def test_late_strong_evidence_respects_seal_edit_and_split(api, xml):

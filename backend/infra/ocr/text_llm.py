@@ -142,6 +142,6 @@ class TextAssistant:
                                (*key, selection.model_dump_json(exclude_unset=True)))
                 return apply_selection(local, document, selection), None
             except VisionError as exc:
-                return local, str(exc)
+                return local.model_copy(update={"text_llm_notice_code": exc.code}), str(exc)
             except ValueError:
                 return local, "纯文本字段整理返回的字段或证据引用无效"

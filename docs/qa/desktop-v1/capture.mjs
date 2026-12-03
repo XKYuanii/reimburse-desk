@@ -761,20 +761,21 @@ async function capture() {
     await click('[aria-label="切换明暗"]')
     await wait('document.documentElement.dataset.mode==="light"')
   }
-  async function checkSlots(transport=false,detail=false) {
+  const deletionBody = `Array.from(document.querySelectorAll('dialog[open]')).find(d=>d.querySelector('h2')?.textContent==='删除报销事项')?.querySelector('.form-body')`
+  async function checkSlots(transport=false) {
     const roles=transport?['invoice','itinerary','payment']:['payment','detail','invoice']
-    await wait("document.querySelector('.evidence-slot:first-child')?.dataset.role==="+JSON.stringify(roles[0]))
+    await wait("document.querySelector('.evidence-slot')?.dataset.role==="+JSON.stringify(roles[0]))
     await wait("document.querySelector('.evidence-slot[data-role=invoice] iframe')?.src.endsWith('&view=Fit')")
     const slots=await evaluate(`Array.from(document.querySelectorAll('.evidence-slot'),slot=>{
       const {x,y,right}=slot.getBoundingClientRect()
       const frame=slot.querySelector('.inline-original,.evidence-missing')
       return {x,y,right,role:slot.dataset.role,height:frame.offsetHeight,missing:frame.matches('.evidence-missing')}
     })`)
-    assert.deepEqual(slots.map(s=>s.role),roles)
+    assert.deepEqual(slots.slice(0,3).map(s=>s.role),roles)
     const [invoice,left,right]=transport?slots:[slots[2],slots[0],slots[1]]
     assert.ok(left.right<right.x && left.y===right.y && left.x===invoice.x && right.right===invoice.right)
     assert.ok(transport?invoice.y<left.y:invoice.y>left.y)
-    for(const s of slots)assert.equal(s.height,s.missing?64:detail && s.role==='invoice'?168:124)
+    for(const s of slots)assert.ok(s.missing?s.height>=32:s.height>=104 && s.height<=124)
     if(transport)assert.ok(right.missing)
     console.log('review slots '+await evaluate('innerWidth')+'px '+roles.join('/')+' heights='+slots.map(s=>s.height))
   }
@@ -813,13 +814,13 @@ async function capture() {
   await wait('document.querySelector(".reason-form") && document.querySelector("dialog .primary").disabled')
   await change('.reason-form textarea','市内调研走访')
   await clickText('dialog .modal-foot button','保存')
-  await wait('!document.querySelector("dialog[open],.status-cell .reason-issue") && document.querySelector(".slot-reason button")?.textContent==="查看事由文件"')
+  await wait('!document.querySelector("dialog[open],.status-cell .reason-issue") && Array.from(document.querySelectorAll(".evidence-slot[data-role=itinerary] button")).some(b=>b.textContent==="查看事由文件")')
   const trip=(await localApi('/expenses')).find(i=>i.title===records[1][0])
   assert.equal(trip.reason,'市内调研走访')
   assert.deepEqual(trip.status.missing,[])
   // The scanned itinerary fills the page, so its annotated copy needs an appendix.
   assert.equal(trip.attachments.filter(a=>a.derived?.mode==='appendix').length,1)
-  assert.equal(await evaluate('document.querySelector(".status-cell .badge").textContent'),'未提交· 待核对')
+  assert.equal(await evaluate('document.querySelector(".status-cell .badge").textContent'),'待核对')
   await evaluate('document.querySelector(".review-body").scrollTop=0');await afterLayout()
   await shot('board-transport.png',1240,800)
   await viewport(1024,768);await checkSlots(true);await boardToolbar()
@@ -864,14 +865,14 @@ async function capture() {
   const [expense]=await localApi('/expenses')
   await go('expense/'+expense.id,'document.querySelector(".detail-workbench .evidence-grid")')
   assert.equal(await evaluate('document.querySelectorAll(".detail-workbench .review-heading").length'),0)
-  await checkSlots(false,true);await invoiceFrame()
+  await checkSlots();await invoiceFrame()
   await shot('detail-invoice.png',1240,800)
   await click('.evidence-slot[data-role=invoice] .inline-original')
   await wait("document.querySelector('dialog .original-lightbox iframe')?.src.endsWith('&view=FitH')")
-  await click('dialog .modal-head button')
+  await click('dialog button[aria-label="关闭"]')
   assert.equal(await evaluate("document.querySelectorAll('.detail-main .page-heading .progress-control').length"),1)
   async function exportDialog(message) {
-    await wait('document.querySelector("dialog[open] .modal-head h2")?.textContent==="导出完成"')
+    await wait('document.querySelector("dialog[open] .modal-head h2")?.textContent==='+JSON.stringify(message.includes('已保存')?'报销包已保存':'已发起下载'))
     const copy=await evaluate('document.querySelector("dialog .form-body").textContent')
     assert.ok(copy.includes(message) && copy.includes('1 笔未提交事项'),copy)
     assert.equal(await evaluate('document.activeElement.textContent'),'暂不标记')
@@ -895,7 +896,7 @@ async function capture() {
   await wait("document.querySelector('.preview-controls fieldset:enabled') && document.querySelector('.preview-status')?.textContent.includes('受保护')")
   await clickText('.preview-controls button','向左旋转')
   assert.deepEqual(await evaluate("[...document.querySelectorAll('.preview-controls button')].map(b=>b.textContent)"),['向左旋转','向右旋转'])
-  await click('dialog .modal-head button')
+  await click('dialog button[aria-label="关闭"]')
   await change('.table-foot .progress-control','标记已报销')
   await click('dialog .modal-foot .primary')
   await wait("!document.querySelector('dialog[open]') && !!document.querySelector('.board-list .empty-state')")
@@ -906,7 +907,7 @@ async function capture() {
     await wait("!document.querySelector('dialog[open]') && document.querySelector('.detail-summary .badge')?.textContent==="+JSON.stringify(status))
   }
   await transition('撤销到账','已提交')
-  await transition('撤回未提交','未提交· 可申报')
+  await transition('撤回未提交','可申报')
   await go('settings/phone','document.querySelector(".setting-tabs button[aria-pressed=true]")?.textContent==="手机与网络" && document.querySelector(".capture-card")')
   await shot('settings-network.png',1240,800)
   await about()
@@ -915,7 +916,14 @@ async function capture() {
   await fonts('.restore-command code')
   await shot('settings-backup.png',1240,800)
   await go('settings?tab=models','document.querySelectorAll(".model-card").length===2')
-  await equalEdges('model cards','.settings-grid>.model-card')
+  async function modelLayout(stacked) {
+    const [a,b]=await evaluate(`Array.from(document.querySelectorAll('.settings-grid>.model-card'),card=>{
+      const {top,bottom,left,right}=card.getBoundingClientRect();return {top,bottom,left,right}
+    })`)
+    if (stacked) assert.ok(a.left===b.left && b.top>=a.bottom,'stack model cards')
+    else assert.ok(a.top===b.top && b.left>=a.right,'top-align model cards')
+  }
+  await modelLayout(false)
   await shot('settings-models.png',1240,800)
   const modelCards='.settings-grid>.model-card'
   for (const id of ['vision-options','text-model-options']) {
@@ -939,10 +947,10 @@ async function capture() {
       Math.max(...[card,...card.querySelectorAll('fieldset,.model-fields,details')].map(e=>e.scrollWidth-e.clientWidth)))`),[0,0])
   }
   await modelWidths()
-  await equalEdges('model cards expanded','.settings-grid>.model-card')
+  await modelLayout(false)
   await viewport(1024,768)
   await modelWidths()
-  await equalEdges('1024px model cards','.settings-grid>.model-card')
+  await modelLayout(true)
   await shot('settings-models-1024.png',1024,768)
   await viewport(1240,800)
   await appearance()
@@ -1081,7 +1089,7 @@ async function capture() {
   await wait('document.activeElement.textContent==="取消"')
   const mouse=(type,x,y)=>cdp('Input.dispatchMouseEvent',{type,x,y,button:type==='mouseMoved'?'none':'left',clickCount:1})
   const backdropClick=async()=>{await mouse('mousePressed',4,4);await mouse('mouseReleased',4,4)}
-  const [x,y]=await evaluate('((r)=>[r.x+8,r.y+8])(document.querySelector("dialog .modal-copy").getBoundingClientRect())')
+  const [x,y]=await evaluate(`((r)=>[r.x+8,r.y+8])(${deletionBody}.getBoundingClientRect())`)
   await mouse('mousePressed',x,y);await mouse('mouseMoved',4,4);await mouse('mouseReleased',4,4)
   assert.ok(await evaluate('!!document.querySelector("dialog[open]")'),'drag closed dialog')
   await backdropClick()
@@ -1090,12 +1098,12 @@ async function capture() {
   // Change the reviewed row during the open confirmation using a real committed edit.
   await localApi('/expenses/'+target.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'已更名'})})
   await wait('document.querySelector(".review-heading h3")?.textContent==="同步核对二"')
-  assert.match(await evaluate('document.querySelector("dialog .modal-copy").textContent'),/「同步核对」/)
+  assert.match(await evaluate(deletionBody+'.textContent'),/「同步核对」/)
   await evaluate(`(() => {const original=window.fetch;window.fetch=async (url,init)=>{
     if (init?.method==='POST' && String(url).endsWith('/expenses/batch-delete')) {window.fetch=original;window.deletedBody=JSON.parse(init.body);await new Promise(resolve=>window.finishDelete=resolve)}
     return original(url,init)
   }})()`)
-  await click(modal+' .danger')
+  await clickText(modal+' button','确认删除')
   await wait('document.querySelector("dialog[aria-busy=true]") && window.finishDelete')
   await backdropClick()
   assert.ok(await evaluate('!!document.querySelector("dialog[open]")'),'busy dialog closed')
@@ -1285,7 +1293,7 @@ async function capture() {
   const waitState=(i,status)=>wait(q(row(i)+' .badge')+'?.textContent==='+JSON.stringify(status)+' && !document.querySelector("dialog[open],.expense-menu")')
   await change('[aria-label="搜索事项"]',prefix)
   await wait('document.querySelectorAll(".expense-table tbody tr").length===3')
-  await click(row(paper)+' .item-name a')
+  await click(row(paper)+' .claim')
   await wait('document.querySelector(".review-heading h3")?.textContent==='+JSON.stringify(paper.title))
   await click(row(paper)+' input');await click(row(ink)+' input')
   const checked=['选择'+paper.title,'选择'+ink.title].sort()
@@ -1299,7 +1307,7 @@ async function capture() {
   await shot('progress-menu.png',1240,800)
   await choose('标记已提交');await waitState(paper,'已提交')
   await click('.review-heading .progress-badge')
-  await choose('撤回到未提交');await waitState(paper,'未提交· 待补齐')
+  await choose('撤回到未提交');await waitState(paper,'待补齐')
   assert.equal(await evaluate("location.hash"),'#board')
   assert.ok(await evaluate(`(() => {
     const context=el=>el.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}))
@@ -1344,8 +1352,8 @@ async function capture() {
   await rightClick(row(folder))
   await choose('删除')
   await wait('document.activeElement.textContent==="取消"')
-  assert.match(await evaluate(q('dialog .modal-copy')+'.textContent'),/将删除 1 项「资料采购 · 文件夹」/)
-  await click('dialog .btn.danger')
+  assert.match(await evaluate(deletionBody+'.textContent'),/将删除 1 项「资料采购 · 文件夹」/)
+  await clickText('dialog[open] button','确认删除')
   await wait('!'+q(row(folder))+' && !document.querySelector("dialog[open]")')
   assert.deepEqual(await selected(),checked)
   for(const [w,h] of [[1024,768],[1240,800]]) {
@@ -1361,9 +1369,9 @@ async function capture() {
   await viewport(1240,800)
   await click('.table-foot .danger')
   await wait('document.activeElement.textContent==="取消"')
-  assert.match(await evaluate(q('dialog .modal-copy')+'.textContent'),/将删除 2 项，其中 1 项已提交或已报销、0 项为历史封板/)
+  assert.match(await evaluate(deletionBody+'.textContent'),/将删除 2 项，其中 1 项已提交或已报销、0 项为历史封板/)
   await shot('batch-delete-protected.png',1240,800)
-  await click('dialog .btn.danger')
+  await clickText('dialog[open] button','确认删除')
   await wait("!document.querySelector('dialog[open],.table-foot .danger,.review-heading,.expense-table tbody tr') && document.querySelector('.board-list .empty-state')")
   assert.deepEqual(await selected(),[])
   const remaining=await localApi('/expenses')

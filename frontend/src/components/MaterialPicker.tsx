@@ -25,15 +25,16 @@ export function MaterialPicker({itemId, initialRole, refresh, close}: {
   const [seen, setSeen] = useState(new Set<string>())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [loadError,setLoadError] = useState('')
   const [loading, setLoading] = useState(true)
   const [revision, setRevision] = useState(0)
   useEffect(() => {
     const abort = new AbortController()
-    setLoading(true)
+    setLoadError(''); setLoading(true)
     setOptions([])
     get<Option[]>(expensePath(itemId) + '/material-options', abort.signal)
       .then(rows => { if (!abort.signal.aborted) setOptions(rows) })
-      .catch(e => { if (!abort.signal.aborted) setError(errorText(e)) })
+      .catch(e => { if (!abort.signal.aborted) setLoadError(errorText(e)) })
       .finally(() => { if (!abort.signal.aborted) setLoading(false) })
     return () => abort.abort()
   }, [itemId, revision])
@@ -55,13 +56,13 @@ export function MaterialPicker({itemId, initialRole, refresh, close}: {
     </select></label><label>搜索材料<input data-initial-focus value={search} onChange={e => setSearch(e.target.value)} /></label></div>
     <div><button type="button" className="btn secondary" aria-pressed={more} onClick={() => setMore(!more)}>{more ? '返回同角色材料' : '更多材料'}</button></div>
     {error && <p role="alert" className="error">{error}</p>}
-    {loading ? <p role="status">正在读取材料…</p> : rows.length ? rows.map(({file, draft_title}) => {
+    {loading ? <p role="status">正在读取材料…</p> : loadError ? <p className="error" role="alert">{loadError} <button type="button" className="text-button" onClick={()=>setRevision(n=>n+1)}>重试</button></p> : rows.length ? rows.map(({file, draft_title}) => {
       const key = file.sha256 + '/' + file.role_version
       return <div className="picker-row" key={key}><div><strong>{file.item_title || file.original_name}</strong>
         <small>{file.item_title && file.original_name + ' · '}{roleNames[file.role]}{file.role_review_required && '（待确认）'} · {money(file.amount_cents)}</small>
         <small>{draft_title ? '来自自动草稿 · ' + draft_title : '未使用'}</small></div>
         <div className="actions">{canPreview(file) ?
-          <span onClickCapture={() => setSeen(new Set(seen).add(key))}><OriginalPreview file={file} label="查看原件" locked refresh={refresh} /></span> :
+          <span onClickCapture={() => setSeen(new Set(seen).add(key))}><OriginalPreview candidate itemId={itemId} file={file} label="查看原件" locked refresh={refresh} /></span> :
           <button className="text-button" onClick={() => setOriginal(file)}>查看原件</button>}
         <button className="btn secondary" disabled={busy || (more && !seen.has(key))} onClick={() => void attach(file)}>
           {more ? '作为' + roleNames[role] + '关联' : '确认关联'}</button></div></div>
