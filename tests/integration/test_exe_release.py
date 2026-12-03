@@ -370,7 +370,7 @@ except BaseException:
             assert archive.testzip() is None and "报销清单.xlsx" in archive.namelist()
             files = [archive.read(n) for n in archive.namelist() if not n.endswith("/") and n != "报销清单.xlsx"]
             assert len(files) == 2 and invoice in files and original not in files
-            annotated, = [archive.read(n) for n in archive.namelist() if n.endswith("（事由副本）.pdf")]
+            annotated, = [archive.read(n) for n in archive.namelist() if n.endswith("（含出行事由）.pdf")]
             trip_page, reason_page = PdfReader(BytesIO(annotated)).pages
             assert "出行行程单" in trip_page.extract_text() and "现场验收" in reason_page.extract_text()
     finally:

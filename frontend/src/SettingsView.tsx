@@ -516,7 +516,7 @@ function BackupCard({ storage, describe, notify }: { storage: StorageStats; desc
       <div aria-live="polite">{report && <div className={'verify-report ' + (report.ok ? 'success' : 'failure')}>
         <strong><Icon name={report.ok ? 'circleCheck' : 'info'} size={15} />{report.ok ? '校验通过' : '校验失败'}</strong>
         <small>{filename}</small>
-        {report.ok ? <p>数据库完整、文件校验通过。原件 {report.counts.originals} 份、事由副本 {report.counts.derived} 份、识别副本 {report.counts.ocr_staging} 份。</p>
+        {report.ok ? <p>数据库完整、文件校验通过。原件 {report.counts.originals} 份、含事由行程单 {report.counts.derived} 份、识别副本 {report.counts.ocr_staging} 份。</p>
           : report.errors.map((error, i) => <p key={i}>{friendlyMessage(error, '备份文件无法通过校验，请重新选择备份包')}</p>)}</div>}</div>
     </div>
     <details className="restore-guide"><summary>从备份恢复工作区</summary><p>先校验备份并退出托盘中的报销台，再使用项目的离线恢复命令。恢复工具会保留原工作区目录。</p>

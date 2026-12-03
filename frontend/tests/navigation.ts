@@ -97,7 +97,7 @@ export async function checkNavigation() {
     check(reconnects===0 && !calls.includes('GET /settings/runtime') && !calls.includes('GET /expenses'), '切页重连或重复读取工作区')
     observer.disconnect()
 
-    click('新建事项',document.querySelector('.board-heading')!)
+    click('新建事项',document.querySelector('.board-list .section-head')!)
     await until(()=>document.querySelector('dialog[open] input'), '新建弹窗未打开')
     const modal=document.querySelector('dialog[open]')!
     const clipboard = new DataTransfer()

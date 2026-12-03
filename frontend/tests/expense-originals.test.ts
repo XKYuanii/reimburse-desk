@@ -1,4 +1,4 @@
-import type { Expense, Role, SourceFile } from '../src/api'
+import type { BundleSuggestion, Expense, Role, SourceFile, Transaction } from '../src/api'
 
 const view = new URLSearchParams(location.search).get('view')
 const pause = () => new Promise<void>(resolve => setTimeout(resolve, 20))
@@ -41,6 +41,25 @@ const archived = {...expense('archive','已归档的送件交通费',[invoice,mi
   sealed:true, progress:'submitted', submitted_amount_cents:9000}
 const files = [...records].reverse() // The library order deliberately differs from the attachment order.
 const items = [archived, six, current]
+const designView = ['board-header-d','bundle-compare','export-saved-toast'].includes(view ?? '')
+const members = [invoice,payment,installment].map((file,index)=>({
+  id:'line-'+index, expense_id:[archived.id,current.id,six.id][index], title:file.original_name, date:'2026-11-25',
+  roles:[file.role], source_hashes:[file.sha256], paid_cents:[null,9000,3800][index],
+  original_paid_cents:[null,9000,3800][index], invoice_cents:index===0 ? 12800 : null
+} as Transaction))
+const suggestion = {id:'print-bundle',kind:'multi_order',members,paid_cents:12800,invoice_cents:12800,delta_cents:0,
+  payment_count:2,evidence:['支付合计与发票票面一致'],missing:[]} as BundleSuggestion
+const suggestions = designView ? [suggestion] : []
+if (designView) {
+  current.attachments=current.attachments.filter(a=>a.sha256===payment.sha256)
+  six.attachments=six.attachments.filter(a=>a.sha256===installment.sha256)
+  current.confirmed_amount_cents=current.claim_amount_cents=9000
+  six.confirmed_amount_cents=six.claim_amount_cents=3800
+}
+const native = window as unknown as {isTauri:boolean; __TAURI_INTERNALS__:{invoke:(cmd:string,args:{path?:string})=>Promise<unknown>}}
+const savedFile = '会议资料报销.zip'
+let revealed = ''
+
 const reads: string[] = []
 const writes: string[] = []
 let revision = 1
@@ -61,7 +80,7 @@ function receipt(f: SourceFile) {
   line(invoicePage?'电子发票':f===trip?'送件行程单':'支付成功',66,30,accent)
   line('会议资料印制与装订',111,20)
   ctx.fillStyle=accent;ctx.fillRect(28,133,canvas.width-56,2)
-  line(f===installment?'¥ 38.00':'¥ 90.00',203,36,accent)
+  line(f===installment?'¥ 38.00':designView && invoicePage?'¥ 128.00':'¥ 90.00',203,36,accent)
   line(invoicePage?'价税合计':'交易金额',240,16)
   line('2026 年 11 月 25 日',309,18)
   line('核对样本  ·  '+f.rotation_version,353,15)
@@ -75,7 +94,18 @@ window.fetch = async (input, init) => {
   if (path==='/files') return Response.json(files)
   if (path==='/sync-state') return Response.json({revision,listen_lan:false,active_jobs:[]})
   if (path==='/theme') return Response.json({preset:'warm-craft',mode:'light',preset_backgrounds:{'warm-craft':{source:'none'}},recent_presets:[],saved_profiles:[]})
-  if (path==='/bundle/suggestions/assist-state') return Response.json({available:false,suggestions:[]})
+  if (path==='/bundle/suggestions') return Response.json(suggestions)
+  if (path==='/bundle/suggestions/assist-state') return Response.json({available:designView && items.length>0,suggestions:[]})
+  if (path==='/export' && view==='export-saved-toast') {
+    native.isTauri=true
+    native.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
+      native.isTauri=false
+      if (cmd==='save_export_file') return savedFile
+      check(cmd==='reveal_path_in_explorer','只允许显示已保存文件')
+      revealed=args.path ?? ''
+    }}
+    return new Response('zip')
+  }
   const f = files.find(source=>path.startsWith('/files/'+source.sha256+'/'))
   if (!f) return Response.json([])
   reads.push(path)
@@ -195,10 +225,75 @@ async function comparison() {
     !writes.length, '交换主次后封板状态和方向随材料，查看未写入')
 }
 
+async function boardHeader() {
+  const rows = items.splice(0)
+  const removed = suggestions.splice(0)
+  sync()
+  await until(()=>document.querySelector('.board-list .empty-state'),'加载空工作台')
+  check(button('导出报销包').disabled && !document.querySelector('.suggestions-toggle,.metric-bottom button'),'空工作台操作')
+  window.dispatchEvent(new KeyboardEvent('keydown',{key:'e',ctrlKey:true,bubbles:true})); await pause()
+  check(!dialog(),'空列表快捷键未弹出范围框')
+  items.push(six,current); suggestions.push(...removed); sync()
+  await until(()=>document.querySelectorAll('.expense-table tbody tr').length===2,'载入未提交事项')
+  check(document.querySelector('.metric.pending .metric-value')?.textContent==='0笔' &&
+    !!button('到账核对',document.querySelector('.metric.pending')!), '没有已提交项也可核对')
+  button('全选可申报项').click()
+  await until(()=>document.querySelector('.board-heading .primary')?.textContent==='导出所选（2）','原位导出所选')
+  const actions = document.querySelector('.board-list .section-head')!
+  check(button('新建事项',actions) && button('合并事项',actions),'多选操作并列')
+  document.querySelector<HTMLInputElement>('.expense-table th input')!.click()
+  items.splice(0,items.length,...rows); sync()
+  await until(()=>document.querySelectorAll('.expense-table tbody tr').length===3 && pane()?.querySelector('img')?.naturalWidth,'恢复工作台')
+  document.querySelector('.workspace')!.scrollTo(0,0)
+}
+async function bundleCompare() {
+  button('归集建议 · 1').click()
+  await until(()=>document.querySelector('.bundle-card'),'打开建议')
+  check(!writes.length && document.querySelector('.bundle-analyze button'), '查看建议未发起大模型分析')
+  const open = async () => {
+    button('对比原件').click()
+    await until(()=>dialog()?.querySelectorAll('img').length===2 && [...dialog().querySelectorAll('img')].every(i=>i.naturalWidth), '并排读取两份原件')
+  }
+  await open()
+  const sections = dialog().querySelectorAll('section')
+  check(sections[0].querySelector('img')?.alt===invoice.original_name && sections[0].textContent?.includes('受保护') &&
+    sections[1].querySelector('img')?.alt===payment.original_name && !sections[1].textContent?.includes('受保护') &&
+    partner().options.length===2 && !dialog().querySelector('.preview-controls,.role-controls'), '按建议跨事项配对并分别检查封板')
+  partner().value=installment.sha256; partner().dispatchEvent(new Event('change',{bubbles:true}))
+  await until(()=>sections[1].querySelector('img')?.alt===installment.original_name,'切换第二笔支付')
+  const primary=dialog().querySelector<HTMLSelectElement>('[aria-label="选择主材料"]')!
+  primary.value=installment.sha256; primary.dispatchEvent(new Event('change',{bubbles:true}))
+  await until(()=>partner().value===invoice.sha256 && sections[1].textContent?.includes('受保护') && !sections[0].textContent?.includes('受保护'), '交换两侧保护随原件更新')
+  suggestions.pop(); sync()
+  await until(()=>!dialog() && !document.querySelector('.bundle-card'),'建议被处理后关闭灯箱')
+  suggestions.push(suggestion); sync()
+  await until(()=>document.querySelector('.bundle-card'),'重新载入建议')
+  await open()
+}
+
+async function savedToast() {
+  document.querySelector<HTMLInputElement>('input[aria-label="选择'+current.title+'"]')!.click()
+  await until(()=>document.querySelector('.board-heading .primary')?.textContent==='导出所选（1）','选择导出事项')
+  button('导出所选（1）').click()
+  await until(()=>dialog()?.querySelector('h2')?.textContent==='标记为已提交？','等待保存确认')
+  check(!dialog().textContent?.includes('打开所在目录') && !document.querySelector('.export-receipt'),'确认仅处理进度')
+  button('暂不标记',dialog()).click()
+  await until(()=>document.querySelector('.export-receipt .reveal'),'关闭后显示保存通知')
+  const toast=document.querySelector('.export-receipt')!
+  check(toast.textContent?.includes('报销包已保存') && toast.getBoundingClientRect().top > innerHeight/2 && !writes.includes('/expenses/progress'),'底部保存回执保留进度')
+  native.isTauri=true
+  button('打开所在目录',toast).click()
+  await until(()=>revealed===savedFile,'打开本批次的实际保存目录')
+  document.querySelector('.workspace')!.scrollTo(0,0)
+}
+
 async function run() {
   await import('../src/main')
   await until(()=>pane()?.querySelector('.review-heading h3')?.textContent===current.title,'加载工作台七份材料')
-  if (view==='panel') await panel()
+  if (view==='board-header-d') await boardHeader()
+  else if (view==='bundle-compare') await bundleCompare()
+  else if (view==='export-saved-toast') await savedToast()
+  else if (view==='panel') await panel()
   else await comparison()
 }
 run().then(()=>view+'-passed',error=>view+'-failed '+error.message).then(result=>{

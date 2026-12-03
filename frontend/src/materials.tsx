@@ -322,8 +322,8 @@ function ImportFailures({rows, dismiss}: {rows: Receipt[]; dismiss: (ids: number
     onClick={() => dismiss(rows.map(row => row.rowId))}>×</button></div>
 }
 
-export function ImportPanel({ batch, files, refresh, pick, items=[], cards=[], notify, inLibrary=false }: {
-  inLibrary?: boolean
+export function ImportPanel({ batch, files, refresh, pick, items=[], cards=[], notify, inLibrary=false, showSuggestions=true }: {
+  showSuggestions?: boolean; inLibrary?: boolean
   items?:Expense[]; cards?: BundleSuggestion[]; notify?: Notify;
   pick?: () => void; batch: ReturnType<typeof useImport>; files: SourceFile[]; refresh: Refresh
 }) {
@@ -383,8 +383,8 @@ export function ImportPanel({ batch, files, refresh, pick, items=[], cards=[], n
           !pending && <span>{batch.receipts.some(r=>r.id) ? '暂无待确认建议' :
             batch.receipts.some(r=>r.record) ? '仅入材料库' : '导入未完成'}</span>}
       </div>
-      <BundleSuggestions cards={cards} files={files} refresh={refresh} notify={notify}
-        selectedId={batch.suggestionId} onSelect={batch.setSuggestionId}/>
+      {showSuggestions && !batch.collapsed && <BundleSuggestions cards={cards} files={files} refresh={refresh} notify={notify}
+        selectedId={batch.suggestionId} onSelect={batch.setSuggestionId}/>}
       {groupReceipts(batch.receipts).map(rows => {
         const receipt = rows[0]
         if (receipt.note) return <p key={receipt.rowId} role="status">{receipt.name} · {receipt.note}</p>

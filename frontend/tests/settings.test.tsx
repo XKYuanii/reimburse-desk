@@ -104,6 +104,13 @@ async function checkBackgroundControls() {
   selectOption(source, 'none')
 }
 
+function checkCollapsedGeometry() {
+  const [left,right] = models.map(m=>document.querySelector(m.card)!.getBoundingClientRect())
+  const [a,b] = models.map(m=>document.querySelector(m.card+' .disclosure[aria-expanded=false]')!.getBoundingClientRect())
+  check(left.top===right.top && left.height===right.height && a.top===b.top && a.bottom===b.bottom,
+    'Collapsed model cards and configuration controls align')
+}
+
 async function run() {
   const requests: {group: string; expected: string; method: string; hasKey: boolean; payload: string}[] = []
   let settingsReads = 0
@@ -133,6 +140,7 @@ async function run() {
   window.addEventListener('hashchange', render)
   render()
   await waitFor(() => !!document.querySelector('#vision-options'), 'Load model settings')
+  checkCollapsedGeometry()
 
   for (const m of models) {
     const assist = m.name === 'text' ? input(m.card + ' .toggle-row:nth-of-type(2) input') : null
@@ -260,6 +268,9 @@ async function run() {
       }
     }
   }
+  await tab('关于', '.about-card')
+  await tab('识别与模型', '#vision-options')
+  checkCollapsedGeometry()
   document.querySelector('.workspace')!.scrollTo(0, 0)
   window.scrollTo(0, 0)
 }

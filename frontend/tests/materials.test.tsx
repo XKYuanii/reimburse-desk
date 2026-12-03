@@ -170,7 +170,7 @@ test('progress, readiness and frozen amounts are independent', () => {
   assert.deepEqual(byProgress(rows,'legacy'),[rows[1]])
   assert.deepEqual(byProgress(rows,'unsubmitted'),[base, rows[4]])
   assert.deepEqual(readyForSubmission(rows),[base])
-  const html=renderToStaticMarkup(<Summary items={rows}/>)
+  const html=renderToStaticMarkup(<Summary items={rows} onPayout={()=>{}}/>)
   assert.match(html,/5\.50/);assert.match(html,/已知申报额 ¥2\.50/)
 })
 
@@ -178,7 +178,7 @@ test('amount cards distinguish unknown frozen snapshots, a real zero and a mixed
   const submitted = {progress:'submitted', sealed:true, confirmed_amount_cents:12500,
     submitted_amount_cents:null, status:{light:'green'}} as Expense
   const zero = {...submitted, submitted_amount_cents:0}
-  const summary = (items: Expense[]) => renderToStaticMarkup(<Summary items={items}/>).replace(/<[^>]+>/g, '')
+  const summary = (items: Expense[]) => renderToStaticMarkup(<Summary items={items} onPayout={()=>{}}/>).replace(/<[^>]+>/g, '')
 
   const unknown = summary([submitted])
   assert.ok(unknown.includes('已核定金额合计—已核定 0 笔 · 金额待核对 1 笔'))
@@ -219,7 +219,7 @@ test('board and review expose the badge while selection controls batch deletion'
     const pane = html.slice(html.indexOf('<aside class="review-pane'))
     assert.doesNotMatch(pane, /<select/)
     assert.match(pane, /<button class="btn secondary danger">删除<\/button>/)
-    const footer = html.slice(html.indexOf('class="table-foot"'), html.indexOf('</section>'))
+    const footer = html.slice(html.indexOf('class="table-foot"'), html.indexOf('</section>', html.indexOf('class="table-foot"')))
     assert.equal(footer.includes('删除所选'), ids.length > 0)
     assert.equal(footer.includes('progress-control'), ids.length > 0)
   }
@@ -253,7 +253,7 @@ test('trip shortcuts use workspace history and the editor follows the available 
       items={[]} close={()=>{}} saved={async()=>{}} />)
     assert.match(html, /data-initial-focus[^>]*>已有事由<\/textarea>/)
     assert.doesNotMatch(html, /常用事由/)
-    assert.match(html, format === 'pdf' ? /<input\b(?=[^>]*checked="")[^>]*\/>写入行程单副本/ :
+    assert.match(html, format === 'pdf' ? /<input\b(?=[^>]*checked="")[^>]*\/>写入行程单/ :
       /<input\b(?=[^>]*checked="")[^>]*\/>生成独立说明 PDF/)
   }
 })

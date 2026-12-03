@@ -124,10 +124,10 @@ async function run() {
   await until(()=>!!header(),'工作台未加载')
   await until(()=>document.querySelector('.engine-card small')?.textContent==='局域网接收已开启','监听状态')
   await checkNavigation()
-  check([...header().querySelectorAll('button')].map(b=>b.textContent).join('|')==='导出报销包|到账核对|新建事项','页头顺序')
+  check([...header().querySelectorAll('button')].map(b=>b.textContent).join('|')==='导出报销包','页头顺序')
   check(header().matches('[role="group"][aria-label]') && header().querySelectorAll('.primary').length===1 &&
-    button('导出报销包',header()).matches('.btn.primary') && button('到账核对',header()).matches('.btn.secondary') &&
-    button('新建事项',header()).matches('.btn.secondary'),'页头层级')
+    button('导出报销包',header()).matches('.btn.primary') && button('到账核对',document.querySelector('.metric.pending')!).matches('.text-button') &&
+    button('新建事项',document.querySelector('.board-list .section-head')!).matches('.text-button'),'页头层级')
   const cell = (title:string) => document.querySelector('input[aria-label="选择'+title+'"]')!.closest('tr')!.querySelector('.status-cell')!
   const states = ['可申报','待补齐','已提交','已报销','历史封板，进度待确认','已提交','可申报','待核对']
   for (const [i, row] of items.entries()) {
@@ -157,16 +157,24 @@ async function run() {
   pick('甲'); await wait(); pick('庚'); await wait()
   button('全部8',tabs).click(); await wait()
   colors()
-  button('到账核对',header()).click(); await wait()
+  button('到账核对',document.querySelector('.metric.pending')!).click(); await wait()
   check(dialog()?.querySelector('h2')?.textContent==='到账核对','核对弹窗')
   button('关闭',dialog()!).click(); await wait()
+  check(!document.querySelector('.bundle-card'), '归集建议初始收起')
+  button('归集建议 · '+cards.length).click(); await wait()
   for (const card of cards) {
     const region = document.querySelector('.bundle-card')!
     if (card.kind === 'trip') {
-      const materials = region.querySelector<HTMLDetailsElement>('.trip-materials')!
-      check(!materials.open && !region.querySelector('table .bundle-original'), '行程材料明细默认折叠')
-      materials.querySelector('summary')!.click()
+      const materials = region.querySelector<HTMLElement>('.trip-materials')!
+      check(materials.offsetHeight>0 && !region.querySelector('table .bundle-original'), '行程材料明细直接显示')
     }
+    button('对比原件',region).click(); await wait()
+    const primary = dialog()?.querySelector<HTMLSelectElement>('[aria-label="选择主材料"]')
+    const partner = dialog()?.querySelector<HTMLSelectElement>('[aria-label="选择对比材料"]')
+    const preferred = {bind:files[4], trip:files[3], multi_order:files[2], multi_invoice:files[2], combine:files[2]}
+    check(primary?.value === preferred[card.kind].sha256 && partner?.value === files[0].sha256 &&
+      primary.options.length === card.members.length && partner.options.length===card.members.length-1, '建议范围与默认原件 '+card.kind)
+    button('关闭',dialog()!).click(); await wait()
     const links = [...region.querySelectorAll<HTMLButtonElement>('button[aria-label="查看原件"]')]
     check(links.length===card.members.length,'建议原件数 '+card.kind)
     for (const link of links) {
@@ -201,9 +209,10 @@ async function run() {
   check(dialog()!.querySelector('strong')?.textContent?.endsWith('—'),'导出范围全未知')
   toggleRange('乙'); await wait(); toggleRange('庚'); await wait(); toggleRange('甲'); await wait()
   button('确认导出',dialog()!).click(); await wait()
-  check(dialog()?.textContent?.includes('已开始下载报销材料。是否将本次导出的 2 笔未提交事项'),'浏览器导出确认')
+  check(dialog()?.textContent?.includes('是否将本次导出的 2 笔未提交事项'),'浏览器导出确认')
   button('暂不标记',dialog()!).click(); await wait()
-  check(!submits.length,'暂不标记')
+  check(!submits.length && document.querySelector('.toast')?.textContent?.includes('已发起下载') &&
+    !document.querySelector('.toast .reveal'),'浏览器暂不标记后的下载回执')
   for (const [id,value] of [['乙','—'],['庚','¥0.00']]) {
     pick(id); await wait()
     const select=document.querySelector<HTMLSelectElement>('.progress-control')!
@@ -226,16 +235,18 @@ async function run() {
   progressFilter.value='all'; progressFilter.dispatchEvent(new Event('change',{bubbles:true})); await wait()
   pick('丙'); await wait()
   finishExport!(); await wait(); native.isTauri=false; hold=false
-  check(dialog()?.textContent?.includes('报销材料已保存。是否将本次导出的 2 笔未提交事项') &&
-    dialog()!.textContent?.includes('1 笔金额待核对') && !!button('打开所在目录',dialog()!),'桌面确认范围')
+  check(dialog()?.textContent?.includes('是否将本次导出的 2 笔未提交事项') &&
+    dialog()!.textContent?.includes('1 笔金额待核对') && !dialog()!.textContent?.includes('打开所在目录'),'桌面确认范围')
   button('标记为已提交',dialog()!).click(); await wait()
+  check(document.querySelector('.toast')?.textContent?.includes('报销包已保存 · 已标记 2 笔为已提交') &&
+    !!document.querySelector('.toast .reveal'), '标记后仍可打开所在目录')
   const batch = [versions('甲'),versions('乙')]
   check(JSON.stringify(exports.at(-1))===JSON.stringify(batch) && JSON.stringify(submits)===JSON.stringify([
     {target_progress:'submitted',items:batch}]),'提交必须绑定导出快照')
   check(document.querySelectorAll('.status-cell .progress-submitted').length===4,'列表进度刷新')
   save='browser'
   button('导出所选（1）',header()).click(); await wait()
-  check(!dialog() && document.querySelector('.toast')?.textContent?.includes('已开始下载报销材料'),'无未提交事项提示')
+  check(!dialog() && document.querySelector('.toast')?.textContent?.includes('已发起下载'),'无未提交事项提示')
   await wait(5600)
   check(!document.querySelector('.toast'),'导出提示未自动消失')
   // Simulate a second window withdrawing a submission before the next export.

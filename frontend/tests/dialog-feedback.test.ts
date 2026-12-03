@@ -94,7 +94,7 @@ async function run() {
   await until(()=>modal()?.querySelector('[role=alert]')?.textContent?.includes('保存导出文件失败'),'导出故障留在确认框')
   failExport=false
   button('确认导出',modal()).click()
-  await until(()=>modal()?.querySelector('h2')?.textContent==='已发起下载','浏览器重试导出')
+  await until(()=>modal()?.querySelector('h2')?.textContent==='标记为已提交？','浏览器重试导出')
   check(exportIds.length===2 && exportIds.every(ids=>ids.join(',')==='a,b'),'重试保留完整选择')
   button('暂不标记',modal()).click();await tick()
   input(search,'');await tick()

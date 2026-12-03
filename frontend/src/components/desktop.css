@@ -65,10 +65,6 @@ h2 { font-size:16px; }
 .board-heading { flex-wrap:wrap; }
 .board-heading .actions { gap:8px; }
 .board-heading .btn { white-space:nowrap; }
-@media(max-width:680px) {
-  .board-heading { flex-direction:column;align-items:flex-start; }
-  .board-heading > div:first-child { flex:none; }
-}
 .card,.metric { background:var(--surface-card);border-color:var(--line);border-radius:10px;box-shadow:0 2px 6px #20372a06; }
 .summary { grid-template-columns:1.45fr 1fr 1fr;gap:12px; }
 .metric { min-height:120px;padding:15px 18px;gap:6px; }
@@ -215,6 +211,12 @@ h2 { font-size:16px; }
 .results .bundle-card { margin:8px 12px; }
 .bundle-proof { display:grid; gap:4px; padding:10px 20px 0; }
 .bundle-proof small { color:var(--ink-secondary); }
+.metric-bottom { display:flex;align-items:baseline;justify-content:space-between;gap:4px 8px;flex-wrap:wrap;width:100%; }
+.metric-bottom .text-button { font-size:12px;white-space:nowrap;margin-left:auto; }
+.create-expense,.suggestions-toggle { display:inline-flex;align-items:center;gap:5px; }
+.suggestions-toggle { color:var(--ink-secondary);background:transparent;padding:4px 0;border:0; }
+.suggestions-toggle[aria-expanded=true] svg:last-child { transform:rotate(90deg); }
+.suggestions-section .bundle-card { margin-top:6px; }
 .bundle-analyze { display:flex; justify-content:flex-end; }
 .bundle-heading { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .bundle-source { font-size:12px; font-weight:600; color:var(--accent-ink); }
@@ -228,7 +230,7 @@ h2 { font-size:16px; }
 .bundle-original { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 8px; }
 .bundle-original span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .trip-materials { margin-top:8px; font-size:13px; }
-.trip-materials summary { cursor:pointer; color:var(--ink-secondary); }
+.trip-materials h4 { margin:0 0 4px; color:var(--ink-secondary); }
 .trip-materials .bundle-original span { white-space:normal; overflow-wrap:anywhere; }
 .inbox-status,.inbox-row { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
 .inbox-status { min-height:var(--control-height); color:var(--ink-secondary); }
@@ -293,7 +295,7 @@ h2 { font-size:16px; }
 .toast { background:var(--ink-primary);color:var(--surface-card); }
 .toast button { color:inherit; }
 @media (min-width:1024px) {
-  .app-shell:has(.table-foot .danger) > .toast { top:48px;bottom:auto; }
+  .app-shell:has(.table-foot .danger) > .toast:not(.export-receipt) { top:48px;bottom:auto; }
 }
 .toast .reveal { width:auto;border:0;text-decoration:underline; }
 

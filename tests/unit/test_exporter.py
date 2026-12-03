@@ -89,7 +89,7 @@ def test_transaction_names_roles_and_annotated_itinerary(shared_itinerary):
         assert "第02笔－发票－金属弹簧.xml" in paths and "第02笔－其他材料01－金属弹簧.png" in paths
         trip, = [p for p in paths if "行程单" in p]
         prefix = ("本事项共用" if shared_itinerary else "第01笔") + "－行程单－"
-        assert trip.startswith(prefix) and trip.endswith("（事由副本）.pdf")
+        assert trip.startswith(prefix) and trip.endswith("（含出行事由）.pdf")
         assert 95 <= len(trip.encode("utf-16-le")) // 2 <= 96
         assert content_hash(z.read(folder + trip)) == files[2].copy.sha256
         assert len(paths) == len(files)

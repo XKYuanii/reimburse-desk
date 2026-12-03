@@ -50,7 +50,7 @@ def test_saved_settings_survive_tab_switches(server, tmp_path):
             [str(browser), "--headless=new", "--disable-gpu", "--disable-extensions",
              "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
              f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", "--window-size=1240,1160", "--virtual-time-budget=30000",
-             *([f"--screenshot={snapshot}"] if (snapshot := os.getenv("SETTINGS_UI_SNAPSHOT")) else []),
+             f"--screenshot={os.getenv('SETTINGS_UI_SNAPSHOT') or tmp_path / 'settings-cards-aligned.png'}",
              f"http://127.0.0.1:{api.port}/#settings?tab=models"],
             capture_output=True, timeout=30, check=True,
         )

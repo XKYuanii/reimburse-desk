@@ -78,10 +78,10 @@ export function ItineraryEditor({ item, trips, items, close, saved }: {
         <button key={text} type="button" title={text} aria-pressed={reason === text} onClick={() => setReason(text)}>{text}</button>)}</div>}
       {trips.length ? <fieldset className="modes"><legend>交付方式</legend>
         <label className="check-row"><input type="radio" name="reason-mode" disabled={!pdfOnly} checked={mode === 'overlay'}
-          onChange={() => setMode('overlay')} />写入行程单副本</label>
+          onChange={() => setMode('overlay')} />写入行程单</label>
         <label className="check-row"><input type="radio" name="reason-mode" checked={mode === 'standalone'}
           onChange={() => setMode('standalone')} />生成独立说明 PDF</label>
-        <small aria-live="polite">{mode === 'standalone' ? '导出原件并附出行事由说明。' : '导出时以带事由的行程单替代原件。'}</small>
+        <small aria-live="polite">{mode === 'standalone' ? '导出原件并附出行事由说明。' : '导出一份含出行事由的行程单 PDF。'}</small>
       </fieldset> : <small>关联行程单后可生成事由文件。</small>}
       {preview && <div><ReasonPreviewButton link={preview} /></div>}
       {error && <p className="error" role="alert">{error}</p>}

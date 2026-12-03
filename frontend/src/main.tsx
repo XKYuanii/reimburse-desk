@@ -7,7 +7,7 @@ import { expenseSnapshot, mutate, type SyncState, ApiError, authorizeLink, redee
 import { SubmitExport, type SavedExport } from './components/ExportDialogs'
 import { Inbox, type InboxReader } from './Inbox'
 import { useWorkspaceLayout } from './useWorkspaceLayout'
-import { Board, Summary } from './Board'
+import { Board } from './Board'
 import { mergeSuggestions } from './components/BundleSuggestions'
 import type { BundleAssistState } from './api'
 import { CaptureView, PairingCard } from './CaptureView'
@@ -51,7 +51,7 @@ function App() {
   const [toast,setToast] = useState<Notice|null>(null)
   const [exported,setExported] = useState<{batch:SavedExport; current:()=>boolean}|null>(null)
   const [rangeOpen,setRangeOpen] = useState(false)
-  const [savedPath,setSavedPath] = useState('')
+  const [savedPath,setSavedPath] = useState<string|null>(null)
   const [command,setCommand] = useState(false)
   const [focus,setFocus] = useState<string|null>(null)
   const [selected, setSelected] = useState<string[]>([])
@@ -110,9 +110,8 @@ function App() {
   const managed = localWorkspace() && !capture
   const inbox = route === 'inbox'
   const batch = useImport(refresh, receiptReader, managed)
-  const {batchCards, otherCards} = partitionSuggestions(batch.receipts, suggestions)
+  const {batchCards} = partitionSuggestions(batch.receipts, suggestions)
   const mergedCards = mergeSuggestions(suggestions, assist.suggestions)
-  const boardCards = mergedCards.filter(card=>card.source === 'llm' || otherCards.includes(card))
   async function analyze() {
     const result: {suggestions: BundleSuggestion[]; notice: string} =
       await (await mutate('/bundle/suggestions/llm-analyze','POST')).json()
@@ -260,6 +259,7 @@ function App() {
     setSessionId(id => id + 1)
     setNetwork(null); setItems([]); setFiles([]); setSuggestions([]); setAssist({available:false,suggestions:[]})
     setSelected([]); setFocus(null); setRangeOpen(false); setForm(null); setReasonEdit(null); setAmountReviewId('')
+    setToast(null); setSavedPath(null)
     setDeletion(null); setExported(null); setCommand(false); setLoadError('')
     pendingTitles.current.clear(); setRecognizing(new Set()); setTitleDigests(new Set())
   }, [])
@@ -345,7 +345,7 @@ function App() {
   }, [connect,clearSession])
   const notify = useCallback<Notify>((message,kind='success') => {
     clearTimeout(timeout.current)
-    setToast(message ? {message,kind} : null); setSavedPath('')
+    setToast(message ? {message,kind} : null); setSavedPath(null)
     timeout.current = window.setTimeout(() => setToast(null), 5500)
   }, [])
   useEffect(() => {
@@ -399,6 +399,10 @@ function App() {
     }
     catch(e){notify(errorText(e),'error')}
   }
+  function showExportReceipt(batch:SavedExport, marked = 0) {
+    notify(batch.message + (marked ? ' · 已标记 '+marked+' 笔为已提交' : ''))
+    setSavedPath(batch.path ?? '')
+  }
   async function doExport(ids:string[], reviewed?:Expense[]) {
     const owner = session.current
     if (!owner || owner.signal.aborted || exporting.current===owner || exported?.current()) return
@@ -412,10 +416,7 @@ function App() {
       const batch = await exportSelected(rows)
       if (!current() || !batch) return
       if (batch.pending.length) setExported({batch,current})
-      else {
-        notify(batch.message)
-        setSavedPath(batch.path ?? '')
-      }
+      else showExportReceipt(batch)
     }catch(e){if (!current()) return; if (reviewed) throw e; notify(errorText(e),'error'); if (e instanceof ApiError && e.status===409) await refresh()}
     finally{if (exporting.current===owner) exporting.current=null}
   }
@@ -461,7 +462,7 @@ function App() {
     if (!item) return
     location.hash='expense/'+item.id
   }}/>
-  const importPanel = <ImportPanel items={items} files={files} refresh={refresh} batch={batch} cards={batchCards} inLibrary={library} notify={notify} pick={()=>void chooseFiles()}/>
+  const importPanel = <ImportPanel items={items} files={files} refresh={refresh} batch={batch} cards={batchCards} showSuggestions={library} inLibrary={library} notify={notify} pick={()=>void chooseFiles()}/>
   return <PreviewProvider route={route} files={files} items={items} currentItemId={item?.id} refresh={refresh}><ExpenseMenus refresh={refresh} notify={notify} onExport={doExport} onDelete={askDelete}><div className={'app-shell'+(capture?' capture-shell':'')}>
     <TitleBar search={()=>setCommand(true)} notify={notify}/>
     <Sidebar route={route} items={items} count={files.length} connection={connection} network={network} notify={notify}/>
@@ -477,10 +478,10 @@ function App() {
         inbox ? <Inbox reader={inboxReader}/> : detail ? item ? <div className="detail-workbench"><div className="detail-main"><ExpenseDetail reviewAmount={()=>setAmountReviewId(item.id)} titleJobs={titleJobs} items={items} editReason={editReason} recognizing={recognizing} onDelete={askDelete} key={item.id} item={item} files={files} refresh={refresh} notify={notify} edit={()=>setForm(item)} onExport={doExport}/></div>{review}</div> :
           <div className="card empty-state"><h2>找不到此报销事项</h2><a className="text-button" href="#board">返回工作台</a></div> :
           library ? <>{importPanel}<Library titleJobs={titleJobs} recognizing={recognizing} focusFile={locationState.materialDigest} files={files} items={items} refresh={refresh} onDeleted={batch.forget} receipts={batch.receipts} retry={batch.retry}/></> :
-              <Board exportButton={boardExportButton} newExpense={()=>setForm('new')} rangeOpen={rangeOpen} setRangeOpen={setRangeOpen} onDelete={askDelete} editReason={editReason} review={wide && review} suggestions={boardCards} analyze={assist.available ? analyze : undefined}
+              <Board exportButton={boardExportButton} newExpense={()=>setForm('new')} rangeOpen={rangeOpen} setRangeOpen={setRangeOpen} onDelete={askDelete} editReason={editReason} review={wide && review} suggestions={mergedCards} analyze={assist.available ? analyze : undefined}
                 refresh={refresh} items={items} files={files} notify={notify}
                 ids={selectedIds} setSelected={setSelected} inspect={wide?setFocus:undefined} current={item?.id} onCurrent={setFocus} onExport={doExport}>
-                <Summary items={items}/>{importPanel}</Board>}
+                {importPanel}</Board>}
       </main>
     </div>
     <input ref={fileInput} hidden type="file" multiple accept={materialAccept}
@@ -492,8 +493,12 @@ function App() {
     {reasonEdit && <ItineraryEditor {...reasonEdit} items={items} close={() => setReasonEdit(null)} saved={refresh} />}
     {form && <ExpenseForm item={form === 'new' ? undefined : form} close={() => setForm(null)}
       saved={async () => { await refresh(); notify(form === 'new' ? '已新建报销事项' : '已保存报销事项') }} />}
-    {loaded && exported?.current() && <SubmitExport batch={exported.batch} current={exported.current} items={items} refresh={refresh} notify={notify} close={()=>setExported(null)}/>}
-    {toast && <div className="toast" data-kind={toast.kind} role={toast.kind==='error' ? 'alert' : 'status'}><Icon name={toast.kind==='success'?'circleCheck':toast.kind==='error'?'alert':'info'} size={17} />{toast.message}{savedPath && <button className="reveal" onClick={()=>void revealPathInExplorer(savedPath).catch(e=>notify(errorText(e),'error'))}>打开所在目录</button>}<button className="icon-button" onClick={() => setToast(null)} aria-label="关闭提示"><Icon name="close" size={14} /></button></div>}
+    {loaded && exported?.current() && <SubmitExport batch={exported.batch} current={exported.current} items={items} refresh={refresh} close={marked=>{
+      if (!exported.current()) return
+      setExported(null)
+      showExportReceipt(exported.batch, marked)
+    }}/>}
+    {toast && <div className={'toast'+(savedPath !== null ? ' export-receipt' : '')} data-kind={toast.kind} role={toast.kind==='error' ? 'alert' : 'status'}><Icon name={toast.kind==='success'?'circleCheck':toast.kind==='error'?'alert':'info'} size={17} />{toast.message}{savedPath && <button className="reveal" onClick={()=>void revealPathInExplorer(savedPath).catch(e=>notify(errorText(e),'error'))}>打开所在目录</button>}<button className="icon-button" onClick={() => setToast(null)} aria-label="关闭提示"><Icon name="close" size={14} /></button></div>}
     {deletion && <ExpenseConfirmation title="删除报销事项" action="确认删除" danger initial={deletion}
       close={()=>setDeletion(null)} submit={removeExpense}>{rows=>{
         const protectedCount = rows.filter(i=>!i.legacy_sealed && i.progress!=='unsubmitted').length

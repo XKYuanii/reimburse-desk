@@ -5,14 +5,15 @@ import { ExportRange } from './components/ExportDialogs'
 import { BundleSuggestions } from './components/BundleSuggestions'
 import { ProgressBadge, useExpenseContextMenu } from './components/ExpenseMenu'
 import { ProgressControl } from './components/ProgressControl'
-import { ApiError, type Notify, claimSummary, displayClaim, expenseProgress, isReadyForSubmission, progressNames, amountLabel, mutate, type BundleSuggestion, type SourceFile, categoryNames, errorText, reasonIssue, roleNames, money, yuan, type Expense } from './api'
+import { ApiError, type Notify, claimSummary, confirmedClaim, displayClaim, expenseProgress, isReadyForSubmission, progressNames, amountLabel, mutate, type BundleSuggestion, type SourceFile, categoryNames, errorText, reasonIssue, roleNames, money, yuan, type Expense } from './api'
 import { Icon, ListCheck, PaperArt, WorkspaceEmpty } from './ui'
 
-export function Summary({ items }: { items: Expense[] }) {
+export function Summary({ items, onPayout }: { items: Expense[]; onPayout: () => void }) {
   const drafts = byProgress(items, 'unsubmitted')
   const submitted = byProgress(items, 'submitted')
   const ready = readyForSubmission(drafts).length
   const total = claimSummary(items)
+  const canReconcile = items.some(item => !item.legacy_sealed && item.progress !== 'reimbursed' && confirmedClaim(item) != null)
   const frozen = claimSummary(submitted)
   return <section className="summary" aria-label="报销概览">
     <div className="metric total"><div className="metric-label"><Icon name="wallet" size={18} />已核定金额合计</div>
@@ -23,7 +24,8 @@ export function Summary({ items }: { items: Expense[] }) {
       <div key={m.title} className={'metric standard ' + (m.ready ? 'complete' : 'pending')}>
         <div className="metric-label"><span className="metric-icon"><Icon name={m.ready ? 'circleCheck' : 'clock'} size={19} /></span>{m.title}</div>
         <div className="metric-value">{m.count}<small>笔</small></div>
-        <span className="metric-foot"><i className="dot" />{m.foot}</span>
+        <div className="metric-bottom"><span className="metric-foot"><i className="dot" />{m.foot}</span>
+          {!m.ready && canReconcile && <button className="text-button" onClick={onPayout}>到账核对</button>}</div>
       </div>)}
   </section>
 }
@@ -60,6 +62,7 @@ export function Board({ exportButton, children, review, items, files, ids, setSe
   const selectedItems = items.filter(i=>ids.includes(i.id))
   const [payout,setPayout] = useState(false)
   const [acting, setActing] = useState(false)
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false)
   const [analyzing, setAnalyzing] = useState(false)
   async function analyzeOnce() {
     if (!analyze || analyzing) return
@@ -102,7 +105,7 @@ export function Board({ exportButton, children, review, items, files, ids, setSe
     catch (e) { setError(errorText(e)); await refresh() } finally { setActing(false) }
   }
   return <><div className="page-heading board-heading"><div><h1>工作台</h1></div><div className="actions" role="group" aria-label="工作台操作">
-    <button ref={exportButton} className="btn primary" onClick={()=>{
+    <button ref={exportButton} disabled={!shown.length && !selectedItems.length} className="btn primary" onClick={()=>{
       if (hiddenCount) setCrossExport(selectedItems)
       else if (ids.length) {
         setError('')
@@ -115,21 +118,23 @@ export function Board({ exportButton, children, review, items, files, ids, setSe
       else setRangeOpen(true)
     }}><Icon name="download" size={16}/>
       {ids.length ? '导出所选（'+ids.length+'）' : '导出报销包'}</button>
-    <button className="btn secondary" onClick={()=>setPayout(true)}><Icon name="wallet" size={16}/>到账核对</button>
-    <button className="btn secondary" onClick={newExpense}><Icon name="plus" size={16}/>新建事项</button>
   </div></div>
     {rangeOpen && <ExportRange rows={shown} ready={ready} refresh={refresh} close={()=>setRangeOpen(false)}
       confirm={rows=>onExport(rows.map(i=>i.id),rows)}/>}
     {crossExport && <ExpenseConfirmation title="导出所选事项" action="确认导出" initial={crossExport} close={()=>setCrossExport(null)}
       submit={rows=>onExport(rows.map(i=>i.id),rows)}>{rows=><p>将导出所选的 {rows.length} 项。</p>}</ExpenseConfirmation>}
     {payout && <PayoutReconcileModal ids={ids} close={()=>setPayout(false)} refresh={refresh} notify={notify}/>}
+    <Summary items={items} onPayout={()=>setPayout(true)}/>
     {children}
-    {analyze && <div className="bundle-analyze"><button className="btn secondary" disabled={analyzing}
+    {(suggestions.length > 0 || analyze) && <section className="suggestions-section">
+      <button className="suggestions-toggle" aria-expanded={suggestionsOpen} onClick={()=>setSuggestionsOpen(!suggestionsOpen)}>
+        <Icon name="spark" size={16}/>归集建议 · {suggestions.length}<Icon name="chevron" size={15}/></button>
+      {suggestionsOpen && <>{analyze && <div className="bundle-analyze"><button className="btn secondary" disabled={analyzing}
     onClick={()=>void analyzeOnce()}><Icon name="spark" size={15}/>{analyzing ? '正在分析…' : '大模型分析未归集事项'}</button></div>}
-    <BundleSuggestions cards={suggestions} files={files} refresh={refresh} notify={notify}/>
+    <BundleSuggestions cards={suggestions} files={files} refresh={refresh} notify={notify}/></>}</section>}
     <div className="workbench"><section className="card board-list">
     <div className="section-head"><div className="heading-icon"><Icon name="list" size={19} /><h2>报销事项</h2></div>
-      <div className="actions">{ids.length > 1 && <button className="btn secondary" disabled={acting || items.some(i => ids.includes(i.id) && i.sealed)}
+      <div className="actions"><button className="text-button create-expense" onClick={newExpense}><Icon name="plus" size={15}/>新建事项</button>{ids.length > 1 && <button className="btn secondary" disabled={acting || items.some(i => ids.includes(i.id) && i.sealed)}
         title="保留最先选择的事项" onClick={() => void change('/expenses/merge', '已合并事项', {expense_ids: ids})}>合并事项</button>}</div></div>
     {items.length > 0 && <div className="list-tools"><div className="segments" aria-label="齐套状态筛选">
       {([['all', '全部', pool.length], ['green', '已通过核对', green], ['red', '需处理', pool.length - green]] as const).map(([v, label, count]) =>

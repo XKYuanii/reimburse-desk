@@ -1,6 +1,6 @@
 import { RoleSelect } from './components/RoleSelect'
 import { comparisonPartner, expenseOriginals } from './expenseOriginals'
-import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError, canPreview, errorText, expenseProgress, get, isReadyForSubmission, mutate, progressNames, request, type Expense, type Orientation, type SourceFile } from './api'
 
 import { isDesktop, localWorkspace, openOriginalFile, openUprightFile } from './desktop/bridge'
@@ -66,8 +66,23 @@ interface PreviewProps {
   itemId?: string; candidate?:boolean; defer?: boolean
 }
 interface PreviewAsset { blob: Blob; url: string; pdf: boolean; hash: string|null; version: number }
-type SelectedPreview = {digest: string; secondary?: string; itemId?: string; candidate?:boolean; label: string; seed: PreviewAsset|null; locked: boolean}
+type ComparisonScope = { owner: string; hashes: string[] }
+type SelectedPreview = {scope?: ComparisonScope; digest: string; secondary?: string; itemId?: string; candidate?:boolean; label: string; seed: PreviewAsset|null; locked: boolean}
 const PreviewContext = createContext<((selected: SelectedPreview) => void)|null>(null)
+
+const DismissComparison = createContext<(owner:string)=>void>(()=>{})
+
+export function CompareOriginals({files, primary, secondary}: {
+  files: SourceFile[]; primary?: SourceFile; secondary?: SourceFile
+}) {
+  const owner = useId()
+  const open = useContext(PreviewContext)
+  const dismiss = useContext(DismissComparison)
+  useLayoutEffect(()=>()=>dismiss(owner),[dismiss,owner])
+  return <button type="button" className="btn secondary" disabled={!primary || !secondary}
+    onClick={()=>primary && secondary && open?.({digest:primary.sha256, secondary:secondary.sha256,
+      scope:{owner,hashes:files.map(f=>f.sha256)}, label:primary.original_name, locked:true, seed:null})}>对比原件</button>
+}
 
 export function PreviewProvider({ files, items, currentItemId, route, refresh, children }: {
   files: SourceFile[]; items: Expense[]; currentItemId?: string; route:string; refresh: () => Promise<void>; children: ReactNode
@@ -75,20 +90,31 @@ export function PreviewProvider({ files, items, currentItemId, route, refresh, c
   const [selected,setSelected] = useState<(SelectedPreview & {route:string})|null>(null)
   const file = selected && files.find(f=>f.sha256 === selected.digest)
   const item = selected?.itemId ? items.find(i=>i.id === selected.itemId && i.id === currentItemId) : undefined
+  const dismiss = useCallback((owner:string)=>setSelected(s=>s?.scope?.owner === owner ? null : s),[])
+  const scopedFiles = selected?.scope ? files.filter(f=>selected.scope!.hashes.includes(f.sha256)) : []
   const active = !!file && selected?.route === route && (!selected.itemId || !!item && (selected.candidate || item.attachments.some(a=>a.sha256 === file.sha256)))
-  const choices = item && file && !selected?.candidate ? expenseOriginals(item, files).flatMap(row => row.file && row.file.sha256 !== file.sha256 ? [row.file] : []) : []
+  const choices = selected?.scope ? scopedFiles.filter(f=>f !== file) : item && file && !selected?.candidate ? expenseOriginals(item, files).flatMap(row => row.file && row.file.sha256 !== file.sha256 ? [row.file] : []) : []
   const secondary = choices.find(f=>f.sha256 === selected?.secondary)
   function protectedOriginal(digest: string) { return items.some(i=>i.sealed && i.attachments.some(a=>a.sha256 === digest)) }
   useEffect(() => {
-    if (selected && !active) setSelected(null)
+    if (selected && (!active || selected.scope && !secondary)) setSelected(null)
     else if (selected?.secondary && !secondary) setSelected({...selected, secondary:undefined})
   }, [selected, active, secondary])
-  return <PreviewContext.Provider value={next=>setSelected({...next,route})}>{children}
-    {active && file && selected && <PreviewDialog key={file.sha256} file={file} label={selected.label}
+  return <DismissComparison.Provider value={dismiss}><PreviewContext.Provider value={next=>setSelected({...next,route})}>{children}
+    {active && file && selected?.scope && secondary && <Modal wide title="并排对比" onClose={()=>setSelected(null)}>
+      <div className="original-comparison">{[file,secondary].map((side,index)=><ComparisonSide key={index} file={side}
+        locked={protectedOriginal(side.sha256)} caption={<select aria-label={index ? '选择对比材料' : '选择主材料'} title={side.original_name}
+          value={side.sha256} onChange={e=>{
+            const digest=e.target.value
+            setSelected(index ? {...selected,secondary:digest} : {...selected,digest,secondary:digest===secondary.sha256 ? file.sha256 : secondary.sha256})
+          }}>{(index ? choices : scopedFiles).map(f=><option key={f.sha256} value={f.sha256}>{f.original_name}</option>)}</select>}>
+        <ComparisonAsset key={side.sha256} file={side} refresh={refresh}/></ComparisonSide>)}</div>
+    </Modal>}
+    {active && file && selected && !selected.scope && <PreviewDialog key={file.sha256} file={file} label={selected.label}
       seed={selected.seed} refresh={refresh} close={()=>setSelected(null)} choices={choices} secondary={secondary}
       compare={digest=>setSelected({...selected,secondary:digest})} secondaryLocked={!!secondary && protectedOriginal(secondary.sha256)}
       locked={selected.locked || protectedOriginal(file.sha256)}/>}
-  </PreviewContext.Provider>
+  </PreviewContext.Provider></DismissComparison.Provider>
 }
 
 function usePreviewAsset(path: string, version: number, load: boolean, retry: number,
@@ -163,6 +189,11 @@ function PreviewTrigger({ file, label, refresh, locked=false, thumbnail=false, i
       select?.({digest:file.sha256,itemId,candidate,label:label==='查看原件' ? file.original_name : label,seed:asset,locked})
     }}>{inline || thumbnail ? previewable ? error || previewContent(asset,label,false) : <b>{file.format.toUpperCase()}</b> : label}
     {inline && <span className="expand-original"><Icon name="expand" size={13}/>{previewable ? '放大' : '查看原件'}</span>}</button>
+}
+
+function ComparisonSide({file,locked,caption,children}: {file: SourceFile; locked:boolean; caption?:ReactNode; children:ReactNode}) {
+  return <section><div className="comparison-caption">{caption ?? <strong title={file.original_name}>{file.original_name}</strong>}
+    {locked && <small>关联事项受保护</small>}</div><div className="original-lightbox">{children}</div></section>
 }
 
 function ComparisonAsset({file, refresh}: Pick<PreviewProps, 'file'|'refresh'>) {
@@ -256,11 +287,10 @@ function PreviewDialog({ file, refresh, locked, seed, close, choices, secondary,
       {!!choices.length && <button type="button" className="btn secondary" disabled={busy}
         onClick={()=>compare(secondary ? undefined : comparisonPartner(file, choices)?.sha256)}>{secondary ? '返回单件' : '并排对比'}</button>}</>}>
     {secondary ? <div className="original-comparison">
-      <section><div className="comparison-caption"><strong title={file.original_name}>{file.original_name}</strong>{protectedFile && <small>关联事项受保护</small>}</div>
-        <div className="original-lightbox">{content}</div></section>
-      <section><div className="comparison-caption"><select title={secondary.original_name} aria-label="选择对比材料" value={secondary.sha256} onChange={e=>compare(e.target.value)}>
-        {choices.map(f=><option key={f.sha256} value={f.sha256}>{f.original_name}</option>)}</select>{secondaryLocked && <small>关联事项受保护</small>}</div>
-        <div className="original-lightbox"><ComparisonAsset key={secondary.sha256} file={secondary} refresh={refresh}/></div></section>
+      <ComparisonSide file={file} locked={protectedFile}>{content}</ComparisonSide>
+      <ComparisonSide file={secondary} locked={secondaryLocked} caption={<select title={secondary.original_name} aria-label="选择对比材料" value={secondary.sha256} onChange={e=>compare(e.target.value)}>
+        {choices.map(f=><option key={f.sha256} value={f.sha256}>{f.original_name}</option>)}</select>}>
+        <ComparisonAsset key={secondary.sha256} file={secondary} refresh={refresh}/></ComparisonSide>
     </div> : previewable ? <div className="original-lightbox">{content}</div> : content}
     {!secondary && previewable && <div className="modal-foot original-foot"><div className="preview-controls">
       {!pdf && <fieldset disabled={!ready}>

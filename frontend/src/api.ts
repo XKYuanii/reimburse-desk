@@ -429,7 +429,7 @@ export async function exportSelected(items: Expense[]) {
   if (!current()) return null
   const saved = await saveExportFile(response, '报销材料.zip', current)
   if (!current() || !saved) return null
-  return {...saved, pending, message: saved.path ? '报销材料已保存' : '已开始下载报销材料'}
+  return {...saved, pending, message: saved.path ? '报销包已保存' : '已发起下载'}
 }
 export async function downloadZip(response: Response, filename: string) {
   return !!await saveExportFile(response, filename)

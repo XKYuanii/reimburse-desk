@@ -1,12 +1,11 @@
 import { useRef, useState } from 'react'
 import { ApiError, claimSummary, confirmedClaim, errorText, exportSelected, money, updateProgressSnapshot, type Expense } from '../api'
-import { revealPathInExplorer } from '../desktop/bridge'
 import { Icon, Modal } from '../ui'
 
 export type SavedExport = NonNullable<Awaited<ReturnType<typeof exportSelected>>>
 
-export function SubmitExport({batch, current, items, close, refresh, notify}: {
-  batch: SavedExport; current:()=>boolean; items: Expense[]; close: () => void; refresh: () => Promise<void>; notify: (message:string) => void
+export function SubmitExport({batch, current, items, close, refresh}: {
+  batch: SavedExport; current:()=>boolean; items: Expense[]; close: (marked?:number) => void; refresh: () => Promise<void>
 }) {
   const sending = useRef(false)
   const [busy, setBusy] = useState(false)
@@ -27,22 +26,20 @@ export function SubmitExport({batch, current, items, close, refresh, notify}: {
       if (!current()) return
       await refresh()
       if (!current()) return
-      notify('已将 '+batch.pending.length+' 笔事项标记为已提交')
-      close()
+      close(batch.pending.length)
     } catch (e) {
       if (!current()) return
       setError(errorText(e))
       if (e instanceof ApiError && e.status===409) { setConflict(true); await refresh() }
     } finally { sending.current=false; setBusy(false) }
   }
-  return <Modal title={batch.path ? '报销包已保存' : '已发起下载'} busy={busy} onClose={close}>
-    <div className="form-body"><p>{batch.message}。是否将本次导出的 <strong>{batch.pending.length} 笔未提交事项</strong>标记为已提交？</p>
+  return <Modal title="标记为已提交？" busy={busy} onClose={()=>close()}>
+    <div className="form-body"><p>是否将本次导出的 <strong>{batch.pending.length} 笔未提交事项</strong>标记为已提交？</p>
       {pendingAmount>0 && <small>其中 {pendingAmount} 笔金额待核对。</small>}
       {error && <p role="alert" className="error">{error}{conflict && '。请按当前事项重新导出后再标记。'}
         {changed.length>0 && '已变更事项：'+changed.map(i=>i.title).join('、')}</p>}
     </div><div className="modal-foot">
-      {batch.path && <button className="text-button" onClick={()=>void revealPathInExplorer(batch.path!).catch(e=>setError(errorText(e)))}>打开所在目录</button>}
-      <button className="btn secondary" data-initial-focus disabled={busy} onClick={close}>暂不标记</button>
+      <button className="btn secondary" data-initial-focus disabled={busy} onClick={()=>close()}>暂不标记</button>
       <button className="btn primary" disabled={busy || conflict} onClick={()=>void submit()}>标记为已提交</button>
     </div></Modal>
 }

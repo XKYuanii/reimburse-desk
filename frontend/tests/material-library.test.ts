@@ -132,12 +132,11 @@ async function run() {
     itinerary.original_name+' /files?group_mode=auto',payment.original_name+' /files?group_mode=auto']), '每次操作只调用对应归集模式一次')
   const results = document.querySelector('.results')!
   button('下一条建议',results).click(); await tick()
-  const trip = results.querySelector<HTMLDetailsElement>('.trip-materials')!
-  check(!trip.open && !results.querySelector('.bundle-group table')?.textContent?.includes(payment.original_name) &&
+  const trip = results.querySelector<HTMLElement>('.trip-materials')!
+  check(trip.offsetHeight > 0 && !results.querySelector('.bundle-group table')?.textContent?.includes(payment.original_name) &&
     results.querySelector('.bundle-group table')?.textContent?.includes('2026-10-13') &&
     results.querySelector('.bundle-proof')?.textContent?.includes('差额 ¥0.00'), '行程表保留金额与日期，文件名在材料明细')
-  trip.querySelector('summary')!.click()
-  check(trip.open && trip.textContent?.includes(payment.original_name), '展开查看完整材料名')
+  check(trip.textContent?.includes(payment.original_name) && button('查看原件',trip).offsetHeight > 0, '直接查看完整材料名与原件')
   button('收起结果',results).click(); await tick()
   check(title()==='本次导入 1 份 · 待确认 2 条' && !trip.getClientRects().length, '折叠本批')
   const capture = receipts.get('capture-png')!

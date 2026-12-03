@@ -325,7 +325,7 @@ def test_cross_platform_batch_annotation(api, pdf, xml):
     with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
         rows = list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)
         assert sorted(r[1] for r in rows[1:-1]) == [10.99, 37.40] and rows[-1][1] == 48.39
-        trips = [n for n in archive.namelist() if n.endswith("（事由副本）.pdf")]
+        trips = [n for n in archive.namelist() if n.endswith("（含出行事由）.pdf")]
         assert len({n.split("/")[0] for n in trips}) == len(trips) == 2
         for name in trips:
             folder = name.split("/")[0] + "/"

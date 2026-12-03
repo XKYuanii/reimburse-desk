@@ -149,7 +149,7 @@ def test_full_reimbursement_package(api, pdf, xml, ofd, number):
         assert ready["status"]["light"] == "green" and ready["confirmed_amount_cents"] == cents
         with ZipFile(BytesIO(api.request("GET", "/api/export?item_id=" + ready["id"]).data)) as single:
             documents = [p for p in single.namelist() if not p.endswith("/") and p != "报销清单.xlsx"]
-            annotated, = [p for p in documents if p.endswith("（事由副本）.pdf")]
+            annotated, = [p for p in documents if p.endswith("（含出行事由）.pdf")]
             assert single.read(annotated) == preview.data
             assert Counter(content_hash(single.read(p)) for p in documents) == Counter(
                 copy["sha256"] if a["sha256"] == digest else a["sha256"] for a in ready["attachments"])
@@ -174,9 +174,9 @@ def test_full_reimbursement_package(api, pdf, xml, ofd, number):
         for item, folder in zip(items, folders, strict=True):
             attachments = item["attachments"]
             paths = [p for p in archive.namelist() if p.startswith(folder) and p != folder]
-            assert Counter(content_hash(archive.read(p)) for p in paths if "（事由副本）" not in p) == Counter(
+            assert Counter(content_hash(archive.read(p)) for p in paths if "（含出行事由）" not in p) == Counter(
                 a["sha256"] for a in attachments if not a["derived"])
-            assert Counter(content_hash(archive.read(p)) for p in paths if "（事由副本）" in p) == Counter(
+            assert Counter(content_hash(archive.read(p)) for p in paths if "（含出行事由）" in p) == Counter(
                 a["derived"]["sha256"] for a in attachments if a["derived"])
         bills = api.request("GET", "/api/invoices").json()
         assert len(bills) == 5 and sum(b["amount_cents"] for b in bills) == 25499

@@ -670,7 +670,7 @@ async function capture() {
   await go('board','document.querySelector(".board-list .empty-state") && document.querySelector(".review-empty")')
   const headingButtons='.page-heading .actions button'
   assert.deepEqual(await evaluate('[...document.querySelectorAll('+JSON.stringify(headingButtons)+')].map(b=>b.textContent)'),
-    ['导出报销包','到账核对','新建事项'])
+    ['导出报销包'])
   if (!inboxStatesOnly && !appearanceMaterialsOnly) {
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state strong")?.textContent'),'暂无报销事项')
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state p")?.textContent'),'拖入报销材料可自动创建草稿，也可点击「新建事项」。')
@@ -722,6 +722,7 @@ async function capture() {
     return
   }
   await go('board','document.querySelector(".inline-original img")?.naturalWidth && document.querySelector(".inline-original iframe")')
+  await click('.suggestions-toggle')
   await wait('document.querySelector(".bundle-card .bundle-compare")')
   assert.equal(await evaluate('document.querySelector(".bundle-heading h3").textContent'),'同笔交易归集')
   const compare='.bundle-card .bundle-compare'
@@ -871,19 +872,19 @@ async function capture() {
   await wait("document.querySelector('dialog .original-lightbox iframe')?.src.endsWith('&view=FitH')")
   await click('dialog button[aria-label="关闭"]')
   assert.equal(await evaluate("document.querySelectorAll('.detail-main .page-heading .progress-control').length"),1)
-  async function exportDialog(message) {
-    await wait('document.querySelector("dialog[open] .modal-head h2")?.textContent==='+JSON.stringify(message.includes('已保存')?'报销包已保存':'已发起下载'))
+  async function exportDialog() {
+    await wait('document.querySelector("dialog[open] .modal-head h2")?.textContent==="标记为已提交？"')
     const copy=await evaluate('document.querySelector("dialog .form-body").textContent')
-    assert.ok(copy.includes(message) && copy.includes('1 笔未提交事项'),copy)
+    assert.ok(copy.includes('1 笔未提交事项') && !copy.includes('打开所在目录'),copy)
     assert.equal(await evaluate('document.activeElement.textContent'),'暂不标记')
   }
   async function submitExport() {
     assert.equal((await localApi('/expenses/'+expense.id)).progress,'unsubmitted')
     await clickText('dialog .modal-foot button','标记为已提交')
-    await wait("!document.querySelector('dialog[open]') && document.querySelector('.detail-summary .badge')?.textContent==='已提交' && document.querySelector('.toast')?.textContent.includes('1 笔事项标记为已提交')")
+    await wait("!document.querySelector('dialog[open]') && document.querySelector('.detail-summary .badge')?.textContent==='已提交' && document.querySelector('.toast')?.textContent.includes('已标记 1 笔为已提交')")
   }
   await click('.detail-main .page-heading .btn.primary')
-  await exportDialog('已开始下载报销材料')
+  await exportDialog()
   await submitExport()
   await wait('!document.querySelector(".toast")')
   await go('board','document.querySelector(".board-list .list-tools")')
@@ -1229,19 +1230,19 @@ async function capture() {
   assert.equal(await evaluate("!!document.querySelector('dialog[open],.toast .reveal')"),false)
   await evaluate("window.qaSaveFailure=false;window.qaSavePath='示例导出目录/报销材料.zip'")
   await click(save)
-  await exportDialog('报销材料已保存')
-  await clickText('dialog .modal-foot button','打开所在目录')
-  assert.equal(await evaluate('window.qaRevealed'),await evaluate('window.qaSavePath'))
+  await exportDialog()
   await submitExport()
+  await clickText('.toast button','打开所在目录')
+  assert.equal(await evaluate('window.qaRevealed'),await evaluate('window.qaSavePath'))
   // Exporting the submitted snapshot again only displays the timed save notification.
   await click(save)
-  await wait("document.querySelector('.toast')?.textContent.includes('报销材料已保存') && document.querySelector('.toast .reveal')")
+  await wait("document.querySelector('.toast')?.textContent.includes('报销包已保存') && document.querySelector('.toast .reveal')")
   assert.equal(await evaluate('!!document.querySelector("dialog[open]")'),false)
   await wait('!document.querySelector(".toast")')
   assert.equal((await localApi('/expenses/'+expense.id)).progress,'submitted')
   console.log('progress and orientation: browser download, desktop cancel/failure/save, frozen submission, undo, rotation and original/copy IPC verified')
   await go('board','document.querySelector(".board-list")')
-  await clickText(headingButtons,'到账核对')
+  await clickText('.metric.pending button','到账核对')
   await wait("document.querySelector('.payout-candidates')?.children.length===1")
   const actual='.payout-inputs input', scope='.payout-inputs select'
   await change(actual,'128.00')
@@ -1261,7 +1262,7 @@ async function capture() {
   await wait("!document.querySelector('dialog[open]') && document.querySelector('.toast')?.textContent.includes('已登记到账')")
   const settled=await localApi('/expenses/'+expense.id)
   assert.equal(settled.progress,'reimbursed')
-  await clickText(headingButtons,'到账核对')
+  await clickText('.metric.pending button','到账核对')
   await wait("document.querySelector('.payout-body')?.textContent.includes('没有已提交事项') && !!document.querySelector('.payout-candidates')")
   assert.equal(await evaluate("!!document.querySelector('[aria-label=\"会议资料装订的匹配约束\"]')"),false)
   await click('dialog .modal-head button')
@@ -1343,7 +1344,7 @@ async function capture() {
   }}
   socket.addEventListener('message',watchExport)
   await choose('导出')
-  await exportDialog('报销材料已保存')
+  await exportDialog()
   socket.removeEventListener('message',watchExport)
   assert.deepEqual(exports,[['POST',[{id:folder.id,expected_progress:exportedFolder.progress,
     expected_state_version:exportedFolder.state_version,expected_amount_version:exportedFolder.amount_version}]]])
@@ -1388,12 +1389,14 @@ async function capture() {
   const {root:uploadDoc}=await cdp('DOM.getDocument')
   const {nodeId:uploadInput}=await cdp('DOM.querySelector',{nodeId:uploadDoc.nodeId,selector:'.import-section input[type=file]'})
   await cdp('DOM.setFileInputFiles',{nodeId:uploadInput,files:[join(scratch,'装订发票.pdf')]})
-  await wait("document.querySelector('.results .bundle-group') && document.querySelector('.batch-bundles')?.textContent.includes('待确认归集建议')")
+  await wait("document.querySelector('.batch-bundles')?.textContent.includes('待确认归集建议')")
+  await click('.suggestions-toggle[aria-expanded=false]')
+  await wait("document.querySelector('.suggestions-section .bundle-group') && document.querySelector('.batch-bundles')?.textContent.includes('待确认归集建议')")
   assert.ok(await evaluate(`(()=>{const r=document.querySelector('.batch-bundles').getBoundingClientRect();
     return r.top>=0 && r.bottom<=innerHeight && r.bottom<=document.querySelector('.results .material-row').getBoundingClientRect().top})()`))
   await shot('import-batch-suggestions.png',1240,800)
-  await clickText('.results .bundle-card button','不是同一组')
-  await wait("!document.querySelector('.results .bundle-group')")
+  await clickText('.suggestions-section .bundle-card button','不是同一组')
+  await wait("!document.querySelector('.suggestions-section .bundle-group')")
   await clickText('.results button','收起结果')
   const textCard='section[aria-labelledby=text-model-title]'
   await go('settings?tab=models','document.querySelector("#text-model-title")')
@@ -1405,7 +1408,8 @@ async function capture() {
   await wait("document.querySelector('[aria-labelledby=text-model-title] .setting-feedback.success')")
   await clickText(textCard+' button','收起连接配置')
   await shot('settings-bundle-assist.png',1240,800)
-  await go('board','document.querySelector(".bundle-analyze button")')
+  await go('board','document.querySelector(".suggestions-toggle")')
+  await click('.suggestions-toggle')
   await click('.bundle-analyze button')
   await wait("document.querySelector('.bundle-source')?.textContent==='大模型辅助建议'")
   assert.match(await evaluate('document.querySelector(".bundle-proof").textContent'),/69\.90.*70\.00.*0\.10/)

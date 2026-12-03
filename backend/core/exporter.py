@@ -228,7 +228,7 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
                         statements.add(f.copy.sha256)
                 elif f.copy:
                     annotated = _verified(read_copy(f.copy.sha256), f.copy.sha256, "行程单副本")
-                    copy = _take_name(prefix + role, description, review + "（事由副本）", ".pdf", names, 96)
+                    copy = _take_name(prefix + role, description, review + "（含出行事由）", ".pdf", names, 96)
                     archive.writestr(folder + "/" + copy, annotated)
         label = f"已核定小计（{pending} 笔待核对）" if 0 < pending < len(items) else "申报合计"
         _row(expenses, [label, "待核对" if pending and pending == len(items) else Decimal(yuan(claim_total))])

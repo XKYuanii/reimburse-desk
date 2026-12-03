@@ -207,7 +207,7 @@ def test_standalone_switch_image_preview_export_and_restore(api, pdf, xml, tmp_p
             original, = [n for n in z.namelist() if n.rsplit("/", 1)[0] == folder and "（原件）" in n]
             pairs[z.read(original)] = z.read(name)
         assert pairs == {raw: data, source_pdf: pdf_statement}
-        assert not any("（事由副本）" in n for n in z.namelist())
+        assert not any("（含出行事由）" in n for n in z.namelist())
     restored = tmp_path / "restored"
     restore_backup(create_backup(tmp_path / "data", tmp_path / "sample.zip"), restored)
     with Database(restored / "reimburse.sqlite3").transaction() as conn:

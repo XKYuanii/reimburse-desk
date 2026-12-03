@@ -41,6 +41,13 @@ def test_expense_originals_in_one_page(tmp_path, view, pdf):
              view=view, window_size="1024,660")
 
 
+@pytest.mark.parametrize(("view", "size"), [("board-header-d", "1024,660"), ("bundle-compare", "1240,800"),
+                                          ("export-saved-toast", "1240,800")])
+def test_board_actions_and_bundle_review(tmp_path, view, size):
+    run_page(tmp_path, "expense-originals.test.ts", view + "-passed", view=view,
+             window_size=size, snapshot=tmp_path / (view + ".png"))
+
+
 def test_item_preview_defers_only_generated_names():
     from backend.core.exporter import ExportItem, project_expense
     from backend.core.models import ExpenseItem

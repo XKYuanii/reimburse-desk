@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { errorText, money, mutate, roleNames, type BundleSuggestion, type SourceFile, type Transaction } from '../api'
-import { Icon, OriginalPreview } from '../ui'
+import { CompareOriginals, Icon, OriginalPreview } from '../ui'
 
 type EvidenceFiles = { files: SourceFile[]; refresh: () => Promise<void> }
 function Originals({ files, refresh }: EvidenceFiles) {
@@ -37,8 +37,8 @@ function GroupEvidence({card, files, refresh}: {
           {!trip && <Originals files={payments} refresh={refresh}/>}</td>
           {card.kind==='trip' && <td>{money(row?.amount_cents ?? null)}</td>}<td>{money(t.paid_cents)}</td></tr>
       })}</tbody></table>
-    {trip ? <details className="trip-materials" key={card.id}><summary>材料明细</summary>
-      <Originals files={files.filter(f => hashes.has(f.sha256))} refresh={refresh}/></details> :
+    {trip ? <div className="trip-materials"><h4>材料明细</h4>
+      <Originals files={files.filter(f => hashes.has(f.sha256))} refresh={refresh}/></div> :
       <Originals files={supporting} refresh={refresh}/>}
   </div>
 }
@@ -79,6 +79,13 @@ export function BundleSuggestions({ cards, files, refresh, notify, selectedId, o
   if (!card) return null
   const grouped = card.kind === 'trip' || card.kind === 'multi_order' || card.kind === 'multi_invoice'
   const members = suggestionMembers(card)
+  const byHash = new Map(files.map(f=>[f.sha256,f]))
+  const hashes = [...new Set(members.flatMap(tx=>tx.source_hashes))]
+  const originals = hashes.flatMap(hash=>byHash.get(hash) ?? [])
+  const primary = (card.kind === 'trip' && originals.find(f=>f.role === 'itinerary'))
+    || originals.find(f=>f.role === 'invoice') || originals.find(f=>f.role === 'detail') || originals[0]
+  const others = originals.filter(f=>f!==primary)
+  const secondary = others.find(f=>f.role === 'payment') ?? others[0]
   const title = {trip:'行程逐行对账',multi_order:'一票多单合报',multi_invoice:'一票多单合报',bind:'同笔交易归集',combine:'多笔交易合报'}[card.kind]
   async function decide(accept: boolean) {
     setBusy(true); setError('')
@@ -104,6 +111,7 @@ export function BundleSuggestions({ cards, files, refresh, notify, selectedId, o
       <small>{card.evidence.join(' · ')}</small>{card.missing.length > 0 && <small>{card.missing.join(' · ')}</small>}</div>
     <div className="bundle-foot"><small>确认归集涉及 {card.payment_count ?? members.filter(t=>t.roles.includes('payment')).length} 笔支付、{new Set(members.map(t=>t.expense_id)).size} 个事项</small>
       {error && <span role="alert" className="error">{error}</span>}<div className="actions">
+      <CompareOriginals key={JSON.stringify([card.id,...originals.map(f=>f.sha256)])} files={originals} primary={primary} secondary={secondary}/>
       <button className="btn secondary" disabled={busy} onClick={()=>void decide(false)}>不是同一组</button>
       <button className="btn primary" disabled={busy} onClick={()=>void decide(true)}>确认归集</button></div></div>
   </section>
