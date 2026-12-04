@@ -88,15 +88,29 @@ def test_transaction_names_roles_and_annotated_itinerary(shared_itinerary):
         assert "第01笔－支付记录－德力西精密扳手（待核对）.png" in paths
         assert "第02笔－发票－金属弹簧.xml" in paths and "第02笔－其他材料01－金属弹簧.png" in paths
         trip, = [p for p in paths if "行程单" in p]
-        prefix = ("本事项共用" if shared_itinerary else "第01笔") + "－行程单－"
-        assert trip.startswith(prefix) and trip.endswith("（含出行事由）.pdf")
-        assert 95 <= len(trip.encode("utf-16-le")) // 2 <= 96
+        assert trip == ("本事项共用－行程单" if shared_itinerary else "第01笔－行程单－德力西精密扳手") + "（含出行事由）.pdf"
+        assert all("现场验收" not in name for name in paths)
         assert content_hash(z.read(folder + trip)) == files[2].copy.sha256
         assert len(paths) == len(files)
         ws = load_workbook(BytesIO(z.read("报销清单.xlsx"))).active
         assert list(ws.values)[1:] == [("实验耗材（合报2笔）\n德力西精密扳手\n金属弹簧", 0), ("申报合计", 0)]
         assert ws["A2"].alignment.wrap_text
         assert all(not re.search("[A-Za-z]", value) for row in ws.values for value in row if isinstance(value, str))
+
+
+def test_long_transaction_title_truncates_at_utf16_limit_with_reason_marker():
+    data = b"original"
+    digest = content_hash(data)
+    src = SourceFile(sha256=digest, format="pdf", original_name="行程.pdf", role="itinerary",
+                     item_title="网约车行程𠀀" * 40)
+    item = ExpenseItem(id="long", title="现场出差", reason="参加验收", claim_amount_cents=0)
+    link = ExpenseAttachment(expense_id=item.id, sha256=digest)
+    entry = ExportItem(item, [ExportFile(src, link, Copy(content_hash(b"copy"), "overlay"))])
+    with ZipFile(BytesIO(export_zip([entry], lambda _: data, lambda _: b"copy"))) as archive:
+        name, = [p.rsplit("/", 1)[-1] for p in archive.namelist() if p.endswith(".pdf")]
+        assert name.startswith("行程单－网约车行程") and name.endswith("（含出行事由）.pdf")
+        assert "参加验收" not in name
+        assert 95 <= len(name.encode("utf-16-le")) // 2 <= 96
 
 
 def test_legacy_mixed_itineraries_require_separate_folders_with_their_own_statement(pdf):

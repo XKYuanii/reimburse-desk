@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { ProgressBadge } from './ExpenseMenu'
 import { confirmedClaim, displayClaim, money, roleNames, type Expense, type Role, type SourceFile } from '../api'
 import { needsProductName, ProductNameAction, type ProductNameJobs } from '../materials'
-import { Icon, OriginalPreview, WorkspaceEmpty } from '../ui'
+import { CompareOriginals, Icon, OriginalPreview, WorkspaceEmpty } from '../ui'
 import { ReasonPreviewButton } from '../ItineraryEditor'
 import { expenseOriginals, firstOriginals, type LinkedOriginal } from '../expenseOriginals'
 
@@ -61,7 +61,8 @@ export function ReviewPane({ item, items, detail, files, edit, editReason, manag
   const originals = item ? expenseOriginals(item, files) : []
   const linked = originals.flatMap(({file}) => file ? [file] : [])
   return <aside className="review-pane card" id="expense-originals" aria-label="对比原件" tabIndex={-1}><div className="review-bar">
-    <div className="heading-icon"><Icon name="panel" size={17}/><h2>对比原件 <small>· {originals.length} 份</small></h2></div></div>
+    <div className="heading-icon"><Icon name="panel" size={17}/><h2>对比原件 <small>· {originals.length} 份</small></h2></div>
+    {item && linked.length>1 && <CompareOriginals key={item.id} files={linked} label="同时核对" className="text-button"/>}</div>
     {item ? <div className="review-body">{!detail && <div className="review-heading"><ProgressBadge item={item} /><h3>{item.title}</h3><div className="review-amount"><span>申报金额</span><strong className="amount">{money(displayClaim(item))}</strong></div></div>}
       <EvidenceGroups detail={detail} key={item.id} item={item} originals={originals} refresh={refresh} editReason={editReason}
         pick={role => setPicker({id: item.id, role})}/>

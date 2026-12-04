@@ -48,6 +48,15 @@ def test_board_actions_and_bundle_review(tmp_path, view, size):
              window_size=size, snapshot=tmp_path / (view + ".png"))
 
 
+@pytest.mark.parametrize(("view", "size"), [("compare-multi", "1024,660"), ("board-page-scroll", "1024,660"),
+                                          ("page-scroll-wide", "1240,800")])
+def test_multi_compare_and_page_scroll(tmp_path, view, size, pdf):
+    (tmp_path / "page").mkdir()
+    (tmp_path / "page/payment.pdf").write_bytes(pdf(["会议资料印制", "尾款 12.00"]))
+    run_page(tmp_path, "expense-originals.test.ts", view + "-passed", view=view, window_size=size,
+             snapshot=tmp_path / (view + ".png"))
+
+
 def test_item_preview_defers_only_generated_names():
     from backend.core.exporter import ExportItem, project_expense
     from backend.core.models import ExpenseItem

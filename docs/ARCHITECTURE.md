@@ -11,7 +11,7 @@
 | [icons.rs](../src-tauri/src/icons.rs)、[files.rs](../src-tauri/src/files.rs) | 原生图标与 DPI 适配、文件选择、拖放和导出授权 |
 | [frontend/src/main.tsx](../frontend/src/main.tsx)、[desktop/bridge.ts](../frontend/src/desktop/bridge.ts) | 页面路由、输入事件与桌面桥接 |
 | [Inbox.tsx](../frontend/src/Inbox.tsx)、[CaptureView.tsx](../frontend/src/CaptureView.tsx) | 桌面收件状态与手机发送、配对 |
-| [useWorkspaceLayout.ts](../frontend/src/useWorkspaceLayout.ts)、[ui.tsx](../frontend/src/ui.tsx) | 工作区高度与滚动模式、共用界面组件及空态 |
+| [desktop.css](../frontend/src/components/desktop.css)、[ui.tsx](../frontend/src/ui.tsx) | 工作区滚动布局、共用界面组件及空态 |
 | [frontend/src/theme](../frontend/src/theme)、[backend/infra/themes.py](../backend/infra/themes.py) | 主题色值、工作区外观、背景和图标资产 |
 | [backend/core](../backend/core)、[backend/infra](../backend/infra)、[backend/api](../backend/api) | 解析与归集、SQLite 与文件存储、识别任务及 API 访问控制 |
 | [desktop](../desktop)、[shortcuts](../shortcuts) | Windows 路径与旧版桌面入口、iPhone 快捷指令配置 |

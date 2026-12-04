@@ -37,6 +37,18 @@ try {
     done = (await command('Runtime.evaluate',{expression:'document.documentElement?.dataset.fixtureResult'})).result.value
   }
   if (snapshot && done.endsWith('-passed')) {
+    const view=new URL(url).searchParams.get('view')
+    if (view==='board-page-scroll') {
+      await command('Runtime.evaluate',{awaitPromise:true,expression:`(async()=>{
+        const page=document.querySelector('.workspace')
+        page.scrollTop=(page.scrollHeight-page.clientHeight)/2
+        await new Promise(requestAnimationFrame)
+      })()`})
+    }
+    if (view==='compare-multi') {
+      // Chrome paints embedded PDFs in a separate compositor after the iframe is attached.
+      await delay(1000)
+    }
     const {data} = await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false})
     await writeFile(snapshot,Buffer.from(data,'base64'))
   }

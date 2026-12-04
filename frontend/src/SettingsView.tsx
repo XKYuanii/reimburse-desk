@@ -587,6 +587,21 @@ export function SettingsView({section, modelFocus, notify}: {section:string|null
     }).catch(e => { if (!abort.signal.aborted) setError(describe(e)) })
     return () => abort.abort()
   }, [revision])
+  const modelGrid = useRef<HTMLDivElement>(null)
+  useLayoutEffect(()=>{
+    const grid=modelGrid.current
+    if (!grid) return
+    // Remember the shared resting height. A disclosure changes only its own card.
+    const measure=()=>{
+      if (grid.querySelector('.disclosure[aria-expanded=true]')) return
+      const card=grid.querySelector('.model-card')
+      if (card) grid.style.setProperty('--closed-model-height', card.getBoundingClientRect().height+'px')
+    }
+    measure()
+    const observer=new ResizeObserver(measure)
+    for (const card of grid.children) observer.observe(card)
+    return ()=>observer.disconnect()
+  },[tab,!!data])
   let content: ReactNode
   if (restricted) {
     content = <section className="card local-only"><span className="local-seal"><Icon name="lock" size={27} /></span>
@@ -600,7 +615,7 @@ export function SettingsView({section, modelFocus, notify}: {section:string|null
       {tab==='appearance' && <ThemeSettings/>}
       {tab==='network' && <><DesktopCard saved={data.desktop} storage={data.storage} describe={describe}
         onSaved={desktop => updatePreferences({ desktop })}/><DeviceManager notify={notify}/></>}
-      {tab==='models' && <div className="settings-grid"><ModelCard saved={data.llm} describe={describe} focused={modelFocus==='vision'}
+      {tab==='models' && <div ref={modelGrid} className="settings-grid"><ModelCard saved={data.llm} describe={describe} focused={modelFocus==='vision'}
         onSaved={llm => updatePreferences({ llm })}/><TextModelCard saved={data.text_llm} describe={describe} focused={modelFocus==='text'}
         onSaved={text_llm => updatePreferences({ text_llm })} onUsage={updateTextUsage}/></div>}
       {tab==='backup' && <BackupCard storage={data.storage} describe={describe} notify={notify}/>}

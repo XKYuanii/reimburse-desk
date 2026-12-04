@@ -81,7 +81,7 @@ export function ItineraryEditor({ item, trips, items, close, saved }: {
           onChange={() => setMode('overlay')} />写入行程单</label>
         <label className="check-row"><input type="radio" name="reason-mode" checked={mode === 'standalone'}
           onChange={() => setMode('standalone')} />生成独立说明 PDF</label>
-        <small aria-live="polite">{mode === 'standalone' ? '导出原件并附出行事由说明。' : '导出一份含出行事由的行程单 PDF。'}</small>
+        <small aria-live="polite">{mode === 'standalone' ? '导出原件并附出行事由说明。' : '事由写入行程单 PDF，文件名沿用交易名称。'}</small>
       </fieldset> : <small>关联行程单后可生成事由文件。</small>}
       {preview && <div><ReasonPreviewButton link={preview} /></div>}
       {error && <p className="error" role="alert">{error}</p>}

@@ -372,21 +372,20 @@ async function capture() {
     assert.ok(names.length && !names.some(n=>/simsun|宋体/i.test(n)),selector+' '+names)
     console.log(selector+'  '+names.join(' / '))
   }
-  async function sidebarEdge(panel) {
-    const {bottom,engineBottom,size,inset,left,right,mode}=await evaluate(`(() => {
-      const workspace=document.querySelector('.workspace')
-      const style=getComputedStyle(workspace.querySelector('main'))
-      const bottom=document.querySelector('${panel}').getBoundingClientRect().bottom
-      return {bottom,engineBottom:document.querySelector('.engine-card').getBoundingClientRect().bottom,
-        size:innerWidth+'x'+innerHeight,inset:innerHeight-bottom,left:parseFloat(style.paddingLeft),
-        right:parseFloat(style.paddingRight),mode:workspace.dataset.layout}
+  async function pageEdges(panel) {
+    const geometry=await evaluate(`(() => {
+      const workspace=document.querySelector('.workspace'), main=workspace.querySelector('main')
+      const style=getComputedStyle(main), box=document.querySelector('${panel}')
+      const last=main.lastElementChild.getBoundingClientRect().bottom
+      return {engine:document.querySelector('.engine-card').getBoundingClientRect().bottom,
+        inner:box.scrollHeight-box.clientHeight, left:style.paddingLeft, right:style.paddingRight,
+        extra:workspace.scrollHeight-Math.max(workspace.clientHeight,last-workspace.getBoundingClientRect().top+
+          workspace.scrollTop+parseFloat(style.paddingBottom))}
     })()`)
-    assert.equal(mode,'fit',panel)
-    assert.equal(bottom,engineBottom,panel+' bottom')
-    assert.equal(left,right,panel+' horizontal padding')
-    assert.ok(Math.abs(inset-left)<=0.5,panel+' bottom inset '+inset+' vs padding '+left)
-    console.log(`${size} ${panel} fit / sidebar bottom delta=0px; bottom=${bottom}px, inset=${inset}px, main padding=${left}px`)
-    return bottom
+    assert.ok(geometry.inner<=1,panel+' 内部无滚动条')
+    assert.equal(geometry.left,geometry.right,panel+' 横向内距')
+    assert.ok(Math.abs(geometry.extra)<=1,panel+' 页面底部空白')
+    return geometry.engine
   }
   async function clearMaterialFilter() {
     await change('[aria-label="搜索材料"]','无匹配材料')
@@ -563,7 +562,7 @@ async function capture() {
   }
   async function inboxOff() {
     await go('inbox','document.querySelector(".inbox-status a")?.textContent==="前往开启"')
-    await sidebarEdge('.inbox-panel')
+    await pageEdges('.inbox-panel')
     assert.equal(await evaluate('document.querySelector(".inbox-panel .empty-state strong")?.textContent'),'暂无手机来件')
     assert.equal(await inboxEmptyText(),beforePairing)
     assert.equal(await evaluate('getComputedStyle(document.querySelector(".inbox-panel>.section-head")).borderBottomWidth'),'1px')
@@ -629,40 +628,17 @@ async function capture() {
     await shot('settings-about.png',1240,800)
   }
   const boardCards='.workbench>.board-list,.workbench>.review-pane'
-  async function boardSpace(label,expectedMode) {
-    const {mode,overhead,available}=await evaluate(`(() => {
-      const workspace=document.querySelector('.workspace')
-      const panel=document.querySelector('.workbench')
-      const top=panel.getBoundingClientRect().top+workspace.scrollTop
-      const overhead=top+parseFloat(getComputedStyle(panel.parentElement).paddingBottom)
-      return {mode:workspace.dataset.layout,overhead,available:innerHeight-overhead}
-    })()`)
-    console.log(`${label}  available=${available.toFixed(3)}px, mode=${mode}`)
-    assert.equal(mode,expectedMode,label)
-    return overhead
-  }
   async function longBoardLayout() {
     await seedLongList()
     await go('board','document.querySelectorAll(".board-rows tbody tr").length===29')
-    await wait('document.querySelector(".workspace").dataset.layout==="fit"')
-    await equalEdges('board long list',boardCards)
-    assert.ok(await evaluate('document.querySelector(".board-rows").scrollHeight>document.querySelector(".board-rows").clientHeight'))
-    await viewport(1024,768)
-    await equalEdges('board at 1024px',boardCards)
-    await viewport(960,640)
-    await wait('document.querySelector(".workspace").dataset.layout==="flow" && !document.querySelector(".workbench .review-pane")')
-    const [scrollHeight,clientHeight]=await evaluate('((w)=>[w.scrollHeight,w.clientHeight])(document.querySelector(".workspace"))')
-    assert.ok(scrollHeight>clientHeight)
-    console.log(`960x640 workspace scrollHeight=${scrollHeight}px, clientHeight=${clientHeight}px`)
-    if (!layoutOnly) await shot('board-960.png',960,640)
-    const overhead=await boardSpace('960x640 board','flow')
-    await evaluate(`window.layoutChanges=[];new MutationObserver(rows=>layoutChanges.push(...rows.map(r=>r.oldValue))).observe(document.querySelector('.workspace'),{attributes:true,attributeOldValue:true,attributeFilter:['data-layout']})`)
-    for(const [available,mode] of [[380,'flow'],[401,'fit'],[380,'fit'],[359,'flow']]){
-      await viewport(960,Math.round(overhead+available))
-      await boardSpace('960px board target '+available,mode)
+    for (const [width,height] of [[1240,800],[1024,768],[960,640],[960,720],[960,820]]) {
+      await viewport(width,height)
+      await pageEdges('.board-rows')
+      assert.ok(await evaluate('document.querySelector(".workspace").scrollHeight>document.querySelector(".workspace").clientHeight'))
+      if(width>=1024) await equalEdges('board at '+width,boardCards)
+      else assert.equal(await evaluate('!!document.querySelector(".workbench .review-pane")'),false)
+      if(width===960 && height===640 && !layoutOnly) await shot('board-960.png',960,640)
     }
-    assert.deepEqual(await evaluate('layoutChanges'),['flow','fit'])
-    console.log('layout hysteresis: 380 flow / 401 fit / 380 fit / 359 flow; 2 transitions')
   }
   await viewport(1240,800)
   await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'light'}]})
@@ -675,14 +651,14 @@ async function capture() {
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state strong")?.textContent'),'暂无报销事项')
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state p")?.textContent'),'拖入报销材料可自动创建草稿，也可点击「新建事项」。')
     assert.equal(await evaluate('document.querySelectorAll(".board-list :is(table,.table-foot,.list-tools,.export),.workspace-path").length'),0)
-    await sidebarEdge('.board-list')
+    await pageEdges('.board-list')
     await equalEdges('board empty',boardCards)
     if (!layoutOnly) await shot('board-empty.png',1240,800)
     await go('materials','document.querySelector(".library-empty strong")?.textContent==="暂无材料"')
     assert.equal(await evaluate('document.querySelector(".library-empty p")?.textContent'),'拖入或选择 PDF、OFD、XML 或图片后，可在这里查看原件。')
     assert.ok(await evaluate('document.querySelector(".library-empty").getBoundingClientRect().height>=180'))
     await toolbar(34)
-    const fitBottom=await sidebarEdge('.library')
+    const fitBottom=await pageEdges('.library')
     await shot('materials-empty.png',1240,800)
     if (layoutOnly) {
       await about()
@@ -742,17 +718,16 @@ async function capture() {
     await click('dialog .modal-head button')
   }
   await afterLayout()
-  await boardSpace('1240x800 expanded suggestion','flow')
+  await pageEdges('.board-rows')
   await equalEdges('board expanded suggestion',boardCards)
   if (!layoutOnly) await shot('board-suggestion.png',1240,800)
   while(await evaluate('!!document.querySelector(".bundle-card")')) {
     await clickText('.bundle-card button','不是同一组')
     await wait('!document.querySelector(".bundle-card button:disabled.btn")')
   }
-  await wait('document.querySelector(".workspace").dataset.layout==="fit"')
   await afterLayout()
-  await boardSpace('1240x800 processed suggestions','fit')
-  await sidebarEdge('.board-list')
+  await pageEdges('.board-rows')
+  await pageEdges('.board-list')
   await equalEdges('board populated',boardCards)
   if (!layoutOnly) {
     await shot('warm-craft-light.png',1240,800)
@@ -805,7 +780,7 @@ async function capture() {
   await viewport(1024,768)
   await checkSlots();await boardToolbar();await invoiceFrame()
   await evaluate('document.querySelector(".review-body").scrollTop=0')
-  await sidebarEdge('.board-list')
+  await pageEdges('.board-list')
   await equalEdges('1024x768 board populated',boardCards)
   await shot('board-1024.png',1024,768)
   await viewport(1240,800)
@@ -829,13 +804,13 @@ async function capture() {
   await change('[aria-label="搜索事项"]','')
   if (layoutOnly) {
     await go('materials',allLibraryRows)
-    await sidebarEdge('.library')
+    await pageEdges('.library')
     await viewport(1240,800)
     await longBoardLayout()
     await viewport(1240,800)
     await inboxOff()
     await viewport(1024,768)
-    await sidebarEdge('.inbox-panel')
+    await pageEdges('.inbox-panel')
     return
   }
   await clickText(headingButtons,'导出报销包')

@@ -328,6 +328,7 @@ def test_cross_platform_batch_annotation(api, pdf, xml):
         trips = [n for n in archive.namelist() if n.endswith("（含出行事由）.pdf")]
         assert len({n.split("/")[0] for n in trips}) == len(trips) == 2
         for name in trips:
+            assert "合成业务出行" not in name.rsplit("/", 1)[-1]
             folder = name.split("/")[0] + "/"
             other_files = [n for n in archive.namelist() if n.startswith(folder) and n not in (folder, name)]
             copy_hash = sha256(archive.read(name)).hexdigest()

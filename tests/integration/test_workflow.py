@@ -150,6 +150,7 @@ def test_full_reimbursement_package(api, pdf, xml, ofd, number):
         with ZipFile(BytesIO(api.request("GET", "/api/export?item_id=" + ready["id"]).data)) as single:
             documents = [p for p in single.namelist() if not p.endswith("/") and p != "报销清单.xlsx"]
             annotated, = [p for p in documents if p.endswith("（含出行事由）.pdf")]
+            assert reason not in annotated.rsplit("/", 1)[-1]
             assert single.read(annotated) == preview.data
             assert Counter(content_hash(single.read(p)) for p in documents) == Counter(
                 copy["sha256"] if a["sha256"] == digest else a["sha256"] for a in ready["attachments"])

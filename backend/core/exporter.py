@@ -195,9 +195,7 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
                 if src.role == "other" or (src.role == "itinerary" and counts[n, role] > 1):
                     role += f"{counts[n, role]:02d}"
                 brief = "" if shared else transaction_names[n-1]
-                if src.role == "itinerary":
-                    brief = _chinese(item.reason) or brief
-                if not brief and len(transaction_names) == 1 and (item.title_locked or not item.auto_created):
+                if not (shared and src.role == "itinerary") and not brief and len(transaction_names) == 1 and (item.title_locked or not item.auto_created):
                     brief = _chinese(item.title)
                 description = "－" + _clean(brief) if brief else ""
                 review = "（待核对）" if src.role_review_required or (src.role == "invoice" and not src.invoice) else ""

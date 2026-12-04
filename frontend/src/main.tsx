@@ -6,7 +6,6 @@ import { ExpenseMenus } from './components/ExpenseMenu'
 import { expenseSnapshot, mutate, type SyncState, ApiError, authorizeLink, redeemCode, currentSessionGuard, invalidateWorkspaceSession, workspaceScope, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, phoneDestination, readRoute, staleWorkspaceMessage, storeToken, workspaceCredential, type BundleSuggestion, type Expense, type SourceFile } from './api'
 import { SubmitExport, type SavedExport } from './components/ExportDialogs'
 import { Inbox, type InboxReader } from './Inbox'
-import { useWorkspaceLayout } from './useWorkspaceLayout'
 import { Board } from './Board'
 import { mergeSuggestions } from './components/BundleSuggestions'
 import type { BundleAssistState } from './api'
@@ -380,7 +379,6 @@ function App() {
   const phone = phoneDestination()
   const detail = route.startsWith('expense/')
   const board = !settings && !library && !capture && !inbox && !detail
-  const workspace = useWorkspaceLayout(loaded && (board || library || inbox), route)
   const item = detail ? items.find(i=>i.id===route.slice(8)) :
     board ? items.find(i=>i.id===focus) : undefined
   const page = settings?'设置与关于':library?'材料库':inbox?'手机收件':capture?'手机快传':detail?'报销事项详情':'工作台'
@@ -467,7 +465,7 @@ function App() {
     <TitleBar search={()=>setCommand(true)} notify={notify}/>
     <Sidebar route={route} items={items} count={files.length} connection={connection} network={network} notify={notify}/>
     {!capture && <nav className="mobile-nav" aria-label="手机导航"><a href="#board">工作台</a><a href="#materials">材料库</a><a href={'#'+phone.page}>{phone.name}</a><a href="#settings">设置</a></nav>}
-    <div className={board || library || inbox ? "workspace workspace-page" : "workspace"} ref={workspace}><SkinLayer slot="canvas"/><main>
+    <div className={board || library || inbox ? "workspace workspace-page" : "workspace"}><SkinLayer slot="canvas"/><main>
       {!detail && !settings && !(board && loaded) && <div className="page-heading"><div><h1>{page}</h1></div></div>}
       {appearance.error && !settings && <div className="error" role="alert">{appearance.error} <button className="text-button" onClick={appearance.retry}>重新读取外观</button></div>}
       {connection === 'offline' && !settings && <div className="error retry" role="alert">{loadError} <button className="text-button" onClick={() => void connect()}>重新加载</button></div>}

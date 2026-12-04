@@ -5,7 +5,7 @@ import { BundleSuggestions, suggestionMembers } from './components/BundleSuggest
 import type { BundleSuggestion } from './api'
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
 import { canPreview, progressNames, deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
-import { useFormProblem, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
+import { useFormProblem, CompareOriginals, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
 import { isDesktop, pickImportFiles, readSelectedFile } from './desktop/bridge'
 import { archiveSummary, droppedFiles, folderFiles, folderLimit, materialAccept, rarHint, uploadMaterial } from './materialFiles'
 
@@ -485,6 +485,7 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
       <ListCheck name={search.trim() ? '全选搜索结果' : '全选当前列表'} caption checked={allChecked}
         mixed={checked.length > 0 && !allChecked} disabled={!list.length}
         onChange={() => setSelected(new Set(allChecked ? [] : list.map(file => file.sha256)))} />
+      {checked.length>1 && <CompareOriginals files={checked} label="对比所选"/>}
       <button className="text-button danger" disabled={!checked.length || protectedCount > 0}
         aria-describedby={protectedCount ? protectionId : undefined} onClick={() => setPending(checked)}>删除选中{checked.length > 0 && '（' + checked.length + '）'}</button>
       {protectedCount > 0 && <small id={protectionId} role="status">所选材料中有 {protectedCount} 份被已封板事项引用，无法批量删除</small>}
@@ -502,7 +503,8 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
       <div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
       <div className="actions"><OriginalPreview file={file} refresh={refresh} locked={sealed.has(file.sha256)} label="查看原件"/><fieldset className="material-controls" disabled={sealed.has(file.sha256)}><RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
         {needsProductName(file) && <ProductNameAction file={file} locked={sealed.has(file.sha256)} jobs={titleJobs} />}
-        <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></fieldset></div>
+        {checked.length>1 && <CompareOriginals files={checked} label="对比所选"/>}
+      <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></fieldset></div>
     </div>})}
     {!list.length && (files.length > 0 ? <div className="library-empty empty-state"><Icon name="folder" size={28}/>
       <strong>没有匹配的材料</strong><button className="text-button" onClick={clearFilters}>清除筛选</button></div> :

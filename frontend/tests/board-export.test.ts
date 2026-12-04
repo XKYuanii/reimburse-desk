@@ -169,11 +169,14 @@ async function run() {
       check(materials.offsetHeight>0 && !region.querySelector('table .bundle-original'), '行程材料明细直接显示')
     }
     button('对比原件',region).click(); await wait()
-    const primary = dialog()?.querySelector<HTMLSelectElement>('[aria-label="选择主材料"]')
-    const partner = dialog()?.querySelector<HTMLSelectElement>('[aria-label="选择对比材料"]')
-    const preferred = {bind:files[4], trip:files[3], multi_order:files[2], multi_invoice:files[2], combine:files[2]}
-    check(primary?.value === preferred[card.kind].sha256 && partner?.value === files[0].sha256 &&
-      primary.options.length === card.members.length && partner.options.length===card.members.length-1, '建议范围与默认原件 '+card.kind)
+    const cells=dialog()!.querySelectorAll<HTMLElement>('.compare-cell')
+    const scope=[...dialog()!.querySelectorAll<HTMLInputElement>('.compare-choices input[value]')].map(input=>input.value)
+    const [payment, installment, invoice, itinerary, detail] = files
+    const expected = card.kind==='bind' ? [payment,detail] : [invoice,itinerary,payment,installment,detail]
+    check(expected.every((f,i)=>scope[i]===f.sha256) &&
+      expected.slice(0,4).every((f,i)=>cells[i]?.dataset.digest===f.sha256) &&
+      cells.length===Math.min(4,card.members.length) && scope.length===card.members.length &&
+      card.members.every(t=>scope.includes(t.source_hashes[0])), '建议范围与默认原件 '+card.kind)
     button('关闭',dialog()!).click(); await wait()
     const links = [...region.querySelectorAll<HTMLButtonElement>('button[aria-label="查看原件"]')]
     check(links.length===card.members.length,'建议原件数 '+card.kind)

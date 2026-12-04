@@ -537,8 +537,9 @@ body:has(dialog[open]) { overflow: hidden; }
 
 @container (min-width: 821px) {
   .settings-grid:not(:has(.disclosure[aria-expanded=true])) > .model-card { align-self: stretch; }
-  .settings-grid:not(:has(.disclosure[aria-expanded=true])) .model-card :is(form, .settings-fields) { flex: 1; }
-  .settings-grid:not(:has(.disclosure[aria-expanded=true])) .disclosure { margin-top: auto; }
+  .settings-grid:has(.disclosure[aria-expanded=true]) .model-card:has(.disclosure[aria-expanded=false]) { min-height:var(--closed-model-height); }
+  .model-card:has(.disclosure[aria-expanded=false]) :is(form, .settings-fields) { flex: 1; }
+  .model-card .disclosure[aria-expanded=false] { margin-top: auto; }
 }
 @container (max-width: 820px) {
   .settings-grid { grid-template-columns: minmax(0, 1fr); }

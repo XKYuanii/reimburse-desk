@@ -60,6 +60,21 @@ const native = window as unknown as {isTauri:boolean; __TAURI_INTERNALS__:{invok
 const savedFile = '会议资料报销.zip'
 let revealed = ''
 
+const scrollView=view==='board-page-scroll' || view==='page-scroll-wide'
+if (scrollView) {
+  for (let n=0;n<26;n++) {
+    const f=file(20+n,'payment','采购支付记录 '+(n+1)+'.png')
+    files.push(f)
+    items.unshift(expense('purchase-'+n,'资料采购 '+(n+1),[f]))
+  }
+}
+if (view==='compare-multi') {
+  for (const f of files) { f.merchant='青禾图文制作中心'; f.event_date='2026-11-25' }
+  Object.assign(invoice,{invoice:{invoice_no:'261125000018',amount_cents:12800,issue_date:'2026-11-25'}})
+  Object.assign(payment,{paid_amount_cents:9000,order_no:'QH1125-018'})
+  Object.assign(installment,{paid_amount_cents:3800,order_no:'QH1125-018'})
+  Object.assign(deferred,{paid_amount_cents:1200,order_no:'QH1125-019'})
+}
 const reads: string[] = []
 const writes: string[] = []
 let revision = 1
@@ -80,7 +95,7 @@ function receipt(f: SourceFile) {
   line(invoicePage?'电子发票':f===trip?'送件行程单':'支付成功',66,30,accent)
   line('会议资料印制与装订',111,20)
   ctx.fillStyle=accent;ctx.fillRect(28,133,canvas.width-56,2)
-  line(f===installment?'¥ 38.00':designView && invoicePage?'¥ 128.00':'¥ 90.00',203,36,accent)
+  line(f===installment?'¥ 38.00':(designView || view==='compare-multi') && invoicePage?'¥ 128.00':'¥ 90.00',203,36,accent)
   line(invoicePage?'价税合计':'交易金额',240,16)
   line('2026 年 11 月 25 日',309,18)
   line('核对样本  ·  '+f.rotation_version,353,15)
@@ -90,6 +105,10 @@ const http = window.fetch.bind(window)
 window.fetch = async (input, init) => {
   const path = String(input).replace(/^.*\/api/,'')
   if (init?.method && init.method !== 'GET') writes.push(path)
+  if (path.startsWith('/settings?section=network')) return Response.json({desktop:{listen_lan:false}})
+  if (path==='/devices') return Response.json({devices:[],lan_ips:[]})
+  if (path.startsWith('/captures?origin=device')) return Response.json(files.map(f=>({capture_id:f.sha256,sha256:f.sha256,
+    original_name:f.original_name,received_at:'2026-11-25T09:00:00Z',job_status:'done'})))
   if (path==='/expenses') return Response.json(items)
   if (path==='/files') return Response.json(files)
   if (path==='/sync-state') return Response.json({revision,listen_lan:false,active_jobs:[]})
@@ -111,14 +130,16 @@ window.fetch = async (input, init) => {
   reads.push(path)
   if (path.endsWith('/orientation')) return Response.json({rotation:f.rotation,rotation_version:f.rotation_version,supports_rotation:true})
   if (path.endsWith('/original')) return new Response(f.format==='xml'?'<order>印刷服务</order>':'OFD')
-  if (f===deferred) return http('/payment.pdf', {signal:init?.signal})
+  if (f.format==='pdf') return http('/payment.pdf', {signal:init?.signal})
   return new Response(receipt(f), {headers:{'Content-Type':'image/png'}})
 }
 const pane = () => document.querySelector<HTMLElement>('.review-pane')!
 const cards = () => Array.from(pane().querySelectorAll<HTMLButtonElement>('.inline-original'))
 const toggle = () => pane().querySelector<HTMLButtonElement>('.evidence-toggle')
 const dialog = () => document.querySelector<HTMLDialogElement>('dialog[open]')!
-const partner = () => dialog().querySelector<HTMLSelectElement>('[aria-label="选择对比材料"]')!
+const cells=()=>[...dialog().querySelectorAll<HTMLElement>('.compare-cell')]
+const choice=(f:SourceFile)=>dialog().querySelector<HTMLInputElement>('input[value="'+f.sha256+'"]')!
+async function toggleFile(f:SourceFile) { choice(f).click(); await pause() }
 async function selectItem(id: string) {
   document.querySelector('.item-name a[href="#expense/'+id+'"]')!.closest('tr')!.querySelector<HTMLElement>('.claim')!.click()
   await until(()=>pane().querySelector('.review-heading h3')?.textContent===items.find(i=>i.id===id)!.title,'切换事项 '+id)
@@ -130,10 +151,11 @@ async function show(file: SourceFile) {
   await until(()=>dialog(),'打开原件')
   return trigger
 }
-async function pair(primary: SourceFile, expected: SourceFile) {
+async function pair(primary: SourceFile, left: SourceFile, right: SourceFile) {
   await show(primary)
   button('并排对比', dialog()).click()
-  await until(()=>partner()?.value===expected.sha256,'默认配对 '+primary.role)
+  await until(()=>cells().length===2 && cells()[0].dataset.digest===left.sha256 &&
+    cells()[1].dataset.digest===right.sha256,'默认配对 '+primary.role)
 }
 async function close() {
   button('关闭',dialog()).click()
@@ -164,7 +186,7 @@ async function panel() {
   installment.role='payment'; sync()
   await selectItem('six')
   check(cards().length===6 && !toggle() && !cards().some(c=>c.ariaLabel===invoice.original_name),'六份边界且无上个事项的发票')
-  await pair(payment,order); await close()
+  await pair(payment,payment,order); await close()
   await selectItem('archive')
   check(cards().length===1 && pane().textContent?.includes('申报前需核对实付') && pane().textContent?.includes('材料信息暂不可用'),
     '交通支付缺件和暂缺引用')
@@ -179,7 +201,7 @@ async function panel() {
 }
 
 async function comparison() {
-  await pair(trip,invoice); await close()
+  await pair(trip,invoice,trip); await close()
   for (const f of [order,other]) {
     await show(f)
     await until(()=>dialog().querySelector('a[download]')?.getAttribute('download')===f.original_name,'格式卡原件下载')
@@ -195,29 +217,30 @@ async function comparison() {
   button('向右旋转',modal).click(); await pause()
   check(modal.querySelector('img')?.style.transform==='rotate(90deg)','单件临时方向')
   button('并排对比',modal).click()
-  await until(()=>partner()?.value===invoice.sha256 && modal.querySelectorAll('img').length===2 &&
+  await until(()=>cells()[0]?.dataset.digest===invoice.sha256 && cells()[1]?.dataset.digest===payment.sha256 && modal.querySelectorAll('img').length===2 &&
     Array.from(modal.querySelectorAll('img')).every(img=>img.naturalWidth>0),'支付配发票')
   const sides = Array.from(modal.querySelectorAll<HTMLElement>('.original-comparison section'))
   const images = sides.map(side=>side.querySelector('img')!)
   check(dialog()===modal && document.querySelectorAll('dialog[open]').length===1 && !modal.querySelector('.role-controls,.preview-controls'),
     '同一灯箱只读')
-  check(images[0].naturalWidth===360 && images[1].naturalWidth===620 && images.every(img=>img.style.transform==='rotate(0deg)') &&
+  check(images[0].naturalWidth===620 && images[1].naturalWidth===360 && images.every(img=>img.style.transform==='rotate(0deg)') &&
     isRead(payment) && isRead(invoice), '左右文件与保存方向对应')
-  check(!sides[0].querySelector('small') && sides[1].textContent?.includes('关联事项受保护'),'次件被其他已封板事项引用')
-  check(partner().options.length===6 && !Array.from(partner().options).some(o=>o.value===payment.sha256 || o.value===missing.sha256),'仅能选择本事项其他材料')
-  const left = images[0].src
-  partner().value=order.sha256;partner().dispatchEvent(new Event('change',{bubbles:true}))
-  await until(()=>sides[1].querySelector('pre')?.textContent?.includes('印刷服务'),'替换次件为 XML')
-  check(sides[0].querySelector('img')?.src===left && !sides[1].textContent?.includes('受保护'),'替换次件隔离内容与保护')
+  check(sides[0].textContent?.includes('关联事项受保护') && !sides[1].querySelector('small'),'发票被其他已封板事项引用')
+  check(dialog().querySelectorAll('.compare-choices input[value]').length===7 && choice(payment).checked && !choice(missing),'仅能选择本事项其他材料')
+  const paymentUrl = images[1].src
+  await toggleFile(invoice); await toggleFile(order)
+  await until(()=>cells()[1]?.querySelector('pre')?.textContent?.includes('印刷服务'),'替换次件为 XML')
+  check(cells()[0].dataset.digest===payment.sha256 && cells()[0].querySelector('img')?.src===paymentUrl &&
+    !cells()[1].textContent?.includes('受保护'),'替换次件隔离内容与保护')
   modal.style.width='850px'
-  check(sides[0].getBoundingClientRect().bottom <= sides[1].getBoundingClientRect().top,'按弹窗宽度上下排列')
+  check(cells()[0].getBoundingClientRect().bottom <= cells()[1].getBoundingClientRect().top,'按弹窗宽度上下排列')
   modal.style.removeProperty('width')
-  check(sides[0].getBoundingClientRect().right <= sides[1].getBoundingClientRect().left,'宽弹窗左右排列')
+  check(cells()[0].getBoundingClientRect().right <= cells()[1].getBoundingClientRect().left,'宽弹窗左右排列')
   button('返回单件',modal).click(); await pause()
   check(dialog()===modal && modal.querySelector('img')?.style.transform==='rotate(90deg)','返回原件的临时方向')
   await close()
   check(document.activeElement===thumb && offsets.every(([node,top])=>node.scrollTop===top),'回原缩略卡和滚动位置')
-  await pair(invoice,payment)
+  await pair(invoice,invoice,payment)
   await until(()=>dialog().querySelectorAll('img').length===2 && Array.from(dialog().querySelectorAll('img')).every(img=>img.naturalWidth>0),'发票配支付')
   const sections = dialog().querySelectorAll('section')
   check(sections[0].textContent?.includes('受保护') && !sections[1].textContent?.includes('受保护') &&
@@ -252,18 +275,18 @@ async function bundleCompare() {
   check(!writes.length && document.querySelector('.bundle-analyze button'), '查看建议未发起大模型分析')
   const open = async () => {
     button('对比原件').click()
-    await until(()=>dialog()?.querySelectorAll('img').length===2 && [...dialog().querySelectorAll('img')].every(i=>i.naturalWidth), '并排读取两份原件')
+    await until(()=>dialog()?.querySelectorAll('img').length===3 && [...dialog().querySelectorAll('img')].every(i=>i.naturalWidth), '并排读取两份原件')
   }
   await open()
   const sections = dialog().querySelectorAll('section')
   check(sections[0].querySelector('img')?.alt===invoice.original_name && sections[0].textContent?.includes('受保护') &&
     sections[1].querySelector('img')?.alt===payment.original_name && !sections[1].textContent?.includes('受保护') &&
-    partner().options.length===2 && !dialog().querySelector('.preview-controls,.role-controls'), '按建议跨事项配对并分别检查封板')
-  partner().value=installment.sha256; partner().dispatchEvent(new Event('change',{bubbles:true}))
-  await until(()=>sections[1].querySelector('img')?.alt===installment.original_name,'切换第二笔支付')
-  const primary=dialog().querySelector<HTMLSelectElement>('[aria-label="选择主材料"]')!
-  primary.value=installment.sha256; primary.dispatchEvent(new Event('change',{bubbles:true}))
-  await until(()=>partner().value===invoice.sha256 && sections[1].textContent?.includes('受保护') && !sections[0].textContent?.includes('受保护'), '交换两侧保护随原件更新')
+    dialog().querySelectorAll('.compare-choices input[value]').length===3 && !dialog().querySelector('.preview-controls,.role-controls'), '按建议跨事项配对并分别检查封板')
+  await toggleFile(payment)
+  await until(()=>cells()[1].querySelector('img')?.alt===installment.original_name,'切换第二笔支付')
+  await toggleFile(invoice); await toggleFile(invoice)
+  await until(()=>cells()[0]?.dataset.digest===invoice.sha256 && cells()[0].textContent?.includes('受保护') &&
+    cells()[1]?.dataset.digest===installment.sha256 && !cells()[1].textContent?.includes('受保护'), '重新勾选后发票居左，保护随原件显示')
   suggestions.pop(); sync()
   await until(()=>!dialog() && !document.querySelector('.bundle-card'),'建议被处理后关闭灯箱')
   suggestions.push(suggestion); sync()
@@ -287,10 +310,94 @@ async function savedToast() {
   document.querySelector('.workspace')!.scrollTo(0,0)
 }
 
+async function pageScroll() {
+  const workspace=document.querySelector<HTMLElement>('.workspace')!
+  const search=document.querySelector('.list-tools .search')!.getBoundingClientRect()
+  const progress=document.querySelector('.list-tools select')!.getBoundingClientRect()
+  check(search.top<progress.bottom && search.bottom>progress.top && search.width>=48,'搜索与进度同一行且可用')
+  for (const [route,rows,panels] of [
+    ['board','.expense-table tbody tr','.board-rows,.review-body,.expense-table,.review-pane'],
+    ['materials','.library-row','.panel-scroll,.library'],
+    ['inbox','.inbox-row','.panel-scroll,.inbox-panel']
+  ]) {
+    location.hash=route
+    await until(()=>document.querySelectorAll(rows).length>20,route+'长列表')
+    const boxes=[...document.querySelectorAll<HTMLElement>(panels)]
+    check(boxes.length>=2 && boxes.every(e=>e.scrollHeight<=e.clientHeight+1),route+'内部高度 '+boxes.map(e=>[e.className,e.scrollHeight,e.clientHeight]))
+    check(workspace.scrollHeight>workspace.clientHeight,route+'整页可滚动')
+    workspace.scrollTop=workspace.scrollHeight
+    const main=workspace.querySelector('main')!
+    const end=main.lastElementChild!.getBoundingClientRect().bottom+parseFloat(getComputedStyle(main).paddingBottom)
+    check(workspace.scrollTop>0 && Math.abs(end-workspace.getBoundingClientRect().bottom)<=1,route+'底部无额外留白 '+(end-workspace.getBoundingClientRect().bottom))
+  }
+  location.hash='board'
+  await until(()=>!!pane()?.querySelector('.review-heading'),'返回工作台')
+  const content=document.querySelector('.workbench')!.getBoundingClientRect()
+  workspace.scrollTop+=content.top-workspace.getBoundingClientRect().top+40
+  check(workspace.scrollTop>100 && workspace.scrollTop<workspace.scrollHeight-workspace.clientHeight,'工作台实际滚到中部')
+}
+
+async function multiple() {
+  check(!dialog() && !document.querySelector('.compare-fields'),'对比按需开启')
+  if (view==='compare-multi') {
+    location.hash='materials'
+    await until(()=>document.querySelector('.library-row'), '打开材料库')
+    const selectRow=(f:SourceFile)=>document.querySelector<HTMLInputElement>('input[aria-label="选择 '+f.original_name+'"]')!.click()
+    check(!document.querySelector('.library-selection')?.textContent?.includes('对比所选'),'未选时保持材料库布局')
+    selectRow(payment); await pause(); selectRow(invoice); await pause()
+    button('对比所选').click()
+    await until(()=>dialog()?.querySelectorAll('.compare-cell').length===2,'材料库对比所选')
+    check(dialog().querySelectorAll('.compare-fields tbody tr:first-child .field-difference').length===2 &&
+      dialog().querySelector('.compare-fields-head')?.textContent?.includes('差额 ¥38.00'), '单发票与单支付逐笔核对')
+    await close()
+    selectRow(payment); await pause(); selectRow(invoice); await pause()
+    const pdfs=Array.from({length:5},(_,i)=>file(61+i,'payment','归档支付凭证 '+i+'.pdf'))
+    files.push(...pdfs); sync()
+    await until(()=>document.querySelector('input[aria-label="选择 '+pdfs[4].original_name+'"]'), '更新 PDF 候选')
+    for (const f of pdfs) { selectRow(f); await pause() }
+    button('对比所选').click()
+    await until(()=>dialog()?.querySelectorAll('iframe').length===4,'最多读取四份 PDF')
+    const hidden=pdfs.find(f=>!choice(f).checked)!
+    check(!isRead(hidden) && pdfs.filter(isRead).length===4,'未勾选 PDF 没有预览请求')
+    await toggleFile(pdfs.find(f=>choice(f).checked)!)
+    await toggleFile(hidden)
+    await until(()=>isRead(hidden) && dialog().querySelectorAll('iframe').length===4,'释放格位后才读新 PDF')
+    location.hash='board'
+    await until(()=>!dialog() && pane()?.querySelector('.review-heading h3')?.textContent===current.title,'离开材料库关闭对比')
+  }
+  button('同时核对',pane()).click()
+  await until(()=>dialog()?.querySelectorAll('.compare-cell').length===4,'显示前四份')
+  check([invoice,trip,payment,installment].every((f,i)=>choice(f).checked && cells()[i].dataset.digest===f.sha256) &&
+    [deferred,order].every(f=>choice(f).disabled && !choice(f).checked), '按角色默认取前四份与延迟挂载')
+  const amountRow=()=>dialog().querySelector('.compare-fields tbody tr')!
+  check(amountRow().querySelectorAll('td.field-difference').length===1 && amountRow().querySelector('td')?.classList.contains('field-difference') &&
+    dialog().querySelector('.compare-fields-head')?.textContent?.includes('支付合计 ¥140.00 · 差额 ¥12.00'), '一票多笔只标合计差额')
+  await toggleFile(trip); await toggleFile(deferred)
+  check([invoice,payment,installment,deferred].every((f,i)=>choice(f).checked && cells()[i].dataset.digest===f.sha256),
+    '一票三笔支付按角色和原始次序排列')
+  check(dialog().querySelector('.compare-fields tr:last-child td.field-difference')?.textContent?.includes('不一致'),'订单号不一致')
+  button('放大',cells()[0]).click(); await pause()
+  check(cells()[0].textContent?.includes('125%') && !cells()[1].textContent?.includes('125%'),'独立缩放')
+  dialog().querySelector<HTMLInputElement>('.sync-zoom input')!.click(); await pause()
+  button('放大',cells()[2]).click(); await pause()
+  check(cells().every(cell=>cell.textContent?.includes('150%')),'同步缩放')
+  const media=cells()[0].querySelector<HTMLElement>('.compare-media')!
+  button('顺时针旋转',cells()[0]).click(); await pause()
+  media.parentElement!.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true})); await pause()
+  check(media.style.transform.includes('24px') && media.style.transform.includes('90deg') && !writes.length,'键盘平移和旋转仅查看')
+  await toggleFile(deferred)
+  check(!cells().some(c=>c.dataset.digest===deferred.sha256) && !choice(order).disabled,'取消勾选释放格位')
+  await toggleFile(deferred)
+  button('150%',cells()[0]).click(); await pause()
+  await until(()=>dialog().querySelector('iframe') && [...dialog().querySelectorAll('img')].every(img=>img.naturalWidth),'显示 PDF 与三张图')
+}
+
 async function run() {
   await import('../src/main')
   await until(()=>pane()?.querySelector('.review-heading h3')?.textContent===current.title,'加载工作台七份材料')
-  if (view==='board-header-d') await boardHeader()
+  if (scrollView) await pageScroll()
+  else if (view==='compare-multi') await multiple()
+  else if (view==='board-header-d') await boardHeader()
   else if (view==='bundle-compare') await bundleCompare()
   else if (view==='export-saved-toast') await savedToast()
   else if (view==='panel') await panel()

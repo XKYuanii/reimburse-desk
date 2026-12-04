@@ -141,6 +141,14 @@ async function run() {
   render()
   await waitFor(() => !!document.querySelector('#vision-options'), 'Load model settings')
   checkCollapsedGeometry()
+  for (const m of models) {
+    const other=document.querySelector(models.find(card=>card!==m)!.card)!
+    const before=JSON.stringify(other.getBoundingClientRect())
+    button('展开连接配置',m.card)
+    check(JSON.stringify(other.getBoundingClientRect())===before,'Sibling geometry unchanged on expand '+m.name)
+    button('收起连接配置',m.card)
+    check(JSON.stringify(other.getBoundingClientRect())===before,'Sibling geometry unchanged on collapse '+m.name)
+  }
 
   for (const m of models) {
     const assist = m.name === 'text' ? input(m.card + ' .toggle-row:nth-of-type(2) input') : null
