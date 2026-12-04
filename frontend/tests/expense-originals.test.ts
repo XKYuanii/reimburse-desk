@@ -97,7 +97,7 @@ let revision = 1
 function receipt(f: SourceFile) {
   const invoicePage = f === invoice
   const canvas = document.createElement('canvas')
-  if (view==='compare-multi' && f.role==='payment') {
+  if ((view==='compare-multi' || view==='compare-fit-stability') && f.role==='payment') {
     canvas.width=1170; canvas.height=2532
     const ctx=canvas.getContext('2d')!
     ctx.scale(3,3)
@@ -489,6 +489,67 @@ async function primaryPdfLifecycle() {
   } finally { holdPdf=false; URL.revokeObjectURL=revoke }
 }
 
+async function fitScrollbarStability() {
+  // Classic scrollbars consume layout space even on hosts that normally use overlay scrollbars.
+  const style=document.createElement('style')
+  style.textContent='.compare-viewport {scrollbar-color:auto;scrollbar-width:auto} .compare-viewport::-webkit-scrollbar {width:15px;height:15px}'
+  document.head.append(style)
+  button('同时核对',pane()).click()
+  await until(()=>dialog()?.querySelectorAll('.compare-cell').length===4,'打开四格对比')
+  for (const criticalScale of [150,200]) {
+    if (criticalScale===200) await toggleFile(trip)
+    const grid=dialog().querySelector<HTMLElement>('.original-comparison')!
+    const targets=cells().filter(c=>c.dataset.digest===payment.sha256 || (criticalScale===150 && c.dataset.digest===installment.sha256))
+    check(targets.length===(criticalScale===150 ? 2 : 1),'定位账单格')
+    const viewport=(cell:HTMLElement)=>cell.querySelector<HTMLElement>('.compare-viewport')!
+    const first=viewport(targets[0])
+    await until(()=>targets.every(cell=>viewport(cell).querySelector('img')?.naturalWidth),'载入竖版支付记录')
+    const img=first.querySelector('img')!
+    // At the target zoom the page should overflow by 4px. Losing 15px of height would make it fit again.
+    const ratio=img.naturalWidth/img.naturalHeight
+    const targetWidth=first.clientHeight*criticalScale/100*ratio-4
+    grid.style.width=grid.getBoundingClientRect().width+(targetWidth-first.clientWidth)*cells().length+'px'
+    await new Promise(requestAnimationFrame)
+    const bases=targets.map(cell=>{
+      const pane=viewport(cell)
+      const excess=pane.clientHeight*criticalScale/100*ratio-pane.clientWidth
+      check(excess>0 && excess<14 && excess<15*ratio*criticalScale/100,'图片落在横向滚动条临界区 '+excess)
+      return {width:pane.clientWidth,height:pane.clientHeight}
+    })
+    for (const scale of [100,125,150,200,300]) {
+      if (scale!==100) for (const cell of targets) button('放大',cell).click()
+      await until(()=>targets.every(cell=>cell.textContent?.includes(scale+'%')),'切换适应 '+scale+'%')
+      let previous=''
+      for (let frame=0;frame<12;frame++) {
+        await new Promise(requestAnimationFrame)
+        const state=targets.map((cell,index)=>{
+          const pane=viewport(cell)
+          const css=getComputedStyle(pane)
+          const page=pane.querySelector('.compare-page')!.getBoundingClientRect()
+          const {width,height}=bases[index]
+          check(css.getPropertyValue('--pane-width')===width+'px' && css.getPropertyValue('--pane-height')===height+'px',
+            criticalScale+'% 临界样本在 '+scale+'% 缩放基准改变')
+          near(page.width, Math.min(width,height*ratio)*scale/100, '适应宽度')
+          near(page.height, Math.min(width/ratio,height)*scale/100, '适应高度')
+          return [page.width,page.height,pane.clientWidth,pane.clientHeight,
+            pane.scrollWidth>pane.clientWidth,pane.scrollHeight>pane.clientHeight]
+        })
+        const sample=JSON.stringify(state)
+        check(!previous || previous===sample,criticalScale+'% 临界样本在 '+scale+'% 第 '+frame+' 帧振荡 '+previous+' → '+sample)
+        previous=sample
+        if (frame===11 && scale===criticalScale) {
+          check(targets.every(cell=>viewport(cell).offsetHeight-viewport(cell).clientHeight===15 &&
+            viewport(cell).scrollWidth>viewport(cell).clientWidth),'临界档位持续出现真实横向滚动条')
+        }
+      }
+    }
+    for (const cell of targets) button('适应',cell).click()
+    grid.style.removeProperty('width')
+    await pause()
+  }
+  await close()
+}
+
 async function multiple() {
   check(!dialog() && !document.querySelector('.compare-fields'),'对比按需开启')
   const summary=()=>dialog()?.querySelector('.compare-fields-head span')?.textContent
@@ -644,6 +705,7 @@ async function run() {
   await import('../src/main')
   await until(()=>pane()?.querySelector('.review-heading h3')?.textContent===current.title,'加载工作台七份材料')
   if (scrollView) await pageScroll()
+  else if (view==='compare-fit-stability') await fitScrollbarStability()
   else if (view==='compare-multi') await multiple()
   else if (view==='board-header-d') await boardHeader()
   else if (view==='bundle-compare') await bundleCompare()

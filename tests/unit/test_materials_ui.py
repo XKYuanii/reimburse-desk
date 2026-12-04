@@ -32,7 +32,7 @@ def test_material_library_in_one_page(tmp_path):
              snapshot=os.environ.get("MATERIAL_LIBRARY_SNAPSHOT"))
 
 
-@pytest.mark.parametrize("view", ["panel", "comparison"])
+@pytest.mark.parametrize("view", ["panel", "comparison", "compare-fit-stability"])
 def test_expense_originals_in_one_page(tmp_path, view, pdf):
     # Serve one real PDF for the deferred thumbnail without opening a workspace.
     (tmp_path / "page").mkdir()

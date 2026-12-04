@@ -85,6 +85,7 @@ function RecognitionFields({files, scope, expanded, toggle}: {
 function CompareCell({file,locked,view,update,renderAsset}: {
   file:SourceFile; locked:boolean; view:View; update:(patch:Partial<View>)=>void; renderAsset:RenderAsset
 }) {
+  const stage = useRef<HTMLDivElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const drag = useRef<{id:number; x:number; y:number; left:number; top:number}|null>(null)
   const anchor = useRef<{page:Element; x:number; y:number; clientX:number; clientY:number}|null>(null)
@@ -92,14 +93,17 @@ function CompareCell({file,locked,view,update,renderAsset}: {
   const previewable = canPreview(file)
 
   useLayoutEffect(()=>{
+    const frame = stage.current!
     const pane = viewport.current!
     function measure() {
+      // The stable vertical gutter is already excluded from clientWidth. A horizontal
+      // scrollbar consumes clientHeight, so fit against the non-scrolling stage height.
       pane.style.setProperty('--pane-width',pane.clientWidth+'px')
-      pane.style.setProperty('--pane-height',pane.clientHeight+'px')
+      pane.style.setProperty('--pane-height',frame.clientHeight+'px')
     }
     measure()
     const observer = new ResizeObserver(measure)
-    observer.observe(pane)
+    observer.observe(frame)
     return ()=>observer.disconnect()
   },[])
 
@@ -136,28 +140,30 @@ function CompareCell({file,locked,view,update,renderAsset}: {
   return <section className="compare-cell" aria-label={file.original_name} data-digest={file.sha256}>
     <div className="compare-caption"><b title={file.original_name}>{file.original_name}</b>
       {pageCount>0 && <small>共 {pageCount} 页</small>}{locked && <small>关联事项受保护</small>}</div>
-    <div ref={viewport} className="compare-viewport" tabIndex={previewable ? 0 : undefined} aria-label={previewable?'平移 '+file.original_name:undefined}
-      onKeyDown={e=>{
-        if (e.target!==e.currentTarget || !previewable) return
-        const offsets:Record<string,[number,number]>={ArrowLeft:[-32,0],ArrowRight:[32,0],ArrowUp:[0,-32],ArrowDown:[0,32]}
-        const delta=offsets[e.key]
-        if (delta) { e.preventDefault(); e.currentTarget.scrollBy(...delta) }
-      }}
-      onPointerDown={e=>{
-        if (!previewable || e.pointerType==='touch' || e.button!==0 || !(e.target as Element).closest('.compare-page')) return
-        const pane=e.currentTarget
-        pane.focus({preventScroll:true})
-        drag.current={id:e.pointerId,x:e.clientX,y:e.clientY,left:pane.scrollLeft,top:pane.scrollTop}
-        pane.setPointerCapture(e.pointerId)
-        pane.classList.add('grabbing')
-        e.preventDefault()
-      }}
-      onPointerMove={e=>{
-        const start=drag.current
-        if (start?.id===e.pointerId) e.currentTarget.scrollTo(start.left+start.x-e.clientX,start.top+start.y-e.clientY)
-      }}
-      onLostPointerCapture={e=>{drag.current=null; e.currentTarget.classList.remove('grabbing')}}>
-      <div className="compare-media">{renderAsset(file,{...view,setPageCount})}</div>
+    <div ref={stage} className="compare-stage">
+      <div ref={viewport} className="compare-viewport" tabIndex={previewable ? 0 : undefined} aria-label={previewable?'平移 '+file.original_name:undefined}
+        onKeyDown={e=>{
+          if (e.target!==e.currentTarget || !previewable) return
+          const offsets:Record<string,[number,number]>={ArrowLeft:[-32,0],ArrowRight:[32,0],ArrowUp:[0,-32],ArrowDown:[0,32]}
+          const delta=offsets[e.key]
+          if (delta) { e.preventDefault(); e.currentTarget.scrollBy(...delta) }
+        }}
+        onPointerDown={e=>{
+          if (!previewable || e.pointerType==='touch' || e.button!==0 || !(e.target as Element).closest('.compare-page')) return
+          const pane=e.currentTarget
+          pane.focus({preventScroll:true})
+          drag.current={id:e.pointerId,x:e.clientX,y:e.clientY,left:pane.scrollLeft,top:pane.scrollTop}
+          pane.setPointerCapture(e.pointerId)
+          pane.classList.add('grabbing')
+          e.preventDefault()
+        }}
+        onPointerMove={e=>{
+          const start=drag.current
+          if (start?.id===e.pointerId) e.currentTarget.scrollTo(start.left+start.x-e.clientX,start.top+start.y-e.clientY)
+        }}
+        onLostPointerCapture={e=>{drag.current=null; e.currentTarget.classList.remove('grabbing')}}>
+        <div className="compare-media">{renderAsset(file,{...view,setPageCount})}</div>
+      </div>
     </div>
     {previewable && <div className="compare-controls">
       <button aria-pressed={view.mode==='fit'} onClick={()=>reset('fit')}>适应</button>
