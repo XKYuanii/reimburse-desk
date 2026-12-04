@@ -1,7 +1,7 @@
 import { OriginalComparison } from './components/OriginalComparison'
 import { RoleSelect } from './components/RoleSelect'
 import { comparisonPartner, expenseOriginals } from './expenseOriginals'
-import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, canPreview, errorText, expenseProgress, get, isReadyForSubmission, mutate, progressNames, request, type Expense, type Orientation, type SourceFile } from './api'
 
 import { isDesktop, localWorkspace, openOriginalFile, openUprightFile } from './desktop/bridge'
@@ -93,9 +93,18 @@ export function PreviewProvider({ files, items, currentItemId, route, refresh, c
   const file = selected && files.find(f=>f.sha256 === selected.digest)
   const item = selected?.itemId ? items.find(i=>i.id === selected.itemId && i.id === currentItemId) : undefined
   const dismiss = useCallback((owner:string)=>setSelected(s=>s?.scope?.owner === owner ? null : s),[])
-  const scopedFiles = selected?.scope ? selected.scope.hashes.flatMap(h=>files.find(f=>f.sha256===h) ?? []) : []
+  const scope=selected?.scope
+  const candidate=selected?.candidate
+  const comparisonFiles=useMemo(()=>{
+    if (scope) {
+      const byHash=new Map(files.map(f=>[f.sha256,f]))
+      return scope.hashes.flatMap(hash=>byHash.get(hash) ?? [])
+    }
+    if (!item || !file || candidate) return []
+    return [file,...expenseOriginals(item,files).flatMap(row=>row.file && row.file.sha256!==file.sha256 ? [row.file] : [])]
+  },[scope,files,item,file,candidate])
   const active = !!file && selected?.route === route && (!selected.itemId || !!item && (selected.candidate || item.attachments.some(a=>a.sha256 === file.sha256)))
-  const choices = selected?.scope ? scopedFiles.filter(f=>f !== file) : item && file && !selected?.candidate ? expenseOriginals(item, files).flatMap(row => row.file && row.file.sha256 !== file.sha256 ? [row.file] : []) : []
+  const choices = comparisonFiles.filter(f=>f !== file)
   const secondary = choices.find(f=>f.sha256 === selected?.secondary)
   function protectedOriginal(digest: string) { return items.some(i=>i.sealed && i.attachments.some(a=>a.sha256 === digest)) }
   useEffect(() => {
@@ -104,12 +113,12 @@ export function PreviewProvider({ files, items, currentItemId, route, refresh, c
   }, [selected, active, secondary])
   return <DismissComparison.Provider value={dismiss}><PreviewContext.Provider value={next=>setSelected({...next,route})}>{children}
     {active && file && selected?.scope && secondary && <Modal wide title="对比原件" onClose={()=>setSelected(null)}>
-      <OriginalComparison files={scopedFiles} initial={[file.sha256,secondary.sha256,...choices.filter(f=>f!==secondary).map(f=>f.sha256)]}
+      <OriginalComparison files={comparisonFiles} initial={[file.sha256,secondary.sha256,...choices.filter(f=>f!==secondary).map(f=>f.sha256)]}
         protectedFile={protectedOriginal} renderAsset={f=><ComparisonAsset file={f} refresh={refresh}/>}/>
     </Modal>}
     {active && file && selected && !selected.scope && <PreviewDialog key={file.sha256} file={file} label={selected.label}
-      seed={selected.seed} refresh={refresh} close={()=>setSelected(null)} choices={choices} secondary={secondary}
-      compare={digest=>setSelected({...selected,secondary:digest})} protectedOriginal={protectedOriginal}
+      seed={selected.seed} refresh={refresh} close={()=>setSelected(null)} comparisonFiles={comparisonFiles} secondary={secondary}
+      compare={digest=>setSelected({...selected,seed:null,secondary:digest})} protectedOriginal={protectedOriginal}
       locked={selected.locked || protectedOriginal(file.sha256)}/>}
   </PreviewContext.Provider></DismissComparison.Provider>
 }
@@ -119,7 +128,7 @@ function usePreviewAsset(path: string, version: number, load: boolean, retry: nu
   const [asset,setAsset] = useState<PreviewAsset|null>(null)
   const [error,setError] = useState('')
   useEffect(()=>{
-    if (!load) return
+    if (!load) { setAsset(null); setError(''); return }
     const abort = new AbortController()
     let pendingUrl = ''
     setError('')
@@ -147,7 +156,11 @@ function usePreviewAsset(path: string, version: number, load: boolean, retry: nu
       } finally { releasePreview(pendingUrl) }
     }
     void fetchAsset()
-    return ()=>abort.abort()
+    return ()=>{
+      abort.abort()
+      releasePreview(pendingUrl)
+      pendingUrl=''
+    }
   },[path,version,load,retry,refresh,seed])
   useEffect(()=>()=>releasePreview(asset?.url ?? ''),[asset])
   return {asset:asset ?? seed,error}
@@ -196,8 +209,8 @@ function ComparisonAsset({file, refresh}: Pick<PreviewProps, 'file'|'refresh'>) 
     : previewContent(asset?.version === (file.rotation_version ?? 0) ? asset : null,file.original_name,true)
 }
 
-function PreviewDialog({ file, refresh, locked, seed, close, choices, secondary, protectedOriginal, compare }: PreviewProps & {
-  seed: PreviewAsset|null; close: ()=>void; choices: SourceFile[]; secondary?: SourceFile
+function PreviewDialog({ file, refresh, locked, seed, close, comparisonFiles, secondary, protectedOriginal, compare }: PreviewProps & {
+  seed: PreviewAsset|null; close: ()=>void; comparisonFiles: SourceFile[]; secondary?: SourceFile
   protectedOriginal:(hash:string)=>boolean; compare: (digest?: string)=>void
 }) {
   const path = '/files/' + file.sha256
@@ -209,27 +222,28 @@ function PreviewDialog({ file, refresh, locked, seed, close, choices, secondary,
   const [remoteOriginal,setRemoteOriginal] = useState('')
   const version = Math.max(file.rotation_version ?? 0,direction?.rotation_version ?? 0)
   const previewable = canPreview(file)
-  const {asset,error} = usePreviewAsset(path,version,previewable,retry,refresh,seed)
+  const singlePreview=previewable && !secondary
+  const {asset,error} = usePreviewAsset(path,version,singlePreview,retry,refresh,seed)
   const [view,setView] = useState({version,angle:0})
   const angle = view.version === asset?.version ? view.angle : 0
   const pdf = file.format.toLowerCase()==='pdf'
   useEffect(()=>{
-    if (pdf || !previewable) return
+    if (pdf || !singlePreview) return
     const controller = new AbortController()
     get<Orientation>(path+'/orientation',controller.signal).then(value=>{
       if (!controller.signal.aborted) setDirection(value)
     }).catch(e=>{if(!controller.signal.aborted)setFailure(errorText(e))})
     return ()=>controller.abort()
-  },[path,pdf,previewable,file.rotation_version,locked,retry])
+  },[path,pdf,singlePreview,file.rotation_version,locked,retry])
   useEffect(()=>{
-    if (!previewable || isDesktop() || localWorkspace()) return
+    if (!singlePreview || isDesktop() || localWorkspace()) return
     const controller = new AbortController()
     let url = ''
     request(path+'/original',{signal:controller.signal}).then(r=>r.blob()).then(blob=>{
       if (!controller.signal.aborted) { url=URL.createObjectURL(blob);setRemoteOriginal(url) }
     }).catch(e=>{if (!controller.signal.aborted)setFailure(errorText(e))})
     return ()=>{controller.abort();releasePreview(url);setRemoteOriginal('')}
-  },[path,previewable,retry])
+  },[path,singlePreview,retry])
   function turn(delta:number) {
     setView(previous => ({version, angle:((previous.version === version ? previous.angle : 0) + delta + 360) % 360}))
     setNotice('')
@@ -269,17 +283,17 @@ function PreviewDialog({ file, refresh, locked, seed, close, choices, secondary,
       await refresh()
     } catch(e) {setFailure(errorText(e))} finally {setBusy(false)}
   }
-  const content = !previewable ? <OriginalFileContent file={file} downloaded={secondary ? undefined : close}/> :
+  const content = !previewable ? <OriginalFileContent file={file} downloaded={close}/> :
     error ? <PreviewFailure reason={error} retry={()=>setRetry(n=>n+1)}/>
-    : previewContent(secondary && asset?.version !== version ? null : asset,file.original_name,true,secondary ? 0 : angle)
+    : previewContent(asset,file.original_name,true,angle)
   const title = secondary ? '对比原件' : file.original_name
   return <Modal wide title={title} busy={busy} onClose={close}
     header={<><h2 title={title}>{title}</h2>
       {!secondary && previewable && <RoleSelect file={file} refresh={refresh} locked={busy || protectedFile}/>}
-      {!!choices.length && <button type="button" className="btn secondary" disabled={busy}
-        onClick={()=>compare(secondary ? undefined : comparisonPartner(file, choices)?.sha256)}>{secondary ? '返回单件' : '并排对比'}</button>}</>}>
-    {secondary ? <OriginalComparison files={[file,...choices]} initial={[file.sha256,secondary.sha256]} protectedFile={protectedOriginal}
-      renderAsset={f=>f===file ? content : <ComparisonAsset file={f} refresh={refresh}/>}/> : previewable ? <div className="original-lightbox">{content}</div> : content}
+      {comparisonFiles.length>1 && <button type="button" className="btn secondary" disabled={busy}
+        onClick={()=>compare(secondary ? undefined : comparisonPartner(file, comparisonFiles.filter(f=>f!==file))?.sha256)}>{secondary ? '返回单件' : '并排对比'}</button>}</>}>
+    {secondary ? <OriginalComparison files={comparisonFiles} initial={[file.sha256,secondary.sha256]} protectedFile={protectedOriginal}
+      renderAsset={f=><ComparisonAsset file={f} refresh={refresh}/>}/> : previewable ? <div className="original-lightbox">{content}</div> : content}
     {!secondary && previewable && <div className="modal-foot original-foot"><div className="preview-controls">
       {!pdf && <fieldset disabled={!ready}>
         <button className="btn secondary" onClick={()=>turn(-90)}>向左旋转</button>

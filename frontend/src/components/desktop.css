@@ -162,7 +162,8 @@ h2 { font-size:16px; }
 .review-empty { min-height:165px; }
 .thumb-button { border:0;padding:0;width:72px;height:58px;background:var(--surface-subtle); }
 .modal[open]:has(.original-lightbox) { display:grid;height:min(92dvh,820px);grid-template-rows:minmax(64px,auto) minmax(8rem,1fr) minmax(78px,auto);overflow:auto; }
-.modal-head h2,.comparison-caption strong { user-select:text;min-width:0;overflow-wrap:anywhere; }
+.modal-head h2,.compare-caption b { user-select:text;min-width:0;overflow-wrap:anywhere; }
+.compare-fields,.compare-choices label span { user-select:text; }
 .modal:has(.original-lightbox) .modal-head { flex-wrap:wrap; }
 .modal:has(.original-lightbox) .modal-head h2 { flex:1 1 8rem;max-height:5em;overflow:auto; }
 .modal-head .icon-button { flex:none; }

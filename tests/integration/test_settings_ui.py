@@ -46,13 +46,20 @@ def test_saved_settings_survive_tab_switches(server, tmp_path):
         return b'{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\\"ok\\":true}"}]}]}'
 
     with server(static_dir=site, start_worker=False, llm_transport=model_reply, autostart_registry=Registry()) as api:
-        page = subprocess.run(
+        profile = tmp_path / "profile"
+        with subprocess.Popen(
             [str(browser), "--headless=new", "--disable-gpu", "--disable-extensions",
              "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
-             f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", "--window-size=1240,1160", "--virtual-time-budget=30000",
-             f"--screenshot={os.getenv('SETTINGS_UI_SNAPSHOT') or tmp_path / 'settings-cards-aligned.png'}",
-             f"http://127.0.0.1:{api.port}/#settings?tab=models"],
-            capture_output=True, timeout=30, check=True,
-        )
-    dom = page.stdout.decode("utf-8")
-    assert 'data-settings-test="passed"' in dom, dom
+             f"--user-data-dir={profile}", "--remote-debugging-port=0", "about:blank"]
+        ) as chromium:
+            try:
+                # ResizeObserver delivers on rendered frames. Wait for the page assertions before capture.
+                page = subprocess.run(
+                    ["node", frontend / "tests/fixture-snapshot.mjs", profile / "DevToolsActivePort",
+                     f"http://127.0.0.1:{api.port}/#settings?tab=models", "1240,1160",
+                     os.getenv("SETTINGS_UI_SNAPSHOT") or tmp_path / "settings-cards-aligned.png"],
+                    capture_output=True, timeout=30, check=True,
+                )
+            finally:
+                chromium.terminate()
+    assert page.stdout.decode("utf-8") == "settings-passed", page.stdout.decode("utf-8")

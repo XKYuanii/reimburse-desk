@@ -111,6 +111,59 @@ function checkCollapsedGeometry() {
     'Collapsed model cards and configuration controls align')
 }
 
+async function checkResponsiveDisclosure() {
+  const frame=document.createElement('iframe')
+  frame.style.cssText='position:fixed;inset:0;width:1240px;height:100vh;border:0'
+  frame.src=location.pathname+'?geometry#settings?tab=models&virtual_ip=text'
+  document.body.append(frame)
+  try {
+    const doc=()=>frame.contentDocument!
+    await waitFor(()=>!!doc()?.querySelector('#text-model-options details[open]'),'Direct entry to text settings')
+    const [left,right]=models.map(m=>doc().querySelector<HTMLElement>(m.card)!)
+    const rect=(el:Element)=>el.getBoundingClientRect()
+    const toggle=right.querySelector<HTMLButtonElement>('.disclosure')!
+    const introAligned=()=>left.querySelector('.disclosure')!.getBoundingClientRect().top===
+      toggle.getBoundingClientRect().top
+    const change=async()=>{
+      const expanded=toggle.ariaExpanded
+      toggle.click()
+      await waitFor(()=>toggle.ariaExpanded!==expanded,'Toggle configuration')
+    }
+    const stableCollapse=async()=>{
+      const before=rect(left)
+      const top=before.top-rect(left.parentElement!).top
+      await change()
+      const after=rect(left)
+      check(before.height===after.height && before.x===after.x && after.top-rect(left.parentElement!).top===top &&
+        after.height===rect(right).height,'First collapse preserves sibling bounds')
+      await change()
+    }
+    await stableCollapse()
+    const initialHeight=rect(left).height
+    frame.style.width='780px'
+    await waitFor(()=>rect(right).top>=rect(left).bottom,'Narrow viewport stacks model cards')
+    await change()
+    check(rect(left).height<rect(right).height,'Stacked cards keep their intrinsic heights')
+    await change()
+    frame.style.width='1240px'
+    await waitFor(()=>rect(left).top===rect(right).top && rect(left).height===initialHeight && introAligned(),
+      'Restore the two-column resting height while expanded')
+    // A change in font metrics must update the resting height even when neither card is toggled.
+    const description=right.querySelector<HTMLElement>('.model-description')!
+    description.style.fontSize='38px'
+    await doc().fonts.ready
+    await waitFor(()=>rect(left).height>initialHeight+20,'Sibling tracks new line wrapping')
+    await stableCollapse()
+    description.style.removeProperty('font-size')
+    // ResizeObserver delivers after layout, even if the test clock has advanced through several timers.
+    const nextPaint=()=>new Promise<void>(resolve=>frame.contentWindow!.requestAnimationFrame(()=>resolve()))
+    await nextPaint()
+    await nextPaint()
+    check(rect(left).height===initialHeight && introAligned(),
+      'Resting height after reflow: '+rect(left).height+' / '+initialHeight)
+  } finally { frame.remove() }
+}
+
 async function run() {
   const requests: {group: string; expected: string; method: string; hasKey: boolean; payload: string}[] = []
   let settingsReads = 0
@@ -139,8 +192,10 @@ async function run() {
   }
   window.addEventListener('hashchange', render)
   render()
+  if (location.search==='?geometry') return
   await waitFor(() => !!document.querySelector('#vision-options'), 'Load model settings')
   checkCollapsedGeometry()
+  await checkResponsiveDisclosure()
   for (const m of models) {
     const other=document.querySelector(models.find(card=>card!==m)!.card)!
     const before=JSON.stringify(other.getBoundingClientRect())
@@ -283,5 +338,5 @@ async function run() {
   window.scrollTo(0, 0)
 }
 
-run().then(() => { document.body.dataset.settingsTest = 'passed' })
-  .catch(error => { document.body.textContent = 'settings-regression-failed: ' + error.message })
+run().then(() => 'settings-passed', error => 'settings-regression-failed: ' + error.message)
+  .then(result => { document.documentElement.dataset.fixtureResult=result })

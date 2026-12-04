@@ -52,4 +52,5 @@ try {
     const {data} = await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false})
     await writeFile(snapshot,Buffer.from(data,'base64'))
   }
+  process.stdout.write(done)
 } finally { socket.close() }

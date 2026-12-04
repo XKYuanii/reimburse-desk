@@ -68,12 +68,16 @@ if (scrollView) {
     items.unshift(expense('purchase-'+n,'资料采购 '+(n+1),[f]))
   }
 }
+const firstReceipt={...file(51,'payment','支付回单.png'),payment_no:'PAY-1125',paid_amount_cents:12800}
+const duplicateReceipt={...file(52,'payment','支付回单副本.png'),payment_no:'ＰＡＹ-1125',paid_amount_cents:12800}
+const amountOnly={...file(53,'payment','待核对回单.png'),amount_cents:12800}
 if (view==='compare-multi') {
+  files.push(firstReceipt,duplicateReceipt,amountOnly)
   for (const f of files) { f.merchant='青禾图文制作中心'; f.event_date='2026-11-25' }
-  Object.assign(invoice,{invoice:{invoice_no:'261125000018',amount_cents:12800,issue_date:'2026-11-25'}})
-  Object.assign(payment,{paid_amount_cents:9000,order_no:'QH1125-018'})
-  Object.assign(installment,{paid_amount_cents:3800,order_no:'QH1125-018'})
-  Object.assign(deferred,{paid_amount_cents:1200,order_no:'QH1125-019'})
+  Object.assign(invoice,{invoice:{invoice_no:'00000000261125000018',amount_cents:12800,issue_date:'2026-11-25'}})
+  Object.assign(payment,{paid_amount_cents:9000,order_no:'QH1125-018',payment_no:'QHP-01'})
+  Object.assign(installment,{paid_amount_cents:3800,order_no:'QH1125-018',payment_no:'QHP-02'})
+  Object.assign(deferred,{paid_amount_cents:1200,order_no:'QH1125-019',payment_no:'QHP-03'})
 }
 const reads: string[] = []
 const writes: string[] = []
@@ -102,8 +106,11 @@ function receipt(f: SourceFile) {
   return Uint8Array.from(atob(canvas.toDataURL().split(',')[1]),ch=>ch.charCodeAt(0))
 }
 const http = window.fetch.bind(window)
+let holdPdf=false
+let pendingPdf:AbortSignal|null=null
 window.fetch = async (input, init) => {
   const path = String(input).replace(/^.*\/api/,'')
+  if (path==='/comparison/payment') return view==='compare-multi' ? http(input,init) : Response.json({paid_cents:null})
   if (init?.method && init.method !== 'GET') writes.push(path)
   if (path.startsWith('/settings?section=network')) return Response.json({desktop:{listen_lan:false}})
   if (path==='/devices') return Response.json({devices:[],lan_ips:[]})
@@ -130,6 +137,10 @@ window.fetch = async (input, init) => {
   reads.push(path)
   if (path.endsWith('/orientation')) return Response.json({rotation:f.rotation,rotation_version:f.rotation_version,supports_rotation:true})
   if (path.endsWith('/original')) return new Response(f.format==='xml'?'<order>印刷服务</order>':'OFD')
+  if (f===deferred && holdPdf && init?.signal) {
+    const signal=pendingPdf=init.signal
+    return new Promise<Response>((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+  }
   if (f.format==='pdf') return http('/payment.pdf', {signal:init?.signal})
   return new Response(receipt(f), {headers:{'Content-Type':'image/png'}})
 }
@@ -236,7 +247,8 @@ async function comparison() {
   check(cells()[0].getBoundingClientRect().bottom <= cells()[1].getBoundingClientRect().top,'按弹窗宽度上下排列')
   modal.style.removeProperty('width')
   check(cells()[0].getBoundingClientRect().right <= cells()[1].getBoundingClientRect().left,'宽弹窗左右排列')
-  button('返回单件',modal).click(); await pause()
+  button('返回单件',modal).click()
+  await until(()=>modal.querySelector<HTMLImageElement>('.original-lightbox img')?.naturalWidth,'按需恢复单件预览')
   check(dialog()===modal && modal.querySelector('img')?.style.transform==='rotate(90deg)','返回原件的临时方向')
   await close()
   check(document.activeElement===thumb && offsets.every(([node,top])=>node.scrollTop===top),'回原缩略卡和滚动位置')
@@ -337,20 +349,75 @@ async function pageScroll() {
   check(workspace.scrollTop>100 && workspace.scrollTop<workspace.scrollHeight-workspace.clientHeight,'工作台实际滚到中部')
 }
 
+async function primaryPdfLifecycle() {
+  toggle()!.click()
+  await until(()=>cards().length===7,'展开主 PDF')
+  const trigger=button(deferred.original_name,pane())
+  trigger.scrollIntoView({block:'center'})
+  const pdfUrl=(root:ParentNode)=>root.querySelector('iframe')?.src.split('#')[0]
+  await until(()=>pdfUrl(trigger),'PDF 缩略图')
+  const thumbnail=pdfUrl(trigger)!
+  const revoked=new Set<string>()
+  const revoke=URL.revokeObjectURL
+  URL.revokeObjectURL=url=>{revoked.add(url);revoke(url)}
+  try {
+    await show(deferred)
+    await until(()=>pdfUrl(dialog()) && pdfUrl(dialog())!==thumbnail,'单件 PDF 预览')
+    const single=pdfUrl(dialog())!
+    button('并排对比',dialog()).click()
+    const primary=()=>cells().find(cell=>cell.dataset.digest===deferred.sha256)
+    await until(()=>primary() && pdfUrl(primary()!),'对比格 PDF 预览')
+    const compared=pdfUrl(primary()!)!
+    await toggleFile(deferred)
+    await until(()=>revoked.has(single) && revoked.has(compared),'隐藏主 PDF 后回收单件与对比预览 URL')
+    check(!revoked.has(thumbnail) && pdfUrl(trigger)===thumbnail,'保留仍在使用的缩略图')
+    holdPdf=true
+    await toggleFile(deferred)
+    await until(()=>pendingPdf,'重新勾选发起请求')
+    await toggleFile(deferred)
+    check(pendingPdf?.aborted,'取消主 PDF 的未完成请求')
+    holdPdf=false
+    await toggleFile(deferred)
+    await until(()=>primary() && pdfUrl(primary()!) && pdfUrl(primary()!)!==compared,'重新勾选后恢复 PDF')
+    await toggleFile(deferred)
+    button('返回单件',dialog()).click()
+    await until(()=>pdfUrl(dialog()) && pdfUrl(dialog())!==single,'从隐藏状态返回单件')
+    await close()
+  } finally { holdPdf=false; URL.revokeObjectURL=revoke }
+}
+
 async function multiple() {
   check(!dialog() && !document.querySelector('.compare-fields'),'对比按需开启')
+  const summary=()=>dialog()?.querySelector('.compare-fields-head span')?.textContent
   if (view==='compare-multi') {
     location.hash='materials'
     await until(()=>document.querySelector('.library-row'), '打开材料库')
     const selectRow=(f:SourceFile)=>document.querySelector<HTMLInputElement>('input[aria-label="选择 '+f.original_name+'"]')!.click()
     check(!document.querySelector('.library-selection')?.textContent?.includes('对比所选'),'未选时保持材料库布局')
     selectRow(payment); await pause(); selectRow(invoice); await pause()
+    const entries=[...document.querySelectorAll('button')].filter(b=>b.textContent==='对比所选')
+    check(entries.length===1 && entries[0].closest('.library-selection') && !entries[0].matches(':disabled'),
+      '含封板材料的多选只有一个可用的批量对比入口')
     button('对比所选').click()
     await until(()=>dialog()?.querySelectorAll('.compare-cell').length===2,'材料库对比所选')
-    check(dialog().querySelectorAll('.compare-fields tbody tr:first-child .field-difference').length===2 &&
-      dialog().querySelector('.compare-fields-head')?.textContent?.includes('差额 ¥38.00'), '单发票与单支付逐笔核对')
+    await until(()=>summary()?.includes('差额 ¥38.00'),'取得核定实付')
+    check(dialog().querySelectorAll('.compare-fields tbody tr:first-child .field-difference').length===2,'单发票与单支付逐笔核对')
     await close()
-    selectRow(payment); await pause(); selectRow(invoice); await pause()
+    selectRow(payment); await pause()
+    selectRow(firstReceipt); await pause(); selectRow(duplicateReceipt); await pause()
+    button('对比所选').click()
+    await until(()=>summary()==='发票票面 ¥128.00 · 支付合计 ¥128.00','同一流水的两份回单只计一笔')
+    check(cells()[0].dataset.digest===invoice.sha256 && cells().length===3,'发票居左，重复回单仍可逐份核对')
+    await toggleFile(firstReceipt); await toggleFile(duplicateReceipt)
+    check(cells().length===1 && summary()==='发票票面 ¥128.00 · 支付合计 ¥128.00','隐藏全部支付回单仍沿用完整范围')
+    await close()
+    selectRow(firstReceipt); await pause(); selectRow(duplicateReceipt); await pause()
+    selectRow(amountOnly); await pause()
+    button('对比所选').click()
+    await until(()=>summary()==='发票票面 ¥128.00 · 实付 待核对','只有识别金额的回单待核对')
+    check(dialog().querySelector('.compare-fields tbody td:last-child')?.textContent==='¥128.00','待核对材料保留识别原值')
+    await close()
+    selectRow(amountOnly); await pause(); selectRow(invoice); await pause()
     const pdfs=Array.from({length:5},(_,i)=>file(61+i,'payment','归档支付凭证 '+i+'.pdf'))
     files.push(...pdfs); sync()
     await until(()=>document.querySelector('input[aria-label="选择 '+pdfs[4].original_name+'"]'), '更新 PDF 候选')
@@ -364,14 +431,17 @@ async function multiple() {
     await until(()=>isRead(hidden) && dialog().querySelectorAll('iframe').length===4,'释放格位后才读新 PDF')
     location.hash='board'
     await until(()=>!dialog() && pane()?.querySelector('.review-heading h3')?.textContent===current.title,'离开材料库关闭对比')
+    await primaryPdfLifecycle()
   }
   button('同时核对',pane()).click()
   await until(()=>dialog()?.querySelectorAll('.compare-cell').length===4,'显示前四份')
   check([invoice,trip,payment,installment].every((f,i)=>choice(f).checked && cells()[i].dataset.digest===f.sha256) &&
     [deferred,order].every(f=>choice(f).disabled && !choice(f).checked), '按角色默认取前四份与延迟挂载')
   const amountRow=()=>dialog().querySelector('.compare-fields tbody tr')!
-  check(amountRow().querySelectorAll('td.field-difference').length===1 && amountRow().querySelector('td')?.classList.contains('field-difference') &&
-    dialog().querySelector('.compare-fields-head')?.textContent?.includes('支付合计 ¥140.00 · 差额 ¥12.00'), '一票多笔只标合计差额')
+  await until(()=>summary()==='发票票面 ¥128.00 · 支付合计 待核对','完整范围内实付高于票面，待核对')
+  check(!amountRow().querySelector('.field-difference'),'未核定前不标金额差额')
+  check([...dialog().querySelectorAll('.compare-caption b,.compare-fields td')].every(el=>getComputedStyle(el).userSelect==='text'),
+    '文件名与识别字段均能选中复制')
   await toggleFile(trip); await toggleFile(deferred)
   check([invoice,payment,installment,deferred].every((f,i)=>choice(f).checked && cells()[i].dataset.digest===f.sha256),
     '一票三笔支付按角色和原始次序排列')
@@ -393,6 +463,10 @@ async function multiple() {
 }
 
 async function run() {
+  if (view==='compare-multi') {
+    const setup=await http('/test-sources',{method:'POST',body:JSON.stringify(files)})
+    check(setup.ok,'载入后端支付证据样本')
+  }
   await import('../src/main')
   await until(()=>pane()?.querySelector('.review-heading h3')?.textContent===current.title,'加载工作台七份材料')
   if (scrollView) await pageScroll()

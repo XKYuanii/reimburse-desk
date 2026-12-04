@@ -434,7 +434,7 @@ body:has(dialog[open]) { overflow: hidden; }
 .setting-heading { display: flex; gap: 11px; align-items: center; margin-bottom: 18px; }
 .setting-heading h2 { font-size: 18px; line-height: 1.45; font-weight: 650; }
 .setting-symbol { display: grid; place-items: center; flex: none; width: 35px; height: 35px; border-radius: 10px; color: var(--accent-ink); background: var(--accent-soft); }
-.model-card, .model-card form, .model-card .settings-fields { display: flex; flex-direction: column; min-width: 0; }
+.model-card, .model-card form, .model-card .settings-fields, .model-intro { display: flex; flex-direction: column; min-width: 0; }
 .model-card .field-hint { margin: 4px 0 12px; overflow-wrap: anywhere; }
 .model-description { margin: 0 0 12px; color: var(--ink-secondary); line-height: 1.65; }
 .model-card .privacy-promise svg { flex-shrink: 0; }
@@ -501,6 +501,7 @@ body:has(dialog[open]) { overflow: hidden; }
 .privacy-list .toggle-row { border-bottom: 1px solid var(--border-hairline); padding: 9px 0; }
 .privacy-list legend { padding-bottom: 4px; }
 .model-actions { flex-wrap: wrap; justify-content: flex-end; margin-top: 16px; }
+.model-actions[hidden] { display: none; }
 .setting-feedback { margin-top: 11px; padding: 7px 9px; overflow-wrap: anywhere; }
 .success { color: var(--status-ok-fg); background: var(--status-ok-bg); }
 .failure { color: var(--status-danger-fg); background: var(--status-danger-bg); }
@@ -536,10 +537,9 @@ body:has(dialog[open]) { overflow: hidden; }
 .local-seal { display: grid; place-items: center; width: 54px; height: 54px; background: var(--accent-soft); color: var(--accent); border-radius: 16px; }
 
 @container (min-width: 821px) {
-  .settings-grid:not(:has(.disclosure[aria-expanded=true])) > .model-card { align-self: stretch; }
-  .settings-grid:has(.disclosure[aria-expanded=true]) .model-card:has(.disclosure[aria-expanded=false]) { min-height:var(--closed-model-height); }
-  .model-card:has(.disclosure[aria-expanded=false]) :is(form, .settings-fields) { flex: 1; }
-  .model-card .disclosure[aria-expanded=false] { margin-top: auto; }
+  .model-intro { margin-bottom: var(--model-intro-gap, 0px); }
+  .model-card .disclosure { margin-top: 0; }
+  .settings-grid:has(.model-actions[data-dirty=true]) .model-actions[hidden] { display: flex; visibility: hidden; }
 }
 @container (max-width: 820px) {
   .settings-grid { grid-template-columns: minmax(0, 1fr); }

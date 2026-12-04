@@ -1,5 +1,5 @@
-import { useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { canPreview, money, roleNames, type SourceFile } from '../api'
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { canPreview, money, request, roleNames, type SourceFile } from '../api'
 
 const limit = 4
 const resting = {scale:100, angle:0, x:0, y:0}
@@ -15,8 +15,24 @@ function RecognitionFields({files, scope}: {files: SourceFile[]; scope: SourceFi
   const invoices=scope.filter(f=>f.role==='invoice')
   const payments=scope.filter(f=>f.role==='payment')
   const invoice=invoices.length===1 ? invoices[0] : undefined
-  const paid=payments.length && payments.every(f=>amount(f)!=null) ? payments.reduce((sum,f)=>sum+amount(f)!,0) : null
-  const face=invoice && amount(invoice)
+  const [result,setResult]=useState<{scope:SourceFile[]; paid?:number|null}>()
+  const compareAmounts=!!invoice && payments.length>0
+  useEffect(()=>{
+    if (!compareAmounts) return
+    const controller=new AbortController()
+    async function readPayment() {
+      const response=await request('/comparison/payment',{method:'POST',signal:controller.signal,
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(scope.map(f=>f.sha256))})
+      const {paid_cents}:{paid_cents:number|null}=await response.json()
+      if (!controller.signal.aborted) setResult({scope,paid:paid_cents})
+    }
+    void readPayment().catch(()=>{if (!controller.signal.aborted) setResult({scope})})
+    return ()=>controller.abort()
+  },[scope,compareAmounts])
+  const current=result?.scope===scope ? result : undefined
+  const paid=current?.paid
+  const paymentLabel=!current ? '核对中…' : paid===undefined ? '暂无法核对' : paid===null ? '待核对' : money(paid)
+  const face=invoice?.status==='parsed' ? invoice.invoice?.amount_cents : null
   const different=face!=null && paid!=null && face!==paid
   const rows = [
     {name:'金额', value:(f:SourceFile)=>amount(f)==null ? '' : money(amount(f)!)},
@@ -27,7 +43,7 @@ function RecognitionFields({files, scope}: {files: SourceFile[]; scope: SourceFi
   ]
   return <div className="compare-fields"><div className="compare-fields-head"><h3>识别字段</h3>
     {invoice && payments.length>0 && <span className={different ? 'field-difference' : ''}>
-      发票票面 {money(face ?? null)} · {payments.length>1 ? '支付合计' : '实付'} {money(paid)}
+      发票票面 {face==null ? '待核对' : money(face)} · {payments.length>1 ? '支付合计' : '实付'} {paymentLabel}
       {different && ' · 差额 '+money(Math.abs(face!-paid!))}</span>}</div>
     <table><thead><tr><th scope="col">字段</th>{files.map(f=><th scope="col" key={f.sha256} title={f.original_name}>{roleNames[f.role]}</th>)}</tr></thead>
       <tbody>{rows.map((row,i)=>{
@@ -111,6 +127,6 @@ export function OriginalComparison({files:source,initial,protectedFile,renderAss
       }}/>同步缩放</label></fieldset>
     {visible.length ? <><div className="original-comparison">{visible.map(f=><CompareCell key={f.sha256} file={f} locked={protectedFile(f.sha256)}
       view={views[f.sha256] ?? resting} update={patch=>update(f.sha256,patch)} zoom={n=>zoom(f.sha256,n)} asset={renderAsset(f)}/>)}</div>
-      <RecognitionFields files={visible} scope={files}/></> : <p className="inset">请选择要对比的文件。</p>}
+      <RecognitionFields files={visible} scope={source}/></> : <p className="inset">请选择要对比的文件。</p>}
   </div>
 }

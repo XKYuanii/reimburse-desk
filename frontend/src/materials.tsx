@@ -503,7 +503,6 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
       <div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
       <div className="actions"><OriginalPreview file={file} refresh={refresh} locked={sealed.has(file.sha256)} label="查看原件"/><fieldset className="material-controls" disabled={sealed.has(file.sha256)}><RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
         {needsProductName(file) && <ProductNameAction file={file} locked={sealed.has(file.sha256)} jobs={titleJobs} />}
-        {checked.length>1 && <CompareOriginals files={checked} label="对比所选"/>}
       <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></fieldset></div>
     </div>})}
     {!list.length && (files.length > 0 ? <div className="library-empty empty-state"><Icon name="folder" size={28}/>

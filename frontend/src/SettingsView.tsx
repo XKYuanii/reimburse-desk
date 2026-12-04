@@ -247,14 +247,16 @@ function ModelCard({ saved, onSaved, describe, focused }: {
   }
 
   return <section className="card setting-card model-card" aria-labelledby="model-title">
-    <CardTitle icon="spark" title="视觉多模态识图" id="model-title" />
-    <p className="model-description">本地识别失败时，将获准的截图原图发送给视觉模型。XML、OFD 和文字 PDF 仅在本机处理。</p>
-    {saved.base_url.startsWith('http://') && <p className="restart-note">旧端点已停止外发，请将服务地址升级为 HTTPS。</p>}
     <form ref={form} noValidate onSubmit={e => { e.preventDefault(); void submit('save') }}>
       <fieldset className="settings-fields" disabled={!!action}>
-        <Toggle label="启用视觉识图" hint="可分别设置允许发送的图片类型" checked={draft.enabled}
-          change={value => { update({enabled: value}); if (value) setExpanded(true) }} />
-        <FeedbackLine id={errorId} result={result} model="vision" locate={locate} />
+        <div className="model-intro">
+          <CardTitle icon="spark" title="视觉多模态识图" id="model-title" />
+          <p className="model-description">本地识别失败时，将获准的截图原图发送给视觉模型。XML、OFD 和文字 PDF 仅在本机处理。</p>
+          {saved.base_url.startsWith('http://') && <p className="restart-note">旧端点已停止外发，请将服务地址升级为 HTTPS。</p>}
+          <Toggle label="启用视觉识图" hint="可分别设置允许发送的图片类型" checked={draft.enabled}
+            change={value => { update({enabled: value}); if (value) setExpanded(true) }} />
+          <FeedbackLine id={errorId} result={result} model="vision" locate={locate} />
+        </div>
         <button className="disclosure" type="button" aria-expanded={expanded} aria-controls="vision-options"
           onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
         <div id="vision-options" hidden={!expanded}>
@@ -280,11 +282,11 @@ function ModelCard({ saved, onSaved, describe, focused }: {
               checked={draft[name]} change={value => update({[name]: value})} />)}
           </fieldset>
         </div>
-        {(expanded || dirty) && <div className="model-actions">
+        <div className="model-actions" data-dirty={dirty} hidden={!expanded && !dirty}>
           {expanded && <button type="button" className="btn secondary" onClick={() => void submit('test')}>
             <Icon name="link" size={15} />{action === 'test' ? '测试中…' : '测试连通性'}</button>}
           <button className="btn primary" disabled={!dirty}>{action === 'save' ? '正在保存…' : '保存识别设置'}</button>
-        </div>}
+        </div>
       </fieldset>
     </form>
   </section>
@@ -352,17 +354,19 @@ function TextModelCard({ saved, onSaved, onUsage, describe, focused }: {
   }
 
   return <section className="card setting-card model-card" aria-labelledby="text-model-title">
-    <CardTitle icon="book" title="纯文本字段整理" id="text-model-title" />
-    <p className="model-description">仅发送脱敏后的识别文本，用于整理字段或辅助归集。</p>
     <form ref={form} key={saved.base_url} noValidate onChange={() => { setDirty(true); setFeedback(null) }}
       onSubmit={event => { event.preventDefault(); void submit('save') }}>
       <fieldset className="settings-fields" disabled={!!busy}>
-        <Toggle label="启用字段整理" hint="默认关闭 · 仅缺关键字段时按需触发" checked={enabled}
-          change={value => { setEnabled(value); if (value) setExpanded(true) }} />
-        <Toggle label="大模型辅助归集" hint="仅在点击分析时发送脱敏摘要，归集建议需手动确认。" checked={assist}
-          disabled={!enabled} change={setAssist} />
-        <p className="field-hint">模型 {saved.model || '未配置'} · 本月 {saved.usage.calls} / {saved.monthly_max_calls} 次</p>
-        <FeedbackLine id={errorId} result={feedback} model="text" locate={locate} />
+        <div className="model-intro">
+          <CardTitle icon="book" title="纯文本字段整理" id="text-model-title" />
+          <p className="model-description">仅发送脱敏后的识别文本，用于整理字段或辅助归集。</p>
+          <Toggle label="启用字段整理" hint="默认关闭 · 仅缺关键字段时按需触发" checked={enabled}
+            change={value => { setEnabled(value); if (value) setExpanded(true) }} />
+          <Toggle label="大模型辅助归集" hint="仅在点击分析时发送脱敏摘要，归集建议需手动确认。" checked={assist}
+            disabled={!enabled} change={setAssist} />
+          <p className="field-hint">模型 {saved.model || '未配置'} · 本月 {saved.usage.calls} / {saved.monthly_max_calls} 次</p>
+          <FeedbackLine id={errorId} result={feedback} model="text" locate={locate} />
+        </div>
         <button type="button" className="disclosure" aria-expanded={expanded} aria-controls="text-model-options"
           onClick={() => setExpanded(!expanded)}>{expanded ? '收起连接配置' : '展开连接配置'} <Icon name="chevron" size={16} /></button>
         <div id="text-model-options" hidden={!expanded}><div className="model-fields">
@@ -384,10 +388,10 @@ function TextModelCard({ saved, onSaved, onUsage, describe, focused }: {
             }}>{clearKey ? '撤销清除' : '清除密钥'}</button>}
             <small>变更端点后需重新输入密钥。测试连接计入月度上限。</small>
           </div></div></div>
-        {(expanded || dirty) && <div className="model-actions">
+        <div className="model-actions" data-dirty={dirty} hidden={!expanded && !dirty}>
           {expanded && <button type="button" className="btn secondary" onClick={() => void submit('test')}>
             <Icon name="link" size={15} />{busy === 'test' ? '测试中…' : '测试连接'}</button>}
-          <button className="btn primary" disabled={!dirty}>保存纯文本设置</button></div>}
+          <button className="btn primary" disabled={!dirty}>保存纯文本设置</button></div>
       </fieldset>
     </form>
   </section>
@@ -516,7 +520,7 @@ function BackupCard({ storage, describe, notify }: { storage: StorageStats; desc
       <div aria-live="polite">{report && <div className={'verify-report ' + (report.ok ? 'success' : 'failure')}>
         <strong><Icon name={report.ok ? 'circleCheck' : 'info'} size={15} />{report.ok ? '校验通过' : '校验失败'}</strong>
         <small>{filename}</small>
-        {report.ok ? <p>数据库完整、文件校验通过。原件 {report.counts.originals} 份、含事由行程单 {report.counts.derived} 份、识别副本 {report.counts.ocr_staging} 份。</p>
+        {report.ok ? <p>数据库完整、文件校验通过。原件 {report.counts.originals} 份、事由文件 {report.counts.derived} 份、识别副本 {report.counts.ocr_staging} 份。</p>
           : report.errors.map((error, i) => <p key={i}>{friendlyMessage(error, '备份文件无法通过校验，请重新选择备份包')}</p>)}</div>}</div>
     </div>
     <details className="restore-guide"><summary>从备份恢复工作区</summary><p>先校验备份并退出托盘中的报销台，再使用项目的离线恢复命令。恢复工具会保留原工作区目录。</p>
@@ -591,17 +595,18 @@ export function SettingsView({section, modelFocus, notify}: {section:string|null
   useLayoutEffect(()=>{
     const grid=modelGrid.current
     if (!grid) return
-    // Remember the shared resting height. A disclosure changes only its own card.
+    const intros=Array.from(grid.querySelectorAll<HTMLElement>('.model-intro'))
+    // The intro keeps its intrinsic height at every width, including while the form is open.
     const measure=()=>{
-      if (grid.querySelector('.disclosure[aria-expanded=true]')) return
-      const card=grid.querySelector('.model-card')
-      if (card) grid.style.setProperty('--closed-model-height', card.getBoundingClientRect().height+'px')
+      const heights=intros.map(intro=>intro.getBoundingClientRect().height)
+      const tallest=Math.max(...heights)
+      intros.forEach((intro,i)=>intro.style.setProperty('--model-intro-gap',tallest-heights[i]+'px'))
     }
     measure()
     const observer=new ResizeObserver(measure)
-    for (const card of grid.children) observer.observe(card)
+    for (const intro of intros) observer.observe(intro)
     return ()=>observer.disconnect()
-  },[tab,!!data])
+  },[tab,!!data,data?.text_llm?.base_url,restricted])
   let content: ReactNode
   if (restricted) {
     content = <section className="card local-only"><span className="local-seal"><Icon name="lock" size={27} /></span>

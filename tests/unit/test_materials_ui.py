@@ -7,6 +7,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,9 +111,31 @@ def run_page(tmp_path, entry, expected, snapshot=None, view="", window_size=None
                     encoding="utf-8")
     # A loopback origin exercises the desktop management session. API responses stay in memory.
     completed = Queue()
+    if view == "compare-multi":
+        from backend.api.routes import comparison_payment
+        from backend.core.models import SourceFile
+        from backend.infra.db import Database
+
+        comparison_db = Database(tmp_path / "comparison.sqlite")
+        comparison_db.initialize()
 
     class PageHandler(SimpleHTTPRequestHandler):
         def do_POST(self):
+            if view == "compare-multi" and self.path in ("/test-sources", "/api/comparison/payment"):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/test-sources":
+                    records = [SourceFile.model_validate(row) for row in body]
+                    with comparison_db.transaction(write=True) as db:
+                        db.executemany("INSERT INTO sources VALUES (?,?,?)",
+                                       [(r.sha256, r.role, r.source_json()) for r in records])
+                    result = {}
+                else:
+                    result = comparison_payment(body, SimpleNamespace(db=comparison_db))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode())
+                return
             if self.path != "/test-result":
                 self.send_error(404)
                 return

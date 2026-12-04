@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from backend.core.capture import DeviceName, GroupMode
+from backend.core.bundler import transaction_payment
 from backend.core.matcher import invoice_index
 from backend.core.models import (AutoOrientation, BatchDelete, Category, Cents, Digest, ExpenseAttachment, ExpenseFields,
                                  ExpectedProgress, ManualOrientation, OrientationRequest, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title, Version)
@@ -334,6 +335,14 @@ def import_file(file: UploadFile, response: Response, app: AppService, request: 
 def list_files(app: AppService):
     with app.db.transaction() as db:
         return sources(db)
+
+
+@router.post("/comparison/payment")
+def comparison_payment(hashes: list[Digest], app: AppService):
+    with app.db.transaction() as db:
+        files = [source(db, digest) for digest in dict.fromkeys(hashes)]
+    paid, _ = transaction_payment(files, {})
+    return {"paid_cents": paid}
 
 
 @router.get("/files/{digest}")
