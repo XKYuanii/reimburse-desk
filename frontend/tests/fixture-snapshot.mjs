@@ -1,4 +1,5 @@
 import {readFile, writeFile} from 'node:fs/promises'
+import {dirname,join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 
 const [portFile, url, size, snapshot] = process.argv.slice(2)
@@ -26,15 +27,38 @@ async function command(method, params = {}) {
   socket.send(JSON.stringify({id:requestId,method,params}))
   return reply
 }
+async function capture(path) {
+  const {data}=await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false})
+  await writeFile(path,Buffer.from(data,'base64'))
+}
+async function gesture({action,x,y,dy}) {
+  const mouse=params=>command('Input.dispatchMouseEvent',{x,y,...params})
+  if (action==='drag') {
+    await mouse({type:'mouseMoved'})
+    await mouse({type:'mousePressed',button:'left',buttons:1,clickCount:1})
+    await mouse({type:'mouseMoved',x:x-35,y:y-45,button:'left',buttons:1})
+    await mouse({type:'mouseReleased',x:x-35,y:y-45,button:'left',buttons:0,clickCount:1})
+  } else {
+    await mouse({type:'mouseWheel',deltaX:0,deltaY:dy,modifiers:action==='ctrl-wheel'?2:0})
+  }
+  await command('Runtime.evaluate',{expression:'delete document.documentElement.dataset.fixtureGesture'})
+}
 try {
   const [width,height] = size.split(',').map(Number)
+  socket.addEventListener('message',event=>{
+    const {method,params}=JSON.parse(event.data)
+    if (method==='Runtime.consoleAPICalled' && params.args[0]?.value==='layout') console.log(...params.args.map(arg=>arg.value))
+  })
+  await command('Runtime.enable')
   await command('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})
   await command('Page.navigate',{url})
   // Keep the viewport override active through the assertions. Chrome clears it on disconnect.
   let done
   while (!done) {
     await delay(50)
-    done = (await command('Runtime.evaluate',{expression:'document.documentElement?.dataset.fixtureResult'})).result.value
+    const state=(await command('Runtime.evaluate',{expression:'({...document.documentElement?.dataset})',returnByValue:true})).result.value
+    if (state?.fixtureGesture) await gesture(JSON.parse(state.fixtureGesture))
+    done=state?.fixtureResult
   }
   if (snapshot && done.endsWith('-passed')) {
     const view=new URL(url).searchParams.get('view')
@@ -45,12 +69,15 @@ try {
         await new Promise(requestAnimationFrame)
       })()`})
     }
+    await capture(snapshot)
     if (view==='compare-multi') {
-      // Chrome paints embedded PDFs in a separate compositor after the iframe is attached.
-      await delay(1000)
+      await command('Runtime.evaluate',{awaitPromise:true,expression:`(async()=>{
+        document.querySelector('.compare-fields-head button').click()
+        await new Promise(requestAnimationFrame)
+        await new Promise(requestAnimationFrame)
+      })()`})
+      await capture(join(dirname(snapshot),'compare-fields-collapsed.png'))
     }
-    const {data} = await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false})
-    await writeFile(snapshot,Buffer.from(data,'base64'))
   }
   process.stdout.write(done)
 } finally { socket.close() }

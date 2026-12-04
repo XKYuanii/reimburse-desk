@@ -3,8 +3,10 @@
 from collections import defaultdict
 import os
 import re
+import struct
 import subprocess
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Protocol
 
 
@@ -13,6 +15,23 @@ class OCRProvider(Protocol):
 
 
 class LocalOCR:
+    _pdf_slots = BoundedSemaphore(2)
+
+    @classmethod
+    def pdf_page(cls, data: bytes, page: int) -> bytes:
+        with cls._pdf_slots:
+            try:
+                result = cls.run_bytes(["-FromStdin", "-PdfPage", str(page)], data)
+            except RuntimeError as exc:
+                raise ValueError("此 PDF 无法生成高清预览") from exc
+        if page:
+            if len(result) < 24 or not result.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("无法生成 PDF 页面 PNG")
+            width, height = struct.unpack_from(">II", result, 16)
+            if not (0 < width <= 2400 and 0 < height <= 2400):
+                raise ValueError("PDF 页面尺寸超限")
+        return result
+
     def recognize(self, path: Path) -> str:
         return self._run([str(path.resolve())])
 
@@ -140,6 +159,8 @@ class LocalOCR:
             raise RuntimeError("Windows OCR 超时") from exc
         except OSError as exc:
             raise RuntimeError("无法启动 Windows OCR") from exc
+        if result.returncode == 6:
+            raise IndexError("PDF 页码超出范围")
         if result.returncode == 2:
             raise RuntimeError("Windows OCR 缺少可用的识别语言包，请在 Windows 语言设置中安装")
         if result.returncode == 4:

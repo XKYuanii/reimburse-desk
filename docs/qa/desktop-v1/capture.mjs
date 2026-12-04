@@ -372,20 +372,25 @@ async function capture() {
     assert.ok(names.length && !names.some(n=>/simsun|宋体/i.test(n)),selector+' '+names)
     console.log(selector+'  '+names.join(' / '))
   }
-  async function pageEdges(panel) {
+  async function pageEdges(panel, fits = false) {
     const geometry=await evaluate(`(() => {
       const workspace=document.querySelector('.workspace'), main=workspace.querySelector('main')
       const style=getComputedStyle(main), box=document.querySelector('${panel}')
       const last=main.lastElementChild.getBoundingClientRect().bottom
-      return {engine:document.querySelector('.engine-card').getBoundingClientRect().bottom,
+      const card=box.closest('.board-list,.review-pane,.library,.inbox-panel')
+      return {bottom:card.getBoundingClientRect().bottom,engine:document.querySelector('.engine-card').getBoundingClientRect().bottom,
+        overflow:workspace.scrollHeight-workspace.clientHeight, inset:style.paddingBottom,
+        sidebarInset:getComputedStyle(document.querySelector('.sidebar')).paddingBottom,
         inner:box.scrollHeight-box.clientHeight, left:style.paddingLeft, right:style.paddingRight,
-        extra:workspace.scrollHeight-Math.max(workspace.clientHeight,last-workspace.getBoundingClientRect().top+
-          workspace.scrollTop+parseFloat(style.paddingBottom))}
+        extra:workspace.scrollHeight-(last-workspace.getBoundingClientRect().top+workspace.scrollTop+parseFloat(style.paddingBottom))}
     })()`)
     assert.ok(geometry.inner<=1,panel+' 内部无滚动条')
     assert.equal(geometry.left,geometry.right,panel+' 横向内距')
+    assert.equal(geometry.inset,geometry.sidebarInset,panel+' 底部内距')
     assert.ok(Math.abs(geometry.extra)<=1,panel+' 页面底部空白')
-    return geometry.engine
+    if (fits) assert.equal(geometry.overflow,0,panel+' 短内容整页高度')
+    if (!geometry.overflow) assert.ok(Math.abs(geometry.bottom-geometry.engine)<=0.5,panel+' 与侧栏底边齐平')
+    return geometry.bottom
   }
   async function clearMaterialFilter() {
     await change('[aria-label="搜索材料"]','无匹配材料')
@@ -555,6 +560,7 @@ async function capture() {
   const afterPairing='手机上传的材料会自动显示在这里。'
   const inboxPanelTop=()=>evaluate('document.querySelector(".inbox-panel").getBoundingClientRect().top')
   async function inboxStateShot(name,offTop) {
+    await pageEdges('.inbox-panel',true)
     const top=await inboxPanelTop()
     assert.equal(top,offTop,name+' panel top vs inbox-off')
     console.log(name+' top='+top+'px, inbox-off top='+offTop+'px')
@@ -562,7 +568,7 @@ async function capture() {
   }
   async function inboxOff() {
     await go('inbox','document.querySelector(".inbox-status a")?.textContent==="前往开启"')
-    await pageEdges('.inbox-panel')
+    await pageEdges('.inbox-panel',true)
     assert.equal(await evaluate('document.querySelector(".inbox-panel .empty-state strong")?.textContent'),'暂无手机来件')
     assert.equal(await inboxEmptyText(),beforePairing)
     assert.equal(await evaluate('getComputedStyle(document.querySelector(".inbox-panel>.section-head")).borderBottomWidth'),'1px')
@@ -651,20 +657,20 @@ async function capture() {
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state strong")?.textContent'),'暂无报销事项')
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state p")?.textContent'),'拖入报销材料可自动创建草稿，也可点击「新建事项」。')
     assert.equal(await evaluate('document.querySelectorAll(".board-list :is(table,.table-foot,.list-tools,.export),.workspace-path").length'),0)
-    await pageEdges('.board-list')
+    await pageEdges('.board-list',true)
     await equalEdges('board empty',boardCards)
     if (!layoutOnly) await shot('board-empty.png',1240,800)
     await go('materials','document.querySelector(".library-empty strong")?.textContent==="暂无材料"')
     assert.equal(await evaluate('document.querySelector(".library-empty p")?.textContent'),'拖入或选择 PDF、OFD、XML 或图片后，可在这里查看原件。')
     assert.ok(await evaluate('document.querySelector(".library-empty").getBoundingClientRect().height>=180'))
     await toolbar(34)
-    const fitBottom=await pageEdges('.library')
+    const libraryBottom=await pageEdges('.library',true)
     await shot('materials-empty.png',1240,800)
     if (layoutOnly) {
       await about()
       assert.equal(await evaluate('getComputedStyle(document.querySelector("main")).paddingBottom'),'32px')
       const engineBottom=await evaluate('document.querySelector(".engine-card").getBoundingClientRect().bottom')
-      assert.equal(engineBottom,fitBottom,'settings vs materials engine bottom')
+      assert.ok(Math.abs(engineBottom-libraryBottom)<=0.5,'settings engine vs materials panel bottom')
       console.log(`1240x800 settings engine bottom=${engineBottom}px, main bottom padding=32px`)
     }
   }
@@ -1027,6 +1033,7 @@ async function capture() {
   const received=await localApi('/capture',{method:'POST',headers:{'X-Device-Token':device.token},body:form})
   await wait('document.querySelector(".inbox-row a")?.textContent==="手机收件样本.jpg"')
   assert.equal(await evaluate('getComputedStyle(document.querySelector(".inbox-row")).borderTopWidth'),'0px')
+  await pageEdges('.inbox-panel',true)
   await shot('inbox-received.png',1240,800)
   const nextPoll=async count=>{for(let i=0;i<90 && polls.length<count;i++)await delay(80);assert.ok(polls.length>=count)}
   await nextPoll(3)
@@ -1043,6 +1050,7 @@ async function capture() {
   assert.equal(probes.length,hiddenProbes+1)
   console.log('desktop-window-visible IPC: hidden 5400ms, 0 polls; restored 400ms, 1 poll; idle/active='+[idle,working].map(n=>n.toFixed(2)).join('/')+'s')
   await go('materials?file='+received.sha256,'document.querySelector(".library-row .file-info")?.textContent.includes("正在识别中…")')
+  await pageEdges('.library',true)
   await shot('materials-recognizing.png',1240,800)
   server.stdin.write('title-only\n')
   await wait('!document.querySelector(".library-row .file-info").textContent.includes("正在识别中…")')

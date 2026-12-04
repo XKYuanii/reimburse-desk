@@ -1,9 +1,27 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { canPreview, money, request, roleNames, type SourceFile } from '../api'
 
 const limit = 4
-const resting = {scale:100, angle:0, x:0, y:0}
-type View = typeof resting
+type View = {scale:number; angle:number; mode:'fit'|'width'}
+const resting:View = {scale:100, angle:0, mode:'fit'}
+const zoomSteps = [50,75,100,125,150,200,300,400,500,600]
+export type PageLayout = View & {setPageCount:(count:number)=>void}
+type RenderAsset = (file:SourceFile, layout:PageLayout)=>ReactNode
+
+export function ComparisonPage({layout, size, children}: {
+  layout:PageLayout; size?:{width:number; height:number}; children:ReactNode
+}) {
+  const {angle,mode,scale} = layout
+  const turned = angle%180!==0
+  const ratio = size && (turned ? size.height/size.width : size.width/size.height)
+  const scaledWidth = `calc(var(--pane-width) * ${scale/100})`
+  const scaledHeight = `calc(var(--pane-height) * ${scale/100})`
+  const width = ratio && mode==='fit' ? `min(${scaledWidth}, calc(${scaledHeight} * ${ratio}))` : scaledWidth
+  return <div className="compare-page" style={{width,aspectRatio:ratio,height:ratio ? undefined : scaledHeight}}>
+    <div className={'compare-sheet'+(turned ? ' quarter-turn' : '')}
+      style={{transform:angle ? 'rotate('+angle+'deg)' : undefined}}>{children}</div>
+  </div>
+}
 
 function amount(file: SourceFile) {
   if (file.role === 'invoice') return file.invoice?.amount_cents ?? file.amount_cents
@@ -11,7 +29,10 @@ function amount(file: SourceFile) {
   return file.amount_cents
 }
 
-function RecognitionFields({files, scope}: {files: SourceFile[]; scope: SourceFile[]}) {
+function RecognitionFields({files, scope, expanded, toggle}: {
+  files:SourceFile[]; scope:SourceFile[]; expanded:boolean; toggle:()=>void
+}) {
+  const tableId = useId()
   const invoices=scope.filter(f=>f.role==='invoice')
   const payments=scope.filter(f=>f.role==='payment')
   const invoice=invoices.length===1 ? invoices[0] : undefined
@@ -44,8 +65,10 @@ function RecognitionFields({files, scope}: {files: SourceFile[]; scope: SourceFi
   return <div className="compare-fields"><div className="compare-fields-head"><h3>识别字段</h3>
     {invoice && payments.length>0 && <span className={different ? 'field-difference' : ''}>
       发票票面 {face==null ? '待核对' : money(face)} · {payments.length>1 ? '支付合计' : '实付'} {paymentLabel}
-      {different && ' · 差额 '+money(Math.abs(face!-paid!))}</span>}</div>
-    <table><thead><tr><th scope="col">字段</th>{files.map(f=><th scope="col" key={f.sha256} title={f.original_name}>{roleNames[f.role]}</th>)}</tr></thead>
+      {different && ' · 差额 '+money(Math.abs(face!-paid!))}</span>}
+    <button type="button" className="text-button" aria-controls={tableId} aria-expanded={expanded} onClick={toggle}>
+      {expanded ? '收起字段' : '展开字段'}</button></div>
+    <table id={tableId} hidden={!expanded}><thead><tr><th scope="col">字段</th>{files.map(f=><th scope="col" key={f.sha256} title={f.original_name}>{roleNames[f.role]}</th>)}</tr></thead>
       <tbody>{rows.map((row,i)=>{
         const values=files.map(row.value)
         if (i>2 && !values.some(Boolean)) return null
@@ -59,40 +82,90 @@ function RecognitionFields({files, scope}: {files: SourceFile[]; scope: SourceFi
       })}</tbody></table></div>
 }
 
-function CompareCell({file,locked,view,update,zoom,asset}: {
-  file:SourceFile; locked:boolean; view:View; update:(patch:Partial<View>)=>void; zoom:(scale:number)=>void; asset:ReactNode
+function CompareCell({file,locked,view,update,renderAsset}: {
+  file:SourceFile; locked:boolean; view:View; update:(patch:Partial<View>)=>void; renderAsset:RenderAsset
 }) {
-  const drag=useRef<{id:number; left:number; top:number}|null>(null)
-  const [browsePdf,setBrowsePdf]=useState(false)
-  const previewable=canPreview(file)
+  const viewport = useRef<HTMLDivElement>(null)
+  const drag = useRef<{id:number; x:number; y:number; left:number; top:number}|null>(null)
+  const anchor = useRef<{page:Element; x:number; y:number; clientX:number; clientY:number}|null>(null)
+  const [pageCount,setPageCount] = useState(0)
+  const previewable = canPreview(file)
+
+  useLayoutEffect(()=>{
+    const pane = viewport.current!
+    function measure() {
+      pane.style.setProperty('--pane-width',pane.clientWidth+'px')
+      pane.style.setProperty('--pane-height',pane.clientHeight+'px')
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(pane)
+    return ()=>observer.disconnect()
+  },[])
+
+  useLayoutEffect(()=>{
+    const pane = viewport.current!
+    const point = anchor.current
+    if (point?.page.isConnected) {
+      const rect = point.page.getBoundingClientRect()
+      pane.scrollBy(rect.left+rect.width*point.x-point.clientX, rect.top+rect.height*point.y-point.clientY)
+    }
+    anchor.current = null
+    function wheel(event:WheelEvent) {
+      if (!event.ctrlKey || !previewable) return
+      event.preventDefault()
+      const delta = event.deltaY * (event.deltaMode===1 ? 16 : event.deltaMode===2 ? pane.clientHeight : 1)
+      const scale = Math.max(50,Math.min(600, Math.round(view.scale*Math.exp(-delta/500))))
+      if (scale===view.scale) return
+      const page = (event.target as Element).closest('.compare-page') ?? pane.querySelector('.compare-page')
+      if (page) {
+        const rect = page.getBoundingClientRect()
+        anchor.current = {page, x:(event.clientX-rect.left)/rect.width, y:(event.clientY-rect.top)/rect.height,
+          clientX:event.clientX, clientY:event.clientY}
+      }
+      update({scale})
+    }
+    pane.addEventListener('wheel',wheel,{passive:false})
+    return ()=>pane.removeEventListener('wheel',wheel)
+  },[view,update,previewable])
+
+  function reset(mode:View['mode']) {
+    update({mode,scale:100,angle:0})
+    viewport.current?.scrollTo(0,0)
+  }
   return <section className="compare-cell" aria-label={file.original_name} data-digest={file.sha256}>
-    <div className="compare-caption"><b title={file.original_name}>{file.original_name}</b>{locked && <small>关联事项受保护</small>}</div>
-    <div className="compare-viewport" tabIndex={previewable ? 0 : undefined} aria-label={previewable?'平移 '+file.original_name:undefined}
+    <div className="compare-caption"><b title={file.original_name}>{file.original_name}</b>
+      {pageCount>0 && <small>共 {pageCount} 页</small>}{locked && <small>关联事项受保护</small>}</div>
+    <div ref={viewport} className="compare-viewport" tabIndex={previewable ? 0 : undefined} aria-label={previewable?'平移 '+file.original_name:undefined}
       onKeyDown={e=>{
         if (e.target!==e.currentTarget || !previewable) return
-        const offsets:Record<string,[number,number]>={ArrowLeft:[-24,0],ArrowRight:[24,0],ArrowUp:[0,-24],ArrowDown:[0,24]}
+        const offsets:Record<string,[number,number]>={ArrowLeft:[-32,0],ArrowRight:[32,0],ArrowUp:[0,-32],ArrowDown:[0,32]}
         const delta=offsets[e.key]
-        if (delta) { e.preventDefault(); update({x:view.x+delta[0],y:view.y+delta[1]}) }
+        if (delta) { e.preventDefault(); e.currentTarget.scrollBy(...delta) }
       }}
       onPointerDown={e=>{
-        if (!previewable || browsePdf || e.button!==0 || (e.target as Element).closest('button,a,summary')) return
-        drag.current={id:e.pointerId,left:e.clientX-view.x,top:e.clientY-view.y}
-        e.currentTarget.setPointerCapture(e.pointerId)
+        if (!previewable || e.pointerType==='touch' || e.button!==0 || !(e.target as Element).closest('.compare-page')) return
+        const pane=e.currentTarget
+        pane.focus({preventScroll:true})
+        drag.current={id:e.pointerId,x:e.clientX,y:e.clientY,left:pane.scrollLeft,top:pane.scrollTop}
+        pane.setPointerCapture(e.pointerId)
+        pane.classList.add('grabbing')
+        e.preventDefault()
       }}
       onPointerMove={e=>{
         const start=drag.current
-        if (start?.id===e.pointerId) update({x:e.clientX-start.left,y:e.clientY-start.top})
+        if (start?.id===e.pointerId) e.currentTarget.scrollTo(start.left+start.x-e.clientX,start.top+start.y-e.clientY)
       }}
-      onLostPointerCapture={()=>{drag.current=null}}>
-      <div className={'compare-media'+(browsePdf?' browse-pdf':'')} style={{transform:
-        'translate('+view.x+'px,'+view.y+'px) scale('+view.scale/100+') rotate('+view.angle+'deg)'}}>{asset}</div>
+      onLostPointerCapture={e=>{drag.current=null; e.currentTarget.classList.remove('grabbing')}}>
+      <div className="compare-media">{renderAsset(file,{...view,setPageCount})}</div>
     </div>
     {previewable && <div className="compare-controls">
-      <button aria-label="缩小" disabled={view.scale<=50} onClick={()=>zoom(view.scale-25)}>−</button>
-      <button title="恢复适应大小和方向" onClick={()=>{update(resting);zoom(100)}}>{view.scale===100?'适应':view.scale+'%'}</button>
-      <button aria-label="放大" disabled={view.scale>=300} onClick={()=>zoom(view.scale+25)}>＋</button>
+      <button aria-pressed={view.mode==='fit'} onClick={()=>reset('fit')}>适应</button>
+      <button aria-pressed={view.mode==='width'} onClick={()=>reset('width')}>铺宽</button>
+      <button aria-label="缩小" disabled={view.scale<=50} onClick={()=>update({scale:zoomSteps.filter(n=>n<view.scale).at(-1)})}>−</button>
+      <button title="恢复大小和方向" onClick={()=>reset(view.mode)}>{view.scale}%</button>
+      <button aria-label="放大" disabled={view.scale>=600} onClick={()=>update({scale:zoomSteps.find(n=>n>view.scale)})}>＋</button>
       <button aria-label="顺时针旋转" onClick={()=>update({angle:(view.angle+90)%360})}>↻</button>
-      {file.format.toLowerCase()==='pdf' && <button aria-pressed={browsePdf} onClick={()=>setBrowsePdf(!browsePdf)}>浏览 PDF</button>}
     </div>}
   </section>
 }
@@ -102,20 +175,26 @@ const byRole = (list:SourceFile[]) => list.map((f,i)=>({f,i}))
   .sort((a,b)=>(roleRank[a.f.role] ?? 9)-(roleRank[b.f.role] ?? 9) || a.i-b.i).map(x=>x.f)
 
 export function OriginalComparison({files:source,initial,protectedFile,renderAsset}: {
-  files:SourceFile[]; initial:string[]; protectedFile:(hash:string)=>boolean; renderAsset:(file:SourceFile)=>ReactNode
+  files:SourceFile[]; initial:string[]; protectedFile:(hash:string)=>boolean; renderAsset:RenderAsset
 }) {
   // The invoice is the reference document, so it always leads; files keep their own order within a role.
   const files=byRole(source)
   const [selected,setSelected]=useState(()=>byRole(initial.flatMap(hash=>source.find(f=>f.sha256===hash) ?? [])).map(f=>f.sha256).slice(0,limit))
   const [views,setViews]=useState<Record<string,View>>({})
   const [sync,setSync]=useState(false)
+  const [expanded,setExpanded]=useState(true)
   const visible=files.filter(f=>selected.includes(f.sha256))
-  const update=(hash:string,patch:Partial<View>)=>setViews(old=>({...old,[hash]:{...resting,...old[hash],...patch}}))
-  function zoom(hash:string,scale:number,all=sync) {
-    setViews(old=>({...old,...Object.fromEntries((all ? files.map(f=>f.sha256) : [hash])
-      .map(h=>[h,{...resting,...old[h],scale}]))}))
+  function update(hash:string,patch:Partial<View>,all=sync) {
+    setViews(old=>{
+      const next={...old,[hash]:{...resting,...old[hash],...patch}}
+      if (all && (patch.scale!==undefined || patch.mode!==undefined)) {
+        const {scale,mode}=next[hash]
+        for (const f of files) next[f.sha256]={...resting,...next[f.sha256],scale,mode}
+      }
+      return next
+    })
   }
-  return <div className="multi-comparison" style={{'--compare-count':Math.max(1,visible.length)} as CSSProperties}>
+  return <div className={'multi-comparison'+(expanded ? '' : ' fields-collapsed')} style={{'--compare-count':Math.max(1,visible.length)} as CSSProperties}>
     <fieldset className="compare-choices"><legend className="visually-hidden">显示文件，最多四份</legend>
       {files.map(f=><label key={f.sha256} title={f.original_name}><input type="checkbox" value={f.sha256}
         checked={selected.includes(f.sha256)} disabled={!selected.includes(f.sha256) && visible.length>=limit}
@@ -123,10 +202,10 @@ export function OriginalComparison({files:source,initial,protectedFile,renderAss
         <span>{f.original_name}</span></label>)}
       <label className="sync-zoom"><input type="checkbox" checked={sync} onChange={e=>{
         setSync(e.target.checked)
-        if(e.target.checked && visible.length) zoom(visible[0].sha256,views[visible[0].sha256]?.scale ?? 100,true)
+        if(e.target.checked && visible.length) update(visible[0].sha256,views[visible[0].sha256] ?? resting,true)
       }}/>同步缩放</label></fieldset>
     {visible.length ? <><div className="original-comparison">{visible.map(f=><CompareCell key={f.sha256} file={f} locked={protectedFile(f.sha256)}
-      view={views[f.sha256] ?? resting} update={patch=>update(f.sha256,patch)} zoom={n=>zoom(f.sha256,n)} asset={renderAsset(f)}/>)}</div>
-      <RecognitionFields files={visible} scope={source}/></> : <p className="inset">请选择要对比的文件。</p>}
+      view={views[f.sha256] ?? resting} update={patch=>update(f.sha256,patch)} renderAsset={renderAsset}/>)}</div>
+      <RecognitionFields files={visible} scope={source} expanded={expanded} toggle={()=>setExpanded(!expanded)}/></> : <p className="inset">请选择要对比的文件。</p>}
   </div>
 }

@@ -3,10 +3,11 @@ from urllib.parse import quote
 from uuid import uuid4
 import sqlite3
 import os
+import json
 from threading import BoundedSemaphore
 
-from fastapi import APIRouter, Body, Depends, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Body, Depends, Form, HTTPException, Path as PathParam, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from fontTools.ttLib import TTFont, TTLibError
 from datetime import date
@@ -23,7 +24,7 @@ from backend.infra import clipboard, material_archive
 from backend.core.itinerary import check_font_license
 from backend.infra.backup import MAX_ARCHIVE, backup_filename, create_backup, verify_backup
 from backend.infra.documents import PREVIEW_TYPES, system_font
-from backend.infra.ocr import llm_vision
+from backend.infra.ocr import LocalOCR, llm_vision
 from backend.infra.service import PairingRateLimited, Service
 from desktop import autostart
 from backend.infra.themes import MAX_ICON_PNG, MAX_IMAGE, Theme
@@ -400,6 +401,36 @@ def preview(digest: Digest, app: AppService, rotation_version: int | None = None
     elif mime not in PREVIEW_TYPES.values():
         raise HTTPException(415, "不支持预览此文件类型")
     return Response(data, media_type=mime, headers=headers)
+
+
+_PREVIEW_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+def pdf_original(digest: Digest, app: AppService):
+    _, data, _, mime, _ = app.file_image(digest)
+    if mime != "application/pdf":
+        raise HTTPException(415, "此材料不是 PDF")
+    return data
+
+
+@router.get("/files/{digest}/pdf-pages")
+def pdf_pages(data: Annotated[bytes, Depends(pdf_original)]):
+    info = {"available": False, "page_count": None, "pages": []}
+    if os.name == "nt":
+        info = {**json.loads(LocalOCR.pdf_page(data, 0)), "available": True}
+    return JSONResponse(info, headers=_PREVIEW_HEADERS)
+
+
+@router.get("/files/{digest}/pdf-pages/{page}")
+def pdf_page(digest: Digest, page: Annotated[int, PathParam(ge=1, le=12)], app: AppService,
+             data: Annotated[bytes, Depends(pdf_original)]):
+    if os.name != "nt":
+        raise HTTPException(503, "当前系统不支持 PDF 页面渲染")
+    try:
+        png = app.pdf_page_png(data, digest, page)
+    except IndexError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return Response(png, media_type="image/png", headers=_PREVIEW_HEADERS)
 
 
 @router.get("/files/{digest}/original")

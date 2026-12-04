@@ -41,6 +41,14 @@ const archived = {...expense('archive','已归档的送件交通费',[invoice,mi
   sealed:true, progress:'submitted', submitted_amount_cents:9000}
 const files = [...records].reverse() // The library order deliberately differs from the attachment order.
 const items = [archived, six, current]
+const layoutPages = {
+  board: {cards:'.board-list,.review-pane', rows:'.board-rows tbody tr', inner:'.board-rows,.review-body'},
+  materials: {cards:'.library', rows:'.library-row', inner:'.panel-scroll'},
+  inbox: {cards:'.inbox-panel', rows:'.inbox-row', inner:'.panel-scroll'}
+}
+type LayoutPage = keyof typeof layoutPages
+const compactPage = view==='board-tall-review' ? 'board' :
+  (Object.keys(layoutPages) as LayoutPage[]).find(route => view === route+'-empty')
 const designView = ['board-header-d','bundle-compare','export-saved-toast'].includes(view ?? '')
 const members = [invoice,payment,installment].map((file,index)=>({
   id:'line-'+index, expense_id:[archived.id,current.id,six.id][index], title:file.original_name, date:'2026-11-25',
@@ -73,10 +81,12 @@ const duplicateReceipt={...file(52,'payment','支付回单副本.png'),payment_n
 const amountOnly={...file(53,'payment','待核对回单.png'),amount_cents:12800}
 if (view==='compare-multi') {
   files.push(firstReceipt,duplicateReceipt,amountOnly)
+  invoice.format='pdf'
+  invoice.original_name='会议资料印制电子发票.pdf'
   for (const f of files) { f.merchant='青禾图文制作中心'; f.event_date='2026-11-25' }
   Object.assign(invoice,{invoice:{invoice_no:'00000000261125000018',amount_cents:12800,issue_date:'2026-11-25'}})
-  Object.assign(payment,{paid_amount_cents:9000,order_no:'QH1125-018',payment_no:'QHP-01'})
-  Object.assign(installment,{paid_amount_cents:3800,order_no:'QH1125-018',payment_no:'QHP-02'})
+  Object.assign(payment,{paid_amount_cents:9000,order_no:'202611250018000002472310',payment_no:'QHP-01'})
+  Object.assign(installment,{paid_amount_cents:3800,order_no:'202611250018000002472311',payment_no:'QHP-02'})
   Object.assign(deferred,{paid_amount_cents:1200,order_no:'QH1125-019',payment_no:'QHP-03'})
 }
 const reads: string[] = []
@@ -87,6 +97,32 @@ let revision = 1
 function receipt(f: SourceFile) {
   const invoicePage = f === invoice
   const canvas = document.createElement('canvas')
+  if (view==='compare-multi' && f.role==='payment') {
+    canvas.width=1170; canvas.height=2532
+    const ctx=canvas.getContext('2d')!
+    ctx.scale(3,3)
+    ctx.fillStyle='#fff'; ctx.fillRect(0,0,390,844)
+    function label(value:string,x:number,y:number,size:number,color='#232722',weight=400) {
+      ctx.font=weight+' '+size+'px sans-serif'; ctx.fillStyle=color; ctx.fillText(value,x,y)
+    }
+    label('09:41',24,28,15,'#232722',600)
+    label('交易详情',154,76,19,'#232722',600)
+    label('支付成功',155,180,19,'#286249',600)
+    label(f===installment?'−38.00':'−90.00',109,245,46,'#202520',600)
+    ctx.fillStyle='#e4e8e5'; ctx.fillRect(22,300,346,1)
+    const fields=[
+      ['收款方','青禾图文制作中心'],['商品说明','会议资料印制与装订'],
+      ['支付时间','2026-11-25 09:38:16'],['支付方式','银行卡'],
+      ['商户单号',f.order_no ?? '202611250018000002472310'],
+    ]
+    fields.forEach(([name,value],i)=>{
+      label(name,22,355+i*64,15,'#667069')
+      label(value,114,355+i*64,name==='商户单号'?15:17)
+    })
+    ctx.fillStyle='#e4e8e5'; ctx.fillRect(22,656,346,1)
+    label('交易状态',22,706,15,'#667069'); label('已完成',114,706,17)
+    return Uint8Array.from(atob(canvas.toDataURL().split(',')[1]),ch=>ch.charCodeAt(0))
+  }
   canvas.width = invoicePage ? 620 : 360
   canvas.height = invoicePage ? 410 : 500
   const ctx = canvas.getContext('2d')!
@@ -108,6 +144,7 @@ function receipt(f: SourceFile) {
 const http = window.fetch.bind(window)
 let holdPdf=false
 let pendingPdf:AbortSignal|null=null
+let rasterFixture=false
 window.fetch = async (input, init) => {
   const path = String(input).replace(/^.*\/api/,'')
   if (path==='/comparison/payment') return view==='compare-multi' ? http(input,init) : Response.json({paid_cents:null})
@@ -137,11 +174,21 @@ window.fetch = async (input, init) => {
   reads.push(path)
   if (path.endsWith('/orientation')) return Response.json({rotation:f.rotation,rotation_version:f.rotation_version,supports_rotation:true})
   if (path.endsWith('/original')) return new Response(f.format==='xml'?'<order>印刷服务</order>':'OFD')
-  if (f===deferred && holdPdf && init?.signal) {
+  if (f===deferred && holdPdf && path.endsWith('/pdf-pages/1') && init?.signal) {
     const signal=pendingPdf=init.signal
     return new Promise<Response>((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
   }
-  if (f.format==='pdf') return http('/payment.pdf', {signal:init?.signal})
+  if (path.endsWith('/pdf-pages')) {
+    if (view!=='compare-multi' || (f!==invoice && f!==deferred)) return Response.json({available:false})
+    const info=await (await http(f===invoice?'/invoice.json':'/payment.json',init)).json()
+    rasterFixture=!!info.synthetic
+    return Response.json(info)
+  }
+  if (path.includes('/pdf-pages/')) {
+    if (rasterFixture) return new Response(receipt(f),{headers:{'Content-Type':'image/png'}})
+    return http('/'+(f===invoice?'invoice':'payment')+'-'+path.split('/').at(-1)+'.png',init)
+  }
+  if (f.format==='pdf') return http(f===invoice?'/invoice.pdf':'/payment.pdf', {signal:init?.signal})
   return new Response(receipt(f), {headers:{'Content-Type':'image/png'}})
 }
 const pane = () => document.querySelector<HTMLElement>('.review-pane')!
@@ -234,7 +281,7 @@ async function comparison() {
   const images = sides.map(side=>side.querySelector('img')!)
   check(dialog()===modal && document.querySelectorAll('dialog[open]').length===1 && !modal.querySelector('.role-controls,.preview-controls'),
     '同一灯箱只读')
-  check(images[0].naturalWidth===620 && images[1].naturalWidth===360 && images.every(img=>img.style.transform==='rotate(0deg)') &&
+  check(images[0].naturalWidth===620 && images[1].naturalWidth===360 && images.every(img=>getComputedStyle(img).transform==='none') &&
     isRead(payment) && isRead(invoice), '左右文件与保存方向对应')
   check(sides[0].textContent?.includes('关联事项受保护') && !sides[1].querySelector('small'),'发票被其他已封板事项引用')
   check(dialog().querySelectorAll('.compare-choices input[value]').length===7 && choice(payment).checked && !choice(missing),'仅能选择本事项其他材料')
@@ -322,25 +369,80 @@ async function savedToast() {
   document.querySelector('.workspace')!.scrollTo(0,0)
 }
 
+function near(actual: number, expected: number, label: string, tolerance = 0.5) {
+  check(Math.abs(actual-expected)<=tolerance, label+' '+actual+' vs '+expected+'px')
+}
+
+function checkAlignedPage(route: LayoutPage, empty: boolean) {
+  const workspace = document.querySelector<HTMLElement>('.workspace')!
+  const engine = document.querySelector('.engine-card')!.getBoundingClientRect()
+  const panels = [...workspace.querySelectorAll<HTMLElement>(layoutPages[route].cards)]
+  check(panels.length === (route==='board' && innerWidth>=1024 ? 2 : 1), route+'面板数量')
+  near(workspace.scrollHeight,workspace.clientHeight,route+'短内容整页高度')
+  near(workspace.getBoundingClientRect().bottom-engine.bottom,
+    parseFloat(getComputedStyle(workspace.querySelector('main')!).paddingBottom),route+'底部内距')
+  for (const panel of panels) {
+    const box = panel.getBoundingClientRect()
+    const bottom = box.bottom-parseFloat(getComputedStyle(panel).borderBottomWidth)
+    near(box.bottom,engine.bottom,panel.className+'与侧栏底边')
+    if (empty) {
+      const message = panel.querySelector('.workspace-empty')!
+      const body = message.closest('.panel-scroll') ?? message
+      const top = body.previousElementSibling!.getBoundingClientRect().bottom
+      const first = message.firstElementChild!.getBoundingClientRect()
+      const last = message.lastElementChild!.getBoundingClientRect()
+      near((first.top+last.bottom)/2,(top+bottom)/2,panel.className+'空态图文中心')
+    } else if (panel.matches('.board-list')) {
+      near(panel.querySelector('.table-foot')!.getBoundingClientRect().bottom,bottom,'短列表页脚')
+    }
+    console.info('layout',route,empty?'empty':'short',panel.className,'bottom',box.bottom,'engine',engine.bottom)
+  }
+}
+
+async function compactLayout(route: LayoutPage) {
+  const rows = layoutPages[route].rows
+  await until(()=>document.querySelector(rows),route+'短列表')
+  if (view==='board-tall-review') {
+    await until(()=>cards().length===6,'一条事项的多份原件')
+    check(document.querySelectorAll(rows).length===1,'只有一条报销事项')
+    checkPageScroll(route)
+  } else checkAlignedPage(route,false)
+  files.length = items.length = 0
+  sync()
+  await until(()=>document.querySelector('.workspace-page .workspace-empty') && !document.querySelector(rows),route+'空态')
+  checkAlignedPage(route,true)
+}
+
+function checkPageScroll(route: LayoutPage) {
+  const {cards,inner} = layoutPages[route]
+  const workspace = document.querySelector<HTMLElement>('.workspace')!
+  const boxes = [...workspace.querySelectorAll<HTMLElement>(inner+','+cards+',.expense-table')]
+  check(boxes.length===(route==='board'?5:2) && boxes.every(e=>e.scrollHeight<=e.clientHeight+1),
+    route+'内部高度 '+boxes.map(e=>[e.className,e.scrollHeight,e.clientHeight]))
+  for (const node of workspace.querySelectorAll(inner)) {
+    check(!['auto','scroll'].includes(getComputedStyle(node).overflowY),route+'列表内部纵向滚动')
+  }
+  check(workspace.scrollHeight>workspace.clientHeight,route+'整页可滚动')
+  workspace.scrollTop=workspace.scrollHeight
+  const inset=parseFloat(getComputedStyle(document.querySelector('.sidebar')!).paddingBottom)
+  const end=workspace.getBoundingClientRect().bottom
+  for (const panel of workspace.querySelectorAll(cards)) {
+    near(end-panel.getBoundingClientRect().bottom,inset,route+'滚到底部留白',1)
+  }
+  check(workspace.scrollTop>0 && !document.scrollingElement!.scrollTop,route+'仅工作区整页滚动')
+  console.info('layout',route,'scrollHeight',workspace.scrollHeight,'clientHeight',workspace.clientHeight,
+    'scrollTop',workspace.scrollTop,'bottom gap',end-workspace.querySelector(cards)!.getBoundingClientRect().bottom)
+}
+
 async function pageScroll() {
   const workspace=document.querySelector<HTMLElement>('.workspace')!
   const search=document.querySelector('.list-tools .search')!.getBoundingClientRect()
   const progress=document.querySelector('.list-tools select')!.getBoundingClientRect()
   check(search.top<progress.bottom && search.bottom>progress.top && search.width>=48,'搜索与进度同一行且可用')
-  for (const [route,rows,panels] of [
-    ['board','.expense-table tbody tr','.board-rows,.review-body,.expense-table,.review-pane'],
-    ['materials','.library-row','.panel-scroll,.library'],
-    ['inbox','.inbox-row','.panel-scroll,.inbox-panel']
-  ]) {
+  for (const route of Object.keys(layoutPages) as LayoutPage[]) {
     location.hash=route
-    await until(()=>document.querySelectorAll(rows).length>20,route+'长列表')
-    const boxes=[...document.querySelectorAll<HTMLElement>(panels)]
-    check(boxes.length>=2 && boxes.every(e=>e.scrollHeight<=e.clientHeight+1),route+'内部高度 '+boxes.map(e=>[e.className,e.scrollHeight,e.clientHeight]))
-    check(workspace.scrollHeight>workspace.clientHeight,route+'整页可滚动')
-    workspace.scrollTop=workspace.scrollHeight
-    const main=workspace.querySelector('main')!
-    const end=main.lastElementChild!.getBoundingClientRect().bottom+parseFloat(getComputedStyle(main).paddingBottom)
-    check(workspace.scrollTop>0 && Math.abs(end-workspace.getBoundingClientRect().bottom)<=1,route+'底部无额外留白 '+(end-workspace.getBoundingClientRect().bottom))
+    await until(()=>document.querySelectorAll(layoutPages[route].rows).length>20,route+'长列表')
+    checkPageScroll(route)
   }
   location.hash='board'
   await until(()=>!!pane()?.querySelector('.review-heading'),'返回工作台')
@@ -366,8 +468,9 @@ async function primaryPdfLifecycle() {
     const single=pdfUrl(dialog())!
     button('并排对比',dialog()).click()
     const primary=()=>cells().find(cell=>cell.dataset.digest===deferred.sha256)
-    await until(()=>primary() && pdfUrl(primary()!),'对比格 PDF 预览')
-    const compared=pdfUrl(primary()!)!
+    const pageUrl=()=>primary()?.querySelector<HTMLImageElement>('.compare-pdf-page img')?.src
+    await until(()=>pageUrl(),'对比格 PDF 页面')
+    const compared=pageUrl()!
     await toggleFile(deferred)
     await until(()=>revoked.has(single) && revoked.has(compared),'隐藏主 PDF 后回收单件与对比预览 URL')
     check(!revoked.has(thumbnail) && pdfUrl(trigger)===thumbnail,'保留仍在使用的缩略图')
@@ -378,7 +481,7 @@ async function primaryPdfLifecycle() {
     check(pendingPdf?.aborted,'取消主 PDF 的未完成请求')
     holdPdf=false
     await toggleFile(deferred)
-    await until(()=>primary() && pdfUrl(primary()!) && pdfUrl(primary()!)!==compared,'重新勾选后恢复 PDF')
+    await until(()=>pageUrl() && pageUrl()!==compared,'重新勾选后恢复 PDF')
     await toggleFile(deferred)
     button('返回单件',dialog()).click()
     await until(()=>pdfUrl(dialog()) && pdfUrl(dialog())!==single,'从隐藏状态返回单件')
@@ -451,18 +554,89 @@ async function multiple() {
   dialog().querySelector<HTMLInputElement>('.sync-zoom input')!.click(); await pause()
   button('放大',cells()[2]).click(); await pause()
   check(cells().every(cell=>cell.textContent?.includes('150%')),'同步缩放')
-  const media=cells()[0].querySelector<HTMLElement>('.compare-media')!
-  button('顺时针旋转',cells()[0]).click(); await pause()
-  media.parentElement!.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true})); await pause()
-  check(media.style.transform.includes('24px') && media.style.transform.includes('90deg') && !writes.length,'键盘平移和旋转仅查看')
+  const viewport=(i:number)=>cells()[i].querySelector<HTMLElement>('.compare-viewport')!
+  const image=(i:number)=>viewport(i).querySelector('img')!
+  const loaded=()=>cells().every((_,i)=>image(i)?.naturalWidth)
+  await until(loaded,'加载 PDF 高清页与长截图')
+  check(!cells().some(cell=>cell.textContent?.includes('浏览 PDF')) && cells()[0].textContent?.includes('共 2 页'),'直接浏览多页 PDF')
+  button('铺宽',cells()[1]).click(); await pause()
+  check(cells().every(cell=>button('铺宽',cell).getAttribute('aria-pressed')==='true'),'铺宽同步')
+  const width=image(1).getBoundingClientRect().width
+  check(Math.abs(width-viewport(1).clientWidth)<2 && viewport(1).scrollHeight>viewport(1).clientHeight,
+    `长图实际铺满宽度 ${width}/${viewport(1).clientWidth}，高度 ${viewport(1).scrollHeight}/${viewport(1).clientHeight}`)
+  const base=image(0).getBoundingClientRect()
+  for (const step of [125,150,200,300,400,500,600]) {
+    button('放大',cells()[0]).click(); await pause()
+    if (step===400 || step===600) {
+      const size=image(0).getBoundingClientRect()
+      check(Math.abs(size.width/base.width-step/100)<0.1 && Math.abs(size.height/base.height-step/100)<0.1 &&
+        Math.abs(image(1).clientWidth/width-step/100)<0.1 && cells().every(cell=>cell.textContent?.includes(step+'%')),
+        '真实布局尺寸达到 '+step+'%')
+    }
+  }
+  for (const img of [image(0),image(1)]) {
+    for (let el:HTMLElement|null=img;el && !el.matches('.compare-cell');el=el.parentElement) {
+      check(getComputedStyle(el).transform==='none','图像及祖先均未使用缩放变换')
+    }
+  }
+  check(button('放大',cells()[0]).disabled,'600% 为上限')
+  // The CDP driver sends hardware-style input so the browser performs its default wheel scrolling
+  // and assigns the real pointer ID needed for setPointerCapture.
+  async function gesture(action:string,i:number,dy=0) {
+    const vp=viewport(i)
+    vp.scrollIntoView({block:'nearest'})
+    const box=vp.getBoundingClientRect()
+    document.documentElement.dataset.fixtureGesture=JSON.stringify({action,x:Math.round(box.left+80),y:Math.round(box.top+85),dy})
+    await until(()=>!document.documentElement.dataset.fixtureGesture,action)
+  }
+  await gesture('wheel',0,Math.ceil(image(0).getBoundingClientRect().height+6))
+  await until(()=>viewport(0).scrollTop>image(0).clientHeight-10 && viewport(0).querySelectorAll('img')[1]?.naturalWidth,'滚轮进入第二页')
+  await gesture('drag',1)
+  check(viewport(1).scrollLeft>=34 && viewport(1).scrollTop>=44,'左键抓手滚动两个方向')
+  const before=viewport(1).scrollLeft
+  viewport(1).dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}))
+  check(viewport(1).scrollLeft>before,'方向键平移')
+  const widthBefore=image(1).clientWidth
+  const pointBefore=(viewport(1).scrollLeft+80)/widthBefore
+  await gesture('ctrl-wheel',1,100)
+  await until(()=>image(1).clientWidth<widthBefore,'Ctrl 滚轮缩放')
+  check(Math.abs((viewport(1).scrollLeft+80)/image(1).clientWidth-pointBefore)<0.003,'缩放保持鼠标下的内容')
+  const prior=image(1).getBoundingClientRect()
+  button('顺时针旋转',cells()[1]).click(); await pause()
+  const turned=image(1).getBoundingClientRect()
+  check(Math.abs(turned.width/turned.height-prior.height/prior.width)<0.01 && !writes.length,'旋转后按真实纵横比重新铺宽')
+  const expandedHeight=viewport(0).clientHeight
+  button('收起字段',dialog()).click(); await pause()
+  check(!amountRow().getClientRects().length && viewport(0).clientHeight>expandedHeight+70 && summary()?.includes('发票票面'),'收起字段释放高度并保留汇总')
+  button('展开字段',dialog()).click(); await pause()
+  check(amountRow().getClientRects().length && viewport(0).clientHeight===expandedHeight,'展开字段恢复对齐表格')
   await toggleFile(deferred)
   check(!cells().some(c=>c.dataset.digest===deferred.sha256) && !choice(order).disabled,'取消勾选释放格位')
   await toggleFile(deferred)
-  button('150%',cells()[0]).click(); await pause()
-  await until(()=>dialog().querySelector('iframe') && [...dialog().querySelectorAll('img')].every(img=>img.naturalWidth),'显示 PDF 与三张图')
+  dialog().querySelector<HTMLInputElement>('.sync-zoom input')!.click(); await pause()
+  for (const cell of cells()) { button('铺宽',cell).click(); await pause() }
+  for (let i=0;i<4;i++) { button('放大',cells()[0]).click(); await pause() }
+  await until(loaded,'显示电子发票与支付记录')
+  // Open on the invoice number and the payment details for visual inspection.
+  button('放大',cells()[1]).click(); await pause()
+  viewport(0).scrollTo(0,57)
+  viewport(1).scrollTo(15,166)
+  button('铺宽',cells()[1]).focus({preventScroll:true})
+  dialog().querySelector('.multi-comparison')!.scrollTop=0
 }
 
 async function run() {
+  if (compactPage) {
+    if (view==='board-tall-review') items.splice(0,items.length,current)
+    else {
+      items.splice(0,items.length,expense('draft','资料采购',[]))
+      files.splice(0,files.length,payment)
+    }
+    location.hash=compactPage
+    await import('../src/main')
+    await compactLayout(compactPage)
+    return
+  }
   if (view==='compare-multi') {
     const setup=await http('/test-sources',{method:'POST',body:JSON.stringify(files)})
     check(setup.ok,'载入后端支付证据样本')

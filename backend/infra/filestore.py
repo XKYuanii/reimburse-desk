@@ -51,6 +51,9 @@ class FileStore:
 
     def upright_hash(self, digest, exif, rotation):
         blobs, index = self._upright_paths(digest, exif, rotation)
+        return self._cached_hash(blobs, index)
+
+    def _cached_hash(self, blobs, index):
         try:
             sha = index.read_text("ascii").strip()
             return sha if self.path(blobs, sha).is_file() else None
@@ -61,13 +64,21 @@ class FileStore:
         if content_hash(data) != digest:
             raise ValueError("原件 SHA-256 校验失败")
         blobs, index = self._upright_paths(digest, exif, rotation)
-        sha = self.upright_hash(digest, exif, rotation)
+        return self._cached_png(blobs, index, lambda: LocalOCR.encode_png(data, exif, rotation))
+
+    def pdf_page_png(self, data, digest, page):
+        directory = self.path(self.upright, digest)
+        return self._cached_png(directory / "blobs", directory / f"pdf-page-v1-{page}.sha256",
+                                lambda: LocalOCR.pdf_page(data, page))[0]
+
+    def _cached_png(self, blobs, index, render):
+        sha = self._cached_hash(blobs, index)
         if sha is not None:
             png = self.path(blobs, sha).read_bytes()
             if content_hash(png) != sha:
-                raise ValueError("回正副本 SHA-256 校验失败")
+                raise ValueError("预览副本 SHA-256 校验失败")
             return png, sha
-        png = LocalOCR.encode_png(data, exif, rotation)
+        png = render()
         sha = self.put(blobs, png)
         with tempfile.NamedTemporaryFile(dir=index.parent, delete=False) as temp:
             temp.write(sha.encode("ascii"))

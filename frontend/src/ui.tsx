@@ -1,4 +1,5 @@
-import { OriginalComparison } from './components/OriginalComparison'
+import { ComparisonPage, OriginalComparison, type PageLayout } from './components/OriginalComparison'
+import { ComparisonPdf } from './components/ComparisonPdf'
 import { RoleSelect } from './components/RoleSelect'
 import { comparisonPartner, expenseOriginals } from './expenseOriginals'
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -66,7 +67,7 @@ interface PreviewProps {
   file: SourceFile; label: string; refresh: () => Promise<void>; locked?: boolean; thumbnail?: boolean; inline?: boolean
   itemId?: string; candidate?:boolean; defer?: boolean
 }
-interface PreviewAsset { blob: Blob; url: string; pdf: boolean; hash: string|null; version: number }
+interface PreviewAsset { blob: Blob; url: string; pdf: boolean; size?:{width:number; height:number}; hash: string|null; version: number }
 type ComparisonScope = { owner: string; hashes: string[] }
 type SelectedPreview = {scope?: ComparisonScope; digest: string; secondary?: string; itemId?: string; candidate?:boolean; label: string; seed: PreviewAsset|null; locked: boolean}
 const PreviewContext = createContext<((selected: SelectedPreview) => void)|null>(null)
@@ -114,7 +115,7 @@ export function PreviewProvider({ files, items, currentItemId, route, refresh, c
   return <DismissComparison.Provider value={dismiss}><PreviewContext.Provider value={next=>setSelected({...next,route})}>{children}
     {active && file && selected?.scope && secondary && <Modal wide title="对比原件" onClose={()=>setSelected(null)}>
       <OriginalComparison files={comparisonFiles} initial={[file.sha256,secondary.sha256,...choices.filter(f=>f!==secondary).map(f=>f.sha256)]}
-        protectedFile={protectedOriginal} renderAsset={f=><ComparisonAsset file={f} refresh={refresh}/>}/>
+        protectedFile={protectedOriginal} renderAsset={(f,layout)=><ComparisonAsset file={f} layout={layout} refresh={refresh}/>}/>
     </Modal>}
     {active && file && selected && !selected.scope && <PreviewDialog key={file.sha256} file={file} label={selected.label}
       seed={selected.seed} refresh={refresh} close={()=>setSelected(null)} comparisonFiles={comparisonFiles} secondary={secondary}
@@ -140,13 +141,15 @@ function usePreviewAsset(path: string, version: number, load: boolean, retry: nu
         if (abort.signal.aborted) return
         pendingUrl = URL.createObjectURL(blob)
         const pdf = blob.type==='application/pdf'
+        let size
         if (!pdf) {
           const img = new Image()
           img.src = pendingUrl
           await img.decode()
+          size={width:img.naturalWidth,height:img.naturalHeight}
         }
         if (abort.signal.aborted) return
-        setAsset({blob,url:pendingUrl,pdf,hash:cached?.hash ?? response?.headers.get('X-Upright-SHA256') ?? null,version})
+        setAsset({blob,url:pendingUrl,pdf,size,hash:cached?.hash ?? response?.headers.get('X-Upright-SHA256') ?? null,version})
         pendingUrl = ''
       } catch(e) {
         if (!abort.signal.aborted) {
@@ -201,12 +204,24 @@ function PreviewTrigger({ file, label, refresh, locked=false, thumbnail=false, i
     {inline && <span className="expand-original"><Icon name="expand" size={13}/>{previewable ? '放大' : '查看原件'}</span>}</button>
 }
 
-function ComparisonAsset({file, refresh}: Pick<PreviewProps, 'file'|'refresh'>) {
-  const [retry,setRetry] = useState(0)
-  const {asset,error} = usePreviewAsset('/files/'+file.sha256,file.rotation_version ?? 0,canPreview(file),retry,refresh)
+type ComparisonProps = Pick<PreviewProps, 'file'|'refresh'> & {layout:PageLayout}
+function ComparisonAsset(props:ComparisonProps) {
+  const {file,layout} = props
   if (!canPreview(file)) return <OriginalFileContent file={file}/>
-  return error ? <PreviewFailure reason={error} retry={()=>setRetry(n=>n+1)}/>
-    : previewContent(asset?.version === (file.rotation_version ?? 0) ? asset : null,file.original_name,true)
+  if (file.format.toLowerCase()==='pdf') return <ComparisonPdf digest={file.sha256} name={file.original_name}
+    layout={layout} renderNative={page=><ComparisonPreview {...props} page={page}/>}/>
+  return <ComparisonPreview {...props}/>
+}
+
+function ComparisonPreview({file, refresh, layout, page=1}: ComparisonProps & {page?:number}) {
+  const [retry,setRetry] = useState(0)
+  const version = file.rotation_version ?? 0
+  const {asset,error} = usePreviewAsset('/files/'+file.sha256,version,true,retry,refresh)
+  if (error) return <PreviewFailure reason={error} retry={()=>setRetry(n=>n+1)}/>
+  if (!asset || asset.version!==version) return <small role="status">正在读取原件…</small>
+  return <ComparisonPage layout={layout} size={asset.size}>{asset.pdf
+    ? <iframe title={file.original_name} src={asset.url+'#toolbar=0&navpanes=0&page='+page+'&view='+(layout.mode==='width'?'FitH':'Fit')}/>
+    : <img src={asset.url} alt={file.original_name} draggable={false}/>}</ComparisonPage>
 }
 
 function PreviewDialog({ file, refresh, locked, seed, close, comparisonFiles, secondary, protectedOriginal, compare }: PreviewProps & {
@@ -293,7 +308,7 @@ function PreviewDialog({ file, refresh, locked, seed, close, comparisonFiles, se
       {comparisonFiles.length>1 && <button type="button" className="btn secondary" disabled={busy}
         onClick={()=>compare(secondary ? undefined : comparisonPartner(file, comparisonFiles.filter(f=>f!==file))?.sha256)}>{secondary ? '返回单件' : '并排对比'}</button>}</>}>
     {secondary ? <OriginalComparison files={comparisonFiles} initial={[file.sha256,secondary.sha256]} protectedFile={protectedOriginal}
-      renderAsset={f=><ComparisonAsset file={f} refresh={refresh}/>}/> : previewable ? <div className="original-lightbox">{content}</div> : content}
+      renderAsset={(f,layout)=><ComparisonAsset file={f} layout={layout} refresh={refresh}/>}/> : previewable ? <div className="original-lightbox">{content}</div> : content}
     {!secondary && previewable && <div className="modal-foot original-foot"><div className="preview-controls">
       {!pdf && <fieldset disabled={!ready}>
         <button className="btn secondary" onClick={()=>turn(-90)}>向左旋转</button>

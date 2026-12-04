@@ -49,13 +49,40 @@ def test_board_actions_and_bundle_review(tmp_path, view, size):
              window_size=size, snapshot=tmp_path / (view + ".png"))
 
 
-@pytest.mark.parametrize(("view", "size"), [("compare-multi", "1024,660"), ("board-page-scroll", "1024,660"),
+@pytest.mark.parametrize(("view", "size"), [("compare-multi", "1240,820"), ("board-page-scroll", "1024,660"),
                                           ("page-scroll-wide", "1240,800")])
-def test_multi_compare_and_page_scroll(tmp_path, view, size, pdf):
-    (tmp_path / "page").mkdir()
-    (tmp_path / "page/payment.pdf").write_bytes(pdf(["会议资料印制", "尾款 12.00"]))
+def test_multi_compare_and_page_scroll(tmp_path, view, size, pdf, comparison_invoice):
+    assets = tmp_path / "page"
+    assets.mkdir()
+    payment = pdf(["付款电子回单", "会议资料印制与装订", "尾款 12.00", "收款方：青禾图文制作中心",
+                   "付款日期：2026年11月25日"], size=(250, 365))
+    (assets / "payment.pdf").write_bytes(payment)
+    if view == "compare-multi":
+        from backend.infra.ocr import LocalOCR
+
+        (assets / "invoice.pdf").write_bytes(comparison_invoice)
+        for name, data in [("invoice", comparison_invoice), ("payment", payment)]:
+            if os.name == "nt":
+                info = json.loads(LocalOCR.pdf_page(data, 0))
+                for page in range(1, len(info["pages"]) + 1):
+                    (assets / f"{name}-{page}.png").write_bytes(LocalOCR.pdf_page(data, page))
+                info["available"] = True
+            else:
+                # Browser interaction fixture on hosts without WinRT.
+                size_hint = {"width": 2400, "height": 1450} if name == "invoice" else {"width": 1644, "height": 2400}
+                count = 2 if name == "invoice" else 1
+                info = {"available": True, "page_count": count, "pages": [size_hint] * count, "synthetic": True}
+            (assets / f"{name}.json").write_text(json.dumps(info), encoding="utf-8")
     run_page(tmp_path, "expense-originals.test.ts", view + "-passed", view=view, window_size=size,
              snapshot=tmp_path / (view + ".png"))
+
+
+@pytest.mark.parametrize(("view", "size"), [("board-empty", "1024,960"), ("board-empty", "960,800"),
+                                          ("board-tall-review", "1240,800"), ("materials-empty", "1240,800"),
+                                          ("inbox-empty", "1240,800")])
+def test_workspace_panel_alignment(tmp_path, view, size):
+    run_page(tmp_path, "expense-originals.test.ts", view + "-passed", view=view,
+             window_size=size, snapshot=tmp_path / (view + ".png"))
 
 
 def test_item_preview_defers_only_generated_names():

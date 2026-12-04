@@ -1,12 +1,12 @@
 param([string]$ImagePath, [switch]$FromStdin, [switch]$Layout, [int]$ScalePercent = 100,
       [ValidateSet(0,90,180,270)][int]$Rotation = 0, [ValidateRange(0,8)][int]$Exif = 0,
-      [switch]$Probe, [switch]$Thumbnail, [switch]$EncodePng, [switch]$CheckImage)
+      [switch]$Probe, [switch]$Thumbnail, [switch]$EncodePng, [switch]$CheckImage,
+      [ValidateRange(-1,12)][int]$PdfPage = -1)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
 $method = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetGenericArguments().Length -eq 1 -and
     $_.GetParameters().Length -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
@@ -15,6 +15,57 @@ function Wait-Operation($Operation, [Type]$ResultType) {
     $task = $method.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
     $task.Wait()
     $task.Result
+}
+function Wait-Action($Operation) {
+    $action = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and !$_.IsGenericMethod -and $_.GetParameters().Length -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+    } | Select-Object -First 1
+    $action.Invoke($null,@($Operation)).Wait()
+}
+function Read-Pdf($inputStream) {
+    $pdfType = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]
+    $pdf = Wait-Operation ($pdfType::LoadFromStreamAsync($inputStream)) $pdfType
+    if (!$pdf.PageCount) { exit 3 }
+    $count = [Math]::Min(12,[int]$pdf.PageCount)
+    if ($PdfPage -gt $count) { exit 6 }
+    $indices = if ($PdfPage) { $PdfPage - 1 } else { 0..($count-1) }
+    $sizes = foreach ($i in $indices) {
+        $page = $pdf.GetPage($i)
+        try {
+            $size = $page.Size
+            if ($size.Width -le 0 -or $size.Height -le 0) { exit 3 }
+            $ratio = 2400 / [Math]::Max($size.Width,$size.Height)
+            $w = [Math]::Max(1,[int][Math]::Round($size.Width * $ratio))
+            $h = [Math]::Max(1,[int][Math]::Round($size.Height * $ratio))
+            if (!$PdfPage) { @{width=$w; height=$h}; continue }
+            $options = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime]::new()
+            $options.BitmapEncoderId = [Windows.Graphics.Imaging.BitmapEncoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]::PngEncoderId
+            # WinRT takes DIPs and uses the display scale even in a headless host.
+            # Measure a small rendering before allocating the full bitmap.
+            $options.DestinationWidth = 96
+            $options.DestinationHeight = 96
+            $probeStream = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]::new()
+            try {
+                Wait-Action ($page.RenderToStreamAsync($probeStream,$options))
+                $probeStream.Seek(0)
+                $probeDecoder = Wait-Operation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($probeStream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+                $pixelsPerDip = [Math]::Max($probeDecoder.PixelWidth,$probeDecoder.PixelHeight) / 96.0
+            } finally { $probeStream.Dispose() }
+            $options.DestinationWidth = [Math]::Max(1,[Math]::Floor($w / $pixelsPerDip))
+            $options.DestinationHeight = [Math]::Max(1,[Math]::Floor($h / $pixelsPerDip))
+            $output = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]::new()
+            try {
+                Wait-Action ($page.RenderToStreamAsync($output,$options))
+                if ($output.Size -gt 32MB) { exit 4 }
+                $output.Seek(0)
+                [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($output).CopyTo([Console]::OpenStandardOutput())
+            } finally { $output.Dispose() }
+        } finally { $page.Dispose() }
+    }
+    if (!$PdfPage) {
+        [Console]::WriteLine((@{page_count=$pdf.PageCount; pages=@($sizes)} | ConvertTo-Json -Depth 3 -Compress))
+    }
 }
 function New-Transform([int]$degrees) {
     $t = [Windows.Graphics.Imaging.BitmapTransform, Windows.Graphics.Imaging, ContentType=WindowsRuntime]::new()
@@ -43,6 +94,7 @@ try {
             $file = Wait-Operation ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath)) ([Windows.Storage.StorageFile])
             $stream = Wait-Operation ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
         }
+        if ($PdfPage -ge 0) { Read-Pdf $stream; exit 0 }
         $decoder = Wait-Operation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
     } catch { exit 3 }
 
@@ -62,11 +114,7 @@ try {
                     $encoderType = [Windows.Graphics.Imaging.BitmapEncoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
                     $encoder = Wait-Operation ($encoderType::CreateAsync($encoderType::PngEncoderId,$output)) $encoderType
                     $encoder.SetSoftwareBitmap($bitmap)
-                    $action = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-                        $_.Name -eq 'AsTask' -and !$_.IsGenericMethod -and $_.GetParameters().Length -eq 1 -and
-                        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
-                    } | Select-Object -First 1
-                    $action.Invoke($null,@($encoder.FlushAsync())).Wait()
+                    Wait-Action ($encoder.FlushAsync())
                     if ($output.Size -gt 64MB) { exit 4 }
                     $output.Seek(0)
                     [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($output).CopyTo([Console]::OpenStandardOutput())
@@ -75,6 +123,7 @@ try {
         } finally { $bitmap.Dispose() }
         exit 0
     }
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
     $chinese = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object { $_.LanguageTag -like 'zh-*' } | Select-Object -First 1
     $engine = if ($chinese) { [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($chinese) } else { [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
     if (-not $engine) {

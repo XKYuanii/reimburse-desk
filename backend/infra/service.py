@@ -392,6 +392,12 @@ class Service:
                 source(db, digest)
             return self.store.upright_png(data, digest, exif, rotation)
 
+    def pdf_page_png(self, data, digest, page):
+        with self._review_lock(digest):
+            with self.db.transaction() as db:
+                source(db, digest)
+            return self.store.pdf_page_png(data, digest, page)
+
     def check_upright(self, digest, copy_hash, version):
         record, _, info, mime, locked = self.file_image(digest, version)
         if self._orientation_status(record, info, mime, locked)["copy_hash"] != copy_hash:

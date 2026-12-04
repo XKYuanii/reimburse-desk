@@ -68,6 +68,51 @@ def pdf():
     return make
 
 
+@pytest.fixture
+def comparison_invoice(pdf):
+    """Two vector pages with a 7-point invoice number and independent CJK text."""
+    writer = PdfWriter()
+    size = (480, 290)
+    for _ in range(2):
+        writer.append(BytesIO(pdf([], size=size)))
+
+    def page_content(page, fields, lines):
+        page["/Resources"]["/Font"][NameObject("/F1")] = read_object(BytesIO(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"), None)
+        parts = ["0.59 0.28 0.23 RG 0.5 w"]
+        parts.extend(f"{x} {y} m {end_x} {end_y} l S" for x, y, end_x, end_y in lines)
+        for text, x, y, points, red in fields:
+            color = "0.56 0.22 0.17" if red else "0.1 0.1 0.1"
+            font, encoded = ("F1", text.encode()) if text.isascii() else ("F0", text.encode("utf-16-be"))
+            parts.append(f"{color} rg BT /{font} {points} Tf {x} {y} Td <{encoded.hex()}> Tj ET")
+        stream = DecodedStreamObject()
+        stream.set_data("\n".join(parts).encode("ascii"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+
+    page_content(writer.pages[0], [
+        ("电子发票（普通发票）", 149, 258, 17, True),
+        ("发票号码：", 16, 234, 8, False), ("00000000261125000018", 57, 234, 7, False),
+        ("开票日期：2026年11月25日", 320, 234, 7, False),
+        ("购买方信息", 19, 204, 9, True), ("名称：青禾技术服务中心", 90, 204, 9, False),
+        ("销售方信息", 19, 183, 9, True), ("名称：青禾图文制作中心", 90, 183, 9, False),
+        ("项目名称", 22, 155, 9, True), ("数量", 260, 155, 9, True), ("金额", 360, 155, 9, True),
+        ("印刷服务＊会议资料印制与装订", 22, 131, 9, False),
+        ("1", 268, 131, 9, False), ("128.00", 360, 131, 9, False),
+        ("价税合计（大写）", 22, 78, 9, True), ("壹佰贰拾捌元整", 136, 78, 10, False),
+        ("（小写）￥128.00", 333, 78, 9, False),
+        ("备注", 22, 49, 9, True), ("会议资料印制与装订", 90, 49, 8, False),
+    ], [(16,y,464,y) for y in (222,172,148,96,68,36)] +
+       [(16,36,16,222), (464,36,464,222), (244,96,244,172), (335,96,335,172)])
+    page_content(writer.pages[1], [
+        ("印制费用明细", 20, 244, 16, True), ("资料印制", 20, 190, 11, False),
+        ("90.00", 380, 190, 10, False), ("装订费用", 20, 150, 11, False),
+        ("38.00", 380, 150, 10, False),
+    ], [(16,220,464,220), (16,130,464,130)])
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
 @pytest.fixture(params=[
     pytest.param((["开票摘要", "查看电子发票"], ("detail", 4500, None)), id="invoice-link"),
     pytest.param((["开票摘要", "电子发票（普通发票）"], ("detail", 4500, None)), id="title-in-summary"),

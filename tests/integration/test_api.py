@@ -1,6 +1,9 @@
 import base64
 import json
+import os
 import sqlite3
+import struct
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import BytesIO
@@ -117,6 +120,58 @@ def test_validation_missing_and_unsupported_material(api, monkeypatch):
     assert api.request("DELETE", "/api/expenses/missing").status == 404
     monkeypatch.setattr("backend.api.routes.MAX_UPLOAD", 4)
     assert api.upload("big.png", b"12345").status == 413
+
+
+def test_pdf_comparison_pages(api, comparison_invoice, tmp_path, monkeypatch):
+    from backend.infra.ocr import LocalOCR
+
+    digest = api.add("印制电子发票.pdf", comparison_invoice)
+    file_url = "/api/files/" + digest
+    pages = file_url + "/pdf-pages"
+    assert api.request("GET", pages, headers={"X-Device-Token": "invalid"}).status == 401
+    assert api.request("GET", pages + "/1", headers={"X-Device-Token": "invalid"}).status == 401
+    other = api.add("说明.txt", b"text")
+    assert api.request("GET", f"/api/files/{other}/pdf-pages").status == 415
+    assert api.request("GET", f"/api/files/{other}/pdf-pages/1").status == 415
+    info = api.request("GET", pages)
+    assert info.status == 200 and info.headers["cache-control"] == "no-store"
+    if os.name != "nt":
+        assert not info.json()["available"] and api.request("GET", pages + "/1").status == 503
+        return
+
+    assert info.json()["available"] and info.json()["page_count"] == len(info.json()["pages"]) == 2
+    directory = tmp_path / "data/upright-cache" / digest[:2] / digest
+    images = []
+    for page, size in enumerate(info.json()["pages"], 1):
+        res = api.request("GET", f"{pages}/{page}")
+        assert res.status == 200 and res.headers["content-type"] == "image/png"
+        assert res.headers["cache-control"] == "no-store" and res.headers["x-content-type-options"] == "nosniff"
+        assert res.data.startswith(b"\x89PNG\r\n\x1a\n") and res.data.endswith(b"IEND\xaeB`\x82")
+        w, h = struct.unpack(">II", res.data[16:24])
+        assert 2390 <= max(w, h) <= 2400 and min(w, h) > 0
+        assert abs(w - size["width"]) < 5 and abs(h - size["height"]) < 5
+        pos, compressed = 8, bytearray()
+        while pos < len(res.data):
+            length, tag = struct.unpack(">I4s", res.data[pos:pos+8])
+            if tag == b"IDAT":
+                compressed.extend(res.data[pos+8:pos+8+length])
+            pos += length + 12
+        assert len(set(zlib.decompress(compressed))) > 16  # Non-blank, antialiased content.
+        sha = (directory / f"pdf-page-v1-{page}.sha256").read_text("ascii")
+        assert sha == content_hash(res.data) and (directory / "blobs" / sha[:2] / sha).read_bytes() == res.data
+        images.append(res.data)
+    assert images[0] != images[1]
+    assert api.request("GET", pages + "/3").status == 404
+    assert api.request("GET", pages + "/13").status == 422
+    broken = api.add("损坏.pdf", b"%PDF-1.7\ntruncated")
+    assert api.request("GET", f"/api/files/{broken}/pdf-pages").status == 422
+    assert api.request("GET", f"/api/files/{broken}/pdf-pages/1").status == 422
+    with monkeypatch.context() as cached:
+        cached.setattr(LocalOCR, "pdf_page", lambda *_: None)
+        assert api.request("GET", pages + "/1").data == images[0]
+    assert api.request("DELETE", file_url).status == 204
+    assert not any(path.is_file() for path in directory.rglob("*"))
+    assert api.request("GET", pages + "/1").status == 404
 
 
 def test_reason_change_invalidates_itinerary_copy(api, pdf, xml, font_path):
