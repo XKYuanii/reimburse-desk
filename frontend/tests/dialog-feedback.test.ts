@@ -77,11 +77,20 @@ async function run() {
   await until(()=>document.querySelectorAll('.expense-table tbody tr').length===2,'加载工作台')
   row('a').focus();key(row('a'),'Enter')
   await until(()=>document.querySelector('.review-heading h3')?.textContent===items[0].title,'键盘选择右栏事项')
+  button('核对金额',document.querySelector('.review-amount')!).click()
+  await until(()=>modal()?.querySelector('h2')?.textContent==='核对金额','在金额旁打开核对窗口')
+  button('关闭',modal()).click();await tick()
+  button('事项详情',document.querySelector('.review-actions')!).click()
+  await until(()=>location.hash==='#expense/a' && document.querySelector('.detail-main'),'从右栏进入当前事项详情')
+  location.hash='board'
+  await until(()=>document.querySelector('.expense-table tbody tr'),'返回工作台')
   row('a').querySelector('input')!.click(); await tick()
   const search=document.querySelector<HTMLInputElement>('input[aria-label="搜索事项"]')!
   input(search,'会议资料');await tick()
   row('b').querySelector('input')!.click();await tick()
   check(document.querySelector('.table-foot')!.textContent!.includes('已选 2 项，其中 1 项不在当前列表'),'隐藏勾选对象计数')
+  check(document.querySelector('.table-foot')!.getBoundingClientRect().top===
+    document.querySelector('.review-actions')!.getBoundingClientRect().top,'批量操作仍与右栏底部分隔线对齐')
   button('删除所选').click();await tick()
   function inspectBoth() {
     const detail=modal().querySelector('details')!
@@ -102,6 +111,9 @@ async function run() {
   failExport=true;button('导出所选（1）').click()
   await until(()=>document.querySelector('.toast[data-kind=error][role=alert]'),'错误通知')
   check(document.querySelector('.board-list [role=alert]')?.textContent?.includes('保存导出文件失败'),'工作台保留导出错误')
+  const leftFoot=document.querySelector('.table-foot')!.getBoundingClientRect()
+  const rightFoot=document.querySelector('.review-actions')!.getBoundingClientRect()
+  check(leftFoot.top===rightFoot.top && leftFoot.bottom===rightFoot.bottom,'显示操作错误时两侧底栏仍齐平')
   const errorIcon=document.querySelector('.toast svg path')!.getAttribute('d')
   const progress=document.querySelector<HTMLSelectElement>('.table-foot .progress-control')!
   progress.value='标记已提交';progress.dispatchEvent(new Event('change',{bubbles:true}));await tick()
@@ -117,7 +129,7 @@ async function run() {
   link.click()
   await until(()=>document.querySelector('.detail-main'),'事项名称进入详情')
   check(document.querySelectorAll('.detail-main .material-row .role-controls').length===1 &&
-    !document.querySelector('.review-pane .review-roles,.review-pane .review-actions,.review-pane .evidence-missing'),'详情材料管理入口')
+    !document.querySelector('.review-pane :is(.review-heading,.review-roles,.review-actions,.evidence-missing)'),'详情材料管理入口')
   button('从材料库关联').click()
   await until(()=>modal()?.querySelector('[role=alert]'),'材料选择器读取失败')
   check(!modal().textContent?.includes('没有符合条件的材料') && !modal().querySelector('.picker-row'),'加载失败与空态互斥')

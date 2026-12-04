@@ -63,16 +63,26 @@ export function ReviewPane({ item, items, detail, files, edit, editReason, manag
   return <aside className="review-pane card" id="expense-originals" aria-label="对比原件" tabIndex={-1}><div className="review-bar">
     <div className="heading-icon"><Icon name="panel" size={17}/><h2>对比原件 <small>· {originals.length} 份</small></h2></div>
     {item && linked.length>1 && <CompareOriginals key={item.id} files={linked} label="同时核对" className="text-button"/>}</div>
-    {item ? <div className="review-body">{!detail && <div className="review-heading"><ProgressBadge item={item} /><h3>{item.title}</h3><div className="review-amount"><span>申报金额</span><strong className="amount">{money(displayClaim(item))}</strong></div></div>}
+    {item ? <div className="review-body">
+      {!detail && <div className="review-heading">
+        <h3>{item.title}</h3><ProgressBadge item={item} />
+        <div className="review-amount"><span>申报金额</span><strong className="amount">{money(displayClaim(item))}</strong>
+          {!item.sealed && <button type="button" className="text-button" onClick={edit}>核对金额</button>}
+        </div>
+      </div>}
       <EvidenceGroups detail={detail} key={item.id} item={item} originals={originals} refresh={refresh} editReason={editReason}
         pick={role => setPicker({id: item.id, role})}/>
+      {!detail && !!linked.length && <details className="review-roles"><summary>材料角色与商品名 · {linked.length} 份</summary>
+        {linked.map(f => <div key={f.sha256}><strong>{f.original_name}</strong><fieldset disabled={protectedFiles.has(f.sha256)}><RoleSelect file={f} refresh={refresh} />
+          {needsProductName(f) && <ProductNameAction file={f} locked={protectedFiles.has(f.sha256)} jobs={titleJobs} />}</fieldset></div>)}</details>}
       <div className="excel-preview"><h3><Icon name="list" size={16} />本事项清单预览</h3><table><thead><tr><th>项目</th><th>申报金额</th></tr></thead>
         <tbody><tr><td>{item.excel_project || item.title}{claim == null ? '（待核对）' : ''}</td><td className="amount">{previewAmount}</td></tr></tbody>
-        <tfoot><tr><th>申报合计</th><td className="amount">{previewAmount}</td></tr></tfoot></table></div>
-      {!detail && <div className="review-actions"><button className="btn secondary" onClick={manage}><Icon name="link" size={14} />事项与材料</button><button className="btn secondary" disabled={item.sealed} onClick={edit}><Icon name="check" size={14} />核对金额</button>
-        <button className="btn secondary danger" onClick={()=>onDelete(item)}>删除</button></div>}
-      {!detail && !!linked.length && <details className="review-roles"><summary>材料角色与商品名</summary>{linked.map(f => <div key={f.sha256}><strong>{f.original_name}</strong><fieldset disabled={protectedFiles.has(f.sha256)}><RoleSelect file={f} refresh={refresh} />
-        {needsProductName(f) && <ProductNameAction file={f} locked={protectedFiles.has(f.sha256)} jobs={titleJobs} />}</fieldset></div>)}</details>}</div> :
-      <WorkspaceEmpty className="review-empty" icon="panel" description="选择报销事项后核对原件" />}{picker && item?.id === picker.id && <MaterialPicker itemId={item.id} initialRole={picker.role}
+      </table></div>
+    </div> : <WorkspaceEmpty className="review-empty" icon="panel" description="选择报销事项后核对原件" />}
+    {item && !detail && <footer className="review-footer"><div className="review-actions">
+      <button type="button" className="btn secondary" onClick={manage}><Icon name="external" size={14} />事项详情</button>
+      <button type="button" className="btn secondary danger" onClick={() => onDelete(item)}><Icon name="trash" size={14} />删除事项</button>
+    </div></footer>}
+    {picker && item?.id === picker.id && <MaterialPicker itemId={item.id} initialRole={picker.role}
       refresh={refresh} close={() => setPicker(null)} />}</aside>
 }

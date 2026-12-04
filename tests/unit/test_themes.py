@@ -57,11 +57,13 @@ def test_theme_text_contrast(preset, mode):
 
     pairs = [
         ("--ink-primary", ["--surface-canvas", "--surface-card"]),
+        ("--ink-secondary", ["--surface-card", "--surface-subtle"]),
         ("--accent-fg", ["--accent"]),
         ("--accent-ink", ["--surface-canvas", "--surface-card"]),
         ("--ink-muted", ["--surface-card", "--surface-canvas", "--surface-sidebar", "--surface-titlebar",
                          "--surface-subtle", "--accent-soft"]),
         ("--status-warn-fg", ["--surface-card", "--surface-canvas", "--surface-subtle", "--status-warn-bg"]),
+        ("--status-danger-fg", ["--surface-card", "--status-danger-bg"]),
     ]
     if preset == "classic-cobalt":
         pairs.extend([("--accent-fg", ["--accent-hover"]), ("--accent-ink", ["--accent-soft"]),

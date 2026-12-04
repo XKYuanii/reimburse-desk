@@ -233,6 +233,9 @@ async function panel() {
     a.height>=104 && a.height<=124, '1024 工作台双栏和缩略卡几何 '+[innerWidth,pane().offsetWidth,a.width,a.height,b.left-a.right])
   pane().style.maxWidth='250px'
   check(cards()[0].getBoundingClientRect().bottom < cards()[1].getBoundingClientRect().top,'窄面板改为单列')
+  pane().style.maxWidth='240px'
+  const [details,remove]=Array.from(pane().querySelectorAll('.review-actions button'),el=>el.getBoundingClientRect())
+  check(details.left===remove.left && details.width===remove.width && remove.top-details.bottom===8,'极窄面板底部按钮改为单列')
   pane().style.removeProperty('max-width')
   toggle()!.click()
   await until(()=>cards().length===7,'展开挂载')

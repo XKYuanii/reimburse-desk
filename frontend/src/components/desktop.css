@@ -99,18 +99,18 @@ h2 { font-size:16px; }
 .drop-copy strong { font-size:14px; }
 .drop-copy small { margin-top:2px;font-size:11px; }
 .workbench,.detail-workbench,.detail-main { display:grid;gap:14px;align-items:start;min-width:0; }
-.review-pane { overflow:hidden;container:review / inline-size; }
+.review-pane { overflow:hidden; }
+.review-body,.review-footer { container:review / inline-size; }
+.review-footer { display:flex;flex-direction:column; }
 .review-bar h2 small { color:var(--ink-secondary);font-weight:500;font-size:13px; }
 @media(min-width:1024px) { .jump-originals { display:none; } }
-.review-bar,.review-actions,.theme-head,.appearance-toolbar,.review-amount { display:flex;gap:8px;align-items:center; }
+.review-bar,.theme-head,.appearance-toolbar,.review-amount { display:flex;gap:8px;align-items:center; }
 .review-bar,.theme-head { justify-content:space-between;min-height:51px;border-bottom:1px solid var(--line);padding:12px 16px; }
 .review-bar h2,.board-list h2 { font-size:16px; }
-.review-heading { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:9px;padding:14px 16px 10px; }
-.review-heading .badge { grid-column:2;grid-row:1; }
-.review-heading h3 { grid-column:1;grid-row:1; }
-.review-heading .review-amount { grid-column:1/-1; }
-.review-heading h3 { margin:0;overflow-wrap:anywhere;font-size:17px; }
-.review-amount { justify-content:space-between;color:var(--ink-secondary);font-size:12px; }
+.review-heading { display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:minmax(30px,auto) auto;align-items:center;gap:9px 5px;padding:14px 14px 12px; }
+.review-heading h3 { margin:0;overflow-wrap:anywhere;font-size:16px;line-height:1.4;letter-spacing:-.018em; }
+.review-amount { grid-column:1/-1;min-height:30px;flex-wrap:wrap;color:var(--ink-secondary);font-size:12px; }
+.review-amount .text-button { min-height:28px;padding:0;font-size:12px; }
 .review-amount strong { color:var(--ink-primary);font-size:18px;font-weight:650; }
 .evidence-grid { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:2px 12px 12px; }
 .evidence-toggle { grid-column:1/-1;justify-self:start; }
@@ -146,13 +146,26 @@ h2 { font-size:16px; }
 .expand-original { position:absolute;bottom:4px;right:4px;display:flex;align-items:center;gap:3px;border-radius:4px;padding:2px 4px;background:var(--surface-card);color:var(--ink-secondary);font-size:10px; }
 .source-caption { display:flex;white-space:nowrap;margin-top:4px; }
 .source-caption span { overflow:hidden;text-overflow:ellipsis; }
-.review-actions { padding:8px 14px 12px;flex-wrap:wrap; }
-.review-actions .btn { min-height:30px;font-size:12px;padding:4px 9px; }
-.review-roles { margin:0 14px 12px;font-size:12px; }
-.review-roles summary { cursor:pointer;color:var(--accent-ink); }
+.review-actions { flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-content:center;
+  margin-top:auto;padding:8px 14px;border-top:1px solid var(--line); }
+.review-actions .btn { min-width:0;min-height:32px;gap:5px;padding:4px 9px;border-radius:6px;font-size:12px;color:var(--ink-secondary); }
+.review-actions .btn:hover:enabled { background:var(--surface-subtle);border-color:var(--border-hairline); }
+.review-actions .btn.danger { background:var(--surface-card);border-color:var(--border-hairline);color:var(--status-danger-fg); }
+.review-actions .btn.danger:hover:enabled { background:var(--status-danger-bg); }
+@container review (max-width:240px) {
+  .review-actions { grid-template-columns:minmax(0,1fr); }
+}
+.review-roles { margin:0 14px;border-block:1px solid var(--line);font-size:12px; }
+.review-roles summary { cursor:pointer;padding:11px 0;color:var(--ink-secondary); }
 .review-roles>div { padding:9px 0;overflow-wrap:anywhere; }
 .review-roles fieldset,.theme-fields { padding:0;margin:0;min-width:0;border:0; }
 .excel-preview { padding:10px 14px 8px;border-top:1px solid var(--line); }
+.workbench .evidence-grid { padding:2px 14px 9px; }
+.workbench .inline-original { height:clamp(104px,38cqi,140px); }
+.workbench [data-single-invoice] .inline-original { height:clamp(104px,39cqi,144px); }
+.workbench .excel-preview { padding:11px 14px 12px; }
+.review-roles + .excel-preview { border-top:0; }
+.workbench .excel-preview h3 { margin:0 0 8px; }
 .excel-preview h3 { font-size:13px;gap:6px;margin-bottom:9px; }
 .excel-preview h3 small { margin-left:auto;font-weight:400; }
 .excel-preview table { width:100%;border:1px solid var(--line);border-collapse:collapse;font-size:12px; }
@@ -283,6 +296,16 @@ h2 { font-size:16px; }
 }
 @media(min-width:1024px) {
   .workbench,.detail-workbench { grid-template-columns:minmax(0,1.53fr) minmax(300px,1fr); }
+  /* Both footers inherit the same row, including when batch-selection controls wrap. */
+  .workbench { grid-template-rows:auto [filters] auto [content] 1fr [notice] auto [actions] auto;row-gap:0; }
+  .workbench>.board-list,.workbench>.review-pane { display:grid;grid-row:1/-1;grid-template-rows:subgrid; }
+  .workbench .list-tools { grid-row:filters; }
+  .workbench .board-rows,.workbench .board-list>.empty-state { grid-row:content; }
+  .workbench .table-foot { grid-row:actions;margin-top:0; }
+  .workbench .board-list>.error { grid-row:notice; }
+  .workbench .review-body { grid-row:filters/actions; }
+  .workbench .review-empty { grid-row:filters/-1; }
+  .workbench .review-footer { grid-row:actions; }
   .workbench>.board-list { overflow:hidden; }
   .workbench .board-rows,.workbench .review-body { overflow:visible; }
   .workbench .board-list>.empty-state,.workbench .review-empty { min-height:180px; }
@@ -404,6 +427,8 @@ h2 { font-size:16px; }
 .mobile-nav { display:none; }
 @media(max-width:767px) {
   :root { --control-height:44px;scroll-padding-bottom:10px; }
+  .review-actions .btn,.review-amount .text-button,.review-heading .progress-badge,.review-roles summary { min-height:var(--control-height); }
+  .review-heading .progress-badge { align-items:center; }
   .app-shell { display:block;height:auto;min-height:100dvh; }
   .app-shell .titlebar,.app-shell .sidebar { display:none; }
   .workspace>.skin-layer { inset:0; }

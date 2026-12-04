@@ -218,7 +218,8 @@ test('board and review expose the badge while selection controls batch deletion'
     assert.equal((html.match(/aria-haspopup="menu"/g) ?? []).length, 2)
     const pane = html.slice(html.indexOf('<aside class="review-pane'))
     assert.doesNotMatch(pane, /<select/)
-    assert.match(pane, /<button class="btn secondary danger">删除<\/button>/)
+    assert.match(pane, /<button type="button" class="btn secondary danger"><svg[^]*?<\/svg>删除事项<\/button>/)
+    assert.doesNotMatch(pane, /核对金额/)
     const footer = html.slice(html.indexOf('class="table-foot"'), html.indexOf('</section>', html.indexOf('class="table-foot"')))
     assert.equal(footer.includes('删除所选'), ids.length > 0)
     assert.equal(footer.includes('progress-control'), ids.length > 0)
@@ -341,8 +342,10 @@ test('empty slots open a role-specific picker and pending export has no numeric 
   for (const role of ['订单详情', '发票', '支付记录']) {
     assert.ok(html.includes('>关联' + role + '</button>'))
   }
-  assert.match(html, /申报合计<\/th><td[^>]*>待核对/)
-  assert.doesNotMatch(html, /¥0\.00/)
+  assert.match(html, /<tbody><tr><td>合成事项（待核对）<\/td><td class="amount">待核对<\/td><\/tr><\/tbody>/)
+  assert.doesNotMatch(html, /申报合计|<tfoot|¥0\.00/)
+  assert.match(html, /核对金额<\/button>/)
+  assert.match(html, /事项详情<\/button>/)
   const dialog = renderToStaticMarkup(<MaterialPicker initialRole="detail" itemId="a" close={() => {}} refresh={refresh} />)
   assert.match(dialog, /value="detail" selected=""/)
   const options = ['detail','detail','other','detail'].map((role,i) => ({

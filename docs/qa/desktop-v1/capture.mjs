@@ -3,6 +3,7 @@
 // Use --inbox-states for only the off, ready and read-error inbox screenshots.
 // Use --about for the public About screenshot with its workspace path abbreviated.
 // Use --workspace-layout for desktop geometry and only the board-1024, materials-empty, inbox-off and settings-about screenshots.
+// Use --review-pane to check the editable, submitted and embedded review and refresh their screenshots.
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
@@ -19,8 +20,9 @@ const emptyStatesOnly = process.argv.includes('--empty-states')
 const inboxStatesOnly = process.argv.includes('--inbox-states')
 const aboutOnly = process.argv.includes('--about')
 const layoutOnly = process.argv.includes('--workspace-layout')
+const reviewOnly = process.argv.includes('--review-pane')
 const appearanceMaterialsOnly = process.argv.includes('--appearance-materials')
-const focusedRun = emptyStatesOnly || inboxStatesOnly || aboutOnly || layoutOnly || appearanceMaterialsOnly
+const focusedRun = emptyStatesOnly || inboxStatesOnly || aboutOnly || layoutOnly || reviewOnly || appearanceMaterialsOnly
 const scratch = await mkdtemp(join(root,'.desktop-v1-'))
 const profile = join(scratch,'browser')
 const workspace = join(scratch,'报销工作区')
@@ -90,6 +92,7 @@ async function captureFrame() {
   throw Error('发票预览尚未绘制')
 }
 async function shot(filename,width,height) {
+  if (reviewOnly && !['board-invoice-1240.png','board-1024.png','board-transport.png','detail-invoice.png','board-submitted.png'].includes(filename)) return
   await evaluate(`(async()=>{
     await document.fonts.ready
     await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
@@ -331,7 +334,9 @@ async function capture() {
     await afterLayout()
   }
   async function go(route,ready) {
-    await cdp('Page.navigate',{url:origin+'/#'+route})
+    const url=origin+'/#'+route
+    if (await evaluate('location.href')===url) await cdp('Page.reload')
+    else await cdp('Page.navigate',{url})
     await wait(ready)
     await evaluate('document.fonts.ready.then(()=>new Promise(requestAnimationFrame))')
   }
@@ -551,6 +556,7 @@ async function capture() {
     for(let i=0;i<24;i++){
       await localApi('/expenses',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'差旅核对 '+(i+1),claim_amount_cents:1000+i})})
     }
+    await evaluate("window.dispatchEvent(new Event('workspace-sync'))")
   }
   const setLan=listen_lan=>localApi('/settings',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({desktop:{listen_lan}})})
   const focusInbox=()=>evaluate("window.dispatchEvent(new Event('focus'))")
@@ -653,7 +659,7 @@ async function capture() {
   const headingButtons='.page-heading .actions button'
   assert.deepEqual(await evaluate('[...document.querySelectorAll('+JSON.stringify(headingButtons)+')].map(b=>b.textContent)'),
     ['导出报销包'])
-  if (!inboxStatesOnly && !appearanceMaterialsOnly) {
+  if (!inboxStatesOnly && !appearanceMaterialsOnly && !reviewOnly) {
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state strong")?.textContent'),'暂无报销事项')
     assert.equal(await evaluate('document.querySelector(".board-list .empty-state p")?.textContent'),'拖入报销材料可自动创建草稿，也可点击「新建事项」。')
     assert.equal(await evaluate('document.querySelectorAll(".board-list :is(table,.table-foot,.list-tools,.export),.workspace-path").length'),0)
@@ -686,6 +692,7 @@ async function capture() {
   // The final original is attached after its expense is created.
   await wait("fetch('/api/files').then(r=>r.json()).then(files=>files.length==="+fileCount+")")
   await wait("fetch('/api/expenses').then(r=>r.json()).then(rows=>rows.at(-1)?.attachments.length===3)")
+  await evaluate("window.dispatchEvent(new Event('workspace-sync'))")
   if (appearanceMaterialsOnly || !focusedRun) {
     await checkScheduledAppearance()
     await checkLibraryTitles()
@@ -757,7 +764,12 @@ async function capture() {
     const [invoice,left,right]=transport?slots:[slots[2],slots[0],slots[1]]
     assert.ok(left.right<right.x && left.y===right.y && left.x===invoice.x && right.right===invoice.right)
     assert.ok(transport?invoice.y<left.y:invoice.y>left.y)
-    for(const s of slots)assert.ok(s.missing?s.height>=32:s.height>=104 && s.height<=124)
+    const wideBoard=await evaluate("!!document.querySelector('.workbench .review-pane') && innerWidth===1240")
+    for(const s of slots) {
+      if (s.missing) assert.ok(s.height>=32)
+      else if (wideBoard) assert.equal(s.height,s.role==='invoice'?144:140)
+      else assert.ok(s.height>=104 && s.height<=124)
+    }
     if(transport)assert.ok(right.missing)
     console.log('review slots '+await evaluate('innerWidth')+'px '+roles.join('/')+' heights='+slots.map(s=>s.height))
   }
@@ -772,6 +784,15 @@ async function capture() {
     await captureFrame()
   }
   async function boardToolbar() {
+    await equalEdges('review and selection footers','.workbench .table-foot,.review-actions')
+    const [details,remove]=await evaluate(`Array.from(document.querySelectorAll('.review-actions button'),b=>{
+      const {x,right,width,height}=b.getBoundingClientRect()
+      return {x,right,width,height,label:b.textContent,disabled:b.disabled}
+    })`)
+    assert.deepEqual([details.label,remove.label],['事项详情','删除事项'])
+    assert.ok(!details.disabled && !remove.disabled && Math.abs(details.width-remove.width)<=1/64)
+    assert.deepEqual([details.height,remove.height,remove.x-details.right],[32,32,8])
+    console.log('review actions '+details.width+'/'+remove.width+'px, height=32px, gap=8px')
     assert.ok(await evaluate(`(() => {
       const bar=document.querySelector('.review-bar'), count=bar.querySelector('small')
       return !bar.querySelector('select') && !!document.querySelector('.review-heading button[aria-haspopup=menu]') &&
@@ -781,14 +802,24 @@ async function capture() {
       t.scrollWidth<=t.clientWidth && [...t.children].every(c=>!c.getClientRects().length ||
         c.getBoundingClientRect().right<=t.getBoundingClientRect().right+1))`))
   }
+  async function reviewShot(filename,width,height) {
+    await viewport(width,height)
+    await evaluate(`(() => {
+      document.querySelector('.toast [aria-label="关闭提示"]')?.click()
+      const workspace=document.querySelector('.workspace'), card=document.querySelector('.review-pane').getBoundingClientRect()
+      workspace.scrollTop+=card.top-workspace.getBoundingClientRect().top-(workspace.clientHeight-card.height)/2
+    })()`)
+    await afterLayout()
+    await shot(filename,width,height)
+  }
   await checkSlots();await boardToolbar();await invoiceFrame()
-  await shot('board-invoice-1240.png',1240,800)
+  await reviewShot('board-invoice-1240.png',1240,860)
   await viewport(1024,768)
   await checkSlots();await boardToolbar();await invoiceFrame()
   await evaluate('document.querySelector(".review-body").scrollTop=0')
   await pageEdges('.board-list')
   await equalEdges('1024x768 board populated',boardCards)
-  await shot('board-1024.png',1024,768)
+  await reviewShot('board-1024.png',1024,768)
   await viewport(1240,800)
   await change('[aria-label="搜索事项"]',records[1][0])
   await checkSlots(true);await invoiceFrame()
@@ -804,7 +835,7 @@ async function capture() {
   assert.equal(trip.attachments.filter(a=>a.derived?.mode==='appendix').length,1)
   assert.equal(await evaluate('document.querySelector(".status-cell .badge").textContent'),'待核对')
   await evaluate('document.querySelector(".review-body").scrollTop=0');await afterLayout()
-  await shot('board-transport.png',1240,800)
+  await reviewShot('board-transport.png',1240,860)
   await viewport(1024,768);await checkSlots(true);await boardToolbar()
   await viewport(1240,800)
   await change('[aria-label="搜索事项"]','')
@@ -830,7 +861,7 @@ async function capture() {
   await click('.expense-table tbody input')
   assert.equal(await evaluate('document.querySelector(".page-heading .primary").textContent'),'导出所选（1）')
   await change('[aria-label="搜索事项"]','无匹配事项')
-  await wait('document.querySelector(".board-list .empty-state button") && document.querySelector(".table-foot b")?.textContent==="1"')
+  await wait('document.querySelector(".board-list .empty-state button") && document.querySelector(".table-foot > span")?.textContent==="已选 1 项，其中 1 项不在当前列表"')
   await click('.board-list .empty-state button')
   await wait('document.querySelectorAll(".expense-table tbody tr").length===5')
   await evaluate('window.dispatchEvent(new KeyboardEvent("keydown",{ctrlKey:true,key:"k",bubbles:true}))')
@@ -846,7 +877,7 @@ async function capture() {
 
   const [expense]=await localApi('/expenses')
   await go('expense/'+expense.id,'document.querySelector(".detail-workbench .evidence-grid")')
-  assert.equal(await evaluate('document.querySelectorAll(".detail-workbench .review-heading").length'),0)
+  assert.equal(await evaluate('document.querySelectorAll(".detail-workbench :is(.review-heading,.review-roles,.review-actions)").length'),0)
   await checkSlots();await invoiceFrame()
   await shot('detail-invoice.png',1240,800)
   await click('.evidence-slot[data-role=invoice] .inline-original')
@@ -873,7 +904,13 @@ async function capture() {
   await wait("document.querySelectorAll('.expense-table tbody tr').length===1 && document.querySelector('.table-foot > .text-button:last-child')?.disabled")
   await click('.expense-table tbody input')
   await boardToolbar()
-  await shot('board-submitted.png',1240,800)
+  assert.equal(await evaluate('document.querySelector(".review-amount button")'),null)
+  await reviewShot('board-submitted.png',1240,860)
+  await click('.review-actions .danger')
+  await wait(deletionBody+"?.textContent.includes('1 项已提交或已报销')")
+  await clickText('dialog .modal-foot button','取消')
+  if (reviewOnly) return
+  await viewport(1240,800)
   await click('.evidence-slot[data-role=payment] .inline-original')
   await wait("document.querySelector('.preview-controls fieldset:enabled') && document.querySelector('.preview-status')?.textContent.includes('受保护')")
   await clickText('.preview-controls button','向左旋转')
