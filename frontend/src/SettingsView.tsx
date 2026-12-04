@@ -626,6 +626,6 @@ export function SettingsView({section, modelFocus, notify}: {section:string|null
       {tab==='backup' && <BackupCard storage={data.storage} describe={describe} notify={notify}/>}
       {tab==='about' && <AboutCard autostart={data.autostart} onSaved={autostart => updatePreferences({ autostart })}/>}</>
   }
-  return <div className="settings-page"><h1>设置与关于</h1>{content}</div>
+  return <div className="settings-page"><div className="page-heading"><div><h1>设置与关于</h1></div></div>{content}</div>
 }
 

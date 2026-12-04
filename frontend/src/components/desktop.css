@@ -346,7 +346,7 @@ h2 { font-size:16px; }
 }
 .toast .reveal { width:auto;border:0;text-decoration:underline; }
 
-.settings-page { width:100%; max-width:880px; container-type:inline-size; gap:16px; --settings-inset:20px; }
+.settings-page { width:100%; container-type:inline-size; gap:12px; --settings-inset:20px; }
 .settings-page :is(.setting-card,.capture-card) { padding:18px var(--settings-inset); }
 .settings-page .setting-heading,.settings-page .capture-card>.section-head { padding:0 0 14px; margin:0 0 12px; min-height:46px; border-bottom:1px solid var(--line); }
 .settings-page .theme-head { margin:0 var(--settings-inset); padding:18px 0 14px; }

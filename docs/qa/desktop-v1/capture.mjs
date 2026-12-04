@@ -636,6 +636,14 @@ async function capture() {
   async function about() {
     await go('settings?tab=about','document.querySelector(".data-path")?.textContent.endsWith("报销工作区")')
     assert.equal(await evaluate('document.querySelector(".data-path").textContent'),workspace)
+    const settingsEdges=await evaluate(`(() => {
+      const main=document.querySelector('main'), style=getComputedStyle(main), m=main.getBoundingClientRect()
+      const card=document.querySelector('.about-card').getBoundingClientRect()
+      const heading=document.querySelector('.settings-page .page-heading').getBoundingClientRect()
+      return {left:card.left-(m.left+parseFloat(style.paddingLeft)), right:(m.right-parseFloat(style.paddingRight))-card.right, headingHeight:heading.height}
+    })()`)
+    assert.ok(Math.abs(settingsEdges.left)<=0.5 && Math.abs(settingsEdges.right)<=0.5, 'settings card aligns with main horizontal inset: '+JSON.stringify(settingsEdges))
+    assert.ok(settingsEdges.headingHeight>=42, 'settings heading height matches workspace pages')
     await fonts('.data-path')
     await evaluate(`document.querySelector(".data-path").textContent = ${JSON.stringify('…\\' + basename(workspace))}`)
     await shot('settings-about.png',1240,800)
