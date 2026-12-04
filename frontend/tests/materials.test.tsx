@@ -361,6 +361,20 @@ test('empty slots open a role-specific picker and pending export has no numeric 
     review_amount_cents:6990}} saved={refresh} close={() => {}} />)
   assert.match(review, /第3笔/); assert.match(review, /差额<\/dt><dd>¥0.10/)
   assert.match(review, /按实付合计 ¥69.90 确认/)
+
+  const paySha = '1'.repeat(64), invSha = '2'.repeat(64)
+  const payFile = {sha256:paySha, original_name:'支付截图.jpg', role:'payment', format:'jpg', status:'parsed',
+    paid_amount_cents:5284, amount_cents:5284, extracted_facts:[]} as unknown as SourceFile
+  const invFile = {sha256:invSha, original_name:'电子发票.pdf', role:'invoice', format:'pdf', status:'parsed',
+    amount_cents:5254, invoice:{invoice_no:'2'.repeat(20), amount_cents:5254, issue_date:'2026-10-11'}, extracted_facts:[]} as unknown as SourceFile
+  const editableReview = renderToStaticMarkup(<AmountReview
+    item={{...item, invoice_total_cents:5254, review_amount_cents:null, payment_warning:'实付高于票面，请核对',
+      transactions:[{id:'t1', title:'公牛转换器', paid_cents:null, original_paid_cents:5284, invoice_cents:5254} as Transaction],
+      attachments:[{sha256:paySha, transaction_id:'t1'}, {sha256:invSha, transaction_id:null}]} as unknown as Expense}
+    files={[payFile, invFile]} saved={refresh} close={() => {}} />)
+  assert.match(editableReview, /aria-label="第1笔凭证实付（元）"[^>]*value="52\.84"/)
+  assert.match(editableReview, /aria-label="发票1票面金额（元）"[^>]*value="52\.54"/)
+  assert.match(editableReview, /实付合计高于发票票面合计，请核对实付或票面金额/)
 })
 
 test('folder drops drain successive reader batches and respect the depth boundary', async () => {

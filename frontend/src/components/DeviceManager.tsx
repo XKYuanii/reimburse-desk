@@ -12,7 +12,7 @@ export function DeviceManager({ notify }: { notify: Notify }) {
   const [minted, setMinted] = useState<{ device: DeviceRecord; token: string } | null>(null)
   const [deviceError, setDeviceError] = useState('')
   const [customBase, setCustomBase] = useState<string | null>(null)
-  const [pairLink, setPairLink] = useState('')
+  const [pairLink, setPairLink] = useState<{ deviceId: string; url: string } | null>(null)
   const [shortCode, setShortCode] = useState<{ deviceId: string; code: string; expires: number } | null>(null)
   const [issuing, setIssuing] = useState(false)
   const [revoking,setRevoking] = useState<DeviceRecord|null>(null)
@@ -64,7 +64,7 @@ export function DeviceManager({ notify }: { notify: Notify }) {
     setRevokeBusy(true); setRevokeError('')
     try {
       await mutate('/devices/' + encodeURIComponent(id), 'DELETE')
-      setPairLink('')
+      setPairLink(null)
       if (shortCode?.deviceId === id) setShortCode(null)
       if (minted?.device.device_id === id) setMinted(null)
       await loadDevices()
@@ -103,15 +103,19 @@ export function DeviceManager({ notify }: { notify: Notify }) {
     } catch (e) { setDeviceError(errorText(e)) } finally { setIssuing(false) }
   }
   async function copyPairingLink(id: string) {
-    setPairLink('')
+    setPairLink(null)
     try {
       const base = dailyAddress()
       const result = await (await mutate('/devices/' + encodeURIComponent(id) + '/pairing-code', 'POST')).json()
       const link = base + '?code=' + encodeURIComponent(result.code)
       if (await copyText(link)) notify('已复制配对链接，5 分钟内可兑换一次')
-      else { setPairLink(link); notify('请选中并复制配对链接','error') }
+      else { setPairLink({deviceId: id, url: link}); notify('请选中并复制配对链接','error') }
       setDeviceError('')
     } catch (e) { setDeviceError(errorText(e)) }
+  }
+  async function copyValue(value: string, label: string) {
+    const copied = await copyText(value)
+    notify(copied ? '已复制' + label : '复制失败，请手动选中' + label, copied ? 'success' : 'error')
   }
 
   if (!devices) return <p className="hint">{deviceError || '正在读取设备…'} <button className="text-button" onClick={() => void loadDevices()}>刷新</button></p>
@@ -126,9 +130,9 @@ export function DeviceManager({ notify }: { notify: Notify }) {
     </p>
     <div className="pairing-section">
       <h3>手机日常访问地址</h3>
-      <p className="hint">配对一次后，收藏这个地址或添加到手机主屏幕即可长期访问。地址本身永不过期，电脑 IP 或端口变化时请改用新地址。</p>
+      <p className="hint">配对后可收藏此地址或添加到手机主屏幕。电脑 IP 或端口变化时，请使用新地址。</p>
       <div className="token-bar"><input aria-label="手机日常访问地址" type="url" placeholder="http://电脑局域网IP:8000"
-        value={customBase ?? baseLanUrl} onFocus={e => e.target.select()} onChange={e => { setCustomBase(e.target.value); setPairLink('') }} />
+        value={customBase ?? baseLanUrl} onFocus={e => e.target.select()} onChange={e => { setCustomBase(e.target.value); setPairLink(null) }} />
         <button className="btn secondary" onClick={async () => {
           try {
             const copied = await copyText(dailyAddress())
@@ -137,49 +141,48 @@ export function DeviceManager({ notify }: { notify: Notify }) {
           } catch { setDeviceError('请先填写有效的服务根地址') }
         }}>复制访问地址</button></div>
     </div>
-    <div className="pairing-section"><h3>手机配对码</h3>
-      <p className="hint">在手机上打开日常访问地址，输入电脑显示的 6 位数字。配对码 10 分钟内可用一次，浏览器授权持续到你吊销设备。</p>
-      {pairLink && <label className="capture-field">配对链接（5 分钟内单次有效）
-        <input readOnly value={pairLink} onFocus={e => e.target.select()} /></label>}
+    <div className="pairing-section"><h3>添加设备</h3>
+      <p className="hint">在手机上打开日常访问地址，输入 6 位配对码。浏览器授权持续到设备被吊销。</p>
       <form className="token-bar" onSubmit={createDevice}>
         <input aria-label="设备名称" value={deviceName} onChange={e => setDeviceName(e.target.value)} placeholder="设备名称，例如：我的 iPhone" maxLength={120} />
         <button className="btn primary" type="submit" disabled={issuing}>添加设备并生成 6 位配对码</button>
       </form>
     </div>
     {deviceError && <p className="error">{deviceError}</p>}
-    {minted && (
-      <div className="minted-box" role="status">
-        <strong>新设备「{minted.device.name}」设备凭据（请立即复制，刷新后不再显示明文）：</strong>
-        <code>{minted.token}</code>
-        <div className="minted-actions">
-          <button type="button" className="btn secondary" onClick={async () => { const copied=await copyText(minted.token); notify(copied ? '已复制设备凭据' : '复制失败，请手动选中',copied ? 'success' : 'error') }}>
-            复制设备凭据（给快捷指令）
-          </button>
-        </div>
-      </div>
-    )}
     {devices.length > 0 && (
-      <ul className="queue-list">
+      <ul className="device-list" aria-label="配对设备">
         {devices.map(d => (
-          <li key={d.device_id} className="queue-row">
-            <div>
-              <strong>{d.name}</strong>
-              {shortCode?.deviceId === d.device_id && <output className="pairing-digits" aria-label="6 位配对码">{shortCode.code}</output>}
-              <small>创建：{localDateTime(d.created_at)} · 最近活跃：{d.last_seen_at ? localDateTime(d.last_seen_at) : '尚未使用'}</small>
+          <li key={d.device_id} className="device-item">
+            <div className="device-main">
+              <div className="device-info">
+                <strong>{d.name}</strong>
+                <small>创建：{localDateTime(d.created_at)} · 最近活跃：{d.last_seen_at ? localDateTime(d.last_seen_at) : '尚未使用'}</small>
+              </div>
+              <div className="device-actions">
+                {d.revoked_at ? <>
+                  <span className="badge revoked">已吊销</span>
+                  <button type="button" className="text-button danger" disabled={deletingDevices}
+                    aria-label={'删除设备记录：' + d.name} onClick={() => void deleteRevoked(d.device_id)}>删除</button>
+                </> : <>
+                  <button type="button" className="btn secondary" disabled={issuing} onClick={() => void generateShortCode(d.device_id)}>生成 6 位配对码</button>
+                  <button type="button" className="text-button" onClick={() => void copyPairingLink(d.device_id)}>复制配对链接</button>
+                  <button type="button" className="text-button danger" onClick={() => { setRevokeError(''); setRevoking(d) }}>吊销</button>
+                </>}
+              </div>
             </div>
-            {d.revoked_at ? (
-              <div className="actions">
-                <span className="badge revoked">已吊销</span>
-                <button type="button" className="text-button danger" disabled={deletingDevices}
-                  aria-label={'删除设备记录：' + d.name} onClick={() => void deleteRevoked(d.device_id)}>删除</button>
+            {!d.revoked_at && shortCode?.deviceId === d.device_id && <div className="device-pairing-code">
+              <output className="pairing-digits" aria-label="6 位配对码">{shortCode.code.slice(0, 3)}<span>{shortCode.code.slice(3)}</span></output>
+              <button type="button" className="text-button" onClick={() => void copyValue(shortCode.code, '配对码')}>复制配对码</button>
+              <small>{new Date(shortCode.expires * 1000).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit', hour12: false})} 前有效 · 10 分钟内单次可用</small>
+            </div>}
+            {!d.revoked_at && pairLink?.deviceId === d.device_id && <label className="capture-field">配对链接（5 分钟内单次有效）
+              <input readOnly value={pairLink.url} onFocus={e => e.target.select()} /></label>}
+            {!d.revoked_at && minted?.device.device_id === d.device_id && <details className="device-secret">
+              <summary>快捷指令设备凭据 · 仅本次创建时可复制</summary>
+              <div><code>{minted.token}</code>
+                <button type="button" className="btn secondary" onClick={() => void copyValue(minted.token, '设备凭据')}>复制设备凭据</button>
               </div>
-            ) : (
-              <div className="actions">
-                <button type="button" className="btn secondary" disabled={issuing} onClick={() => void generateShortCode(d.device_id)}>生成 6 位配对码</button>
-                <button type="button" className="text-button" onClick={() => void copyPairingLink(d.device_id)}>复制一键配对链接</button>
-                <button type="button" className="text-button danger" onClick={() => { setRevokeError(''); setRevoking(d) }}>吊销</button>
-              </div>
-            )}
+            </details>}
           </li>
         ))}
       </ul>

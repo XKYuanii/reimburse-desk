@@ -31,7 +31,22 @@ function draft(id:string,title:string):Expense {
 async function run() {
   const payout:Record<string,PayoutPreview> = await (await fetch('/payout.json')).json()
   const candidate = {...invoice,format:'png',sha256:'candidate',original_name:'候选发票.png'}
-  const items = [draft('a','办公用品'),draft('b','会议资料')]
+  const payVoucher = {
+    sha256:'c'.repeat(64), role:'payment', original_name:'支付截图.xml', format:'xml', status:'parsed',
+    paid_amount_cents:5284, amount_cents:5284, role_version:2, extracted_facts:[],
+  } as unknown as SourceFile
+  const billVoucher = {
+    sha256:'d'.repeat(64), role:'invoice', original_name:'电子发票.xml', format:'xml', status:'parsed',
+    amount_cents:5254, role_version:1, invoice:{invoice_no:'3'.repeat(20), amount_cents:5254, issue_date:'2026-11-25'}, extracted_facts:[],
+  } as unknown as SourceFile
+  const items = [draft('a','办公用品'), {
+    ...draft('b','会议资料'),
+    confirmed_amount_cents:null, claim_amount_cents:5254, review_amount_cents:null, invoice_total_cents:5254,
+    payment_warning:'实付高于票面，请核对',
+    transactions:[{id:'tx-b', expense_id:'b', title:'会议资料', roles:['payment'], source_hashes:[payVoucher.sha256],
+      paid_cents:null, original_paid_cents:5284, invoice_cents:5254}],
+    attachments:[{sha256:payVoucher.sha256, transaction_id:'tx-b'}, {sha256:billVoucher.sha256, transaction_id:null}],
+  } as unknown as Expense]
   const device = {device_id:'phone',name:'收件手机',created_at:'2026-11-25T03:00:00Z',revoked_at:null as string|null}
   const revisions:number[] = []
   const exportIds:string[][] = []
@@ -43,7 +58,7 @@ async function run() {
   const failure = (detail:string,status:number)=>Response.json({detail},{status})
   window.fetch = async (url,init)=>{
     const path = String(url).split('/api')[1]
-    if (path==='/files') return Response.json([xml,invoice,candidate])
+    if (path==='/files') return Response.json([xml,invoice,candidate,payVoucher,billVoucher])
     if (path==='/expenses') return Response.json(items)
     if (path==='/sync-state') return Response.json({revision:1,listen_lan:false,active_jobs:[]})
     if (path==='/theme') return Response.json({preset:'warm-craft',mode:'light',preset_backgrounds:{'warm-craft':{source:'none'}},recent_presets:[],saved_profiles:[]})
@@ -58,6 +73,22 @@ async function run() {
       if (revisions.length===1) return failure('服务暂不可用',503)
       if (revisions.length===2) {items[0].state_version++;items[0].confirmed_amount_cents=12500; return failure('事项已更新',409)}
       return Response.json({})
+    }
+    if (path==='/expenses/b/confirm-amount' && init?.method==='PUT') {
+      const body = JSON.parse(String(init.body))
+      check(body.paid_cents===5254 && body.payments?.[0]?.sha256===payVoucher.sha256 && body.payments?.[0]?.paid_amount_cents===5254,
+        '核对金额提交修正后的凭证实付')
+      payVoucher.paid_amount_cents = payVoucher.amount_cents = 5254
+      items[1].confirmed_amount_cents = items[1].claim_amount_cents = items[1].review_amount_cents = 5254
+      items[1].payment_warning = ''
+      items[1].transactions[0].paid_cents = items[1].transactions[0].original_paid_cents = 5254
+      return Response.json(items[1])
+    }
+    if (path==='/expenses/a' && init?.method==='PATCH') {
+      const body = JSON.parse(String(init.body))
+      items[0].claim_amount_cents = body.claim_amount_cents
+      items[0].confirmed_amount_cents = body.claim_amount_cents
+      return Response.json(items[0])
     }
     if (path==='/expenses/a/material-options') {
       options++
@@ -79,7 +110,23 @@ async function run() {
   await until(()=>document.querySelector('.review-heading h3')?.textContent===items[0].title,'键盘选择右栏事项')
   button('核对金额',document.querySelector('.review-amount')!).click()
   await until(()=>modal()?.querySelector('h2')?.textContent==='核对金额','在金额旁打开核对窗口')
-  button('关闭',modal()).click();await tick()
+  const claimField=modal().querySelector<HTMLInputElement>('input[aria-label="申报金额（元）"]')!
+  check(claimField && claimField.value==='100.00','无支付记录时显示可编辑申报金额')
+  input(claimField,'96.50');await tick()
+  button('保存申报金额 ¥96.50',modal()).click()
+  await until(()=>!dialogs().length && document.querySelector('.review-amount .amount')?.textContent==='¥96.50','核对金额直接修改并保存申报额')
+  items[0].claim_amount_cents=items[0].confirmed_amount_cents=10000
+  row('b').focus();key(row('b'),'Enter')
+  await until(()=>document.querySelector('.review-heading h3')?.textContent===items[1].title,'切换到带支付记录事项')
+  button('核对金额',document.querySelector('.review-amount')!).click()
+  await until(()=>modal()?.querySelector('input[aria-label="第1笔凭证实付（元）"]'),'打开带支付凭证的核对窗口')
+  const payField=modal().querySelector<HTMLInputElement>('input[aria-label="第1笔凭证实付（元）"]')!
+  check(payField.value==='52.84' && modal().textContent?.includes('实付合计高于发票票面合计'),'展示原识别实付与超票面警告')
+  input(payField,'52.54');await tick()
+  button('保存修改并核定 ¥52.54',modal()).click()
+  await until(()=>!dialogs().length && items[1].confirmed_amount_cents===5254,'就地修改实付并完成核定')
+  row('a').focus();key(row('a'),'Enter')
+  await until(()=>document.querySelector('.review-heading h3')?.textContent===items[0].title,'切回首笔事项')
   button('事项详情',document.querySelector('.review-actions')!).click()
   await until(()=>location.hash==='#expense/a' && document.querySelector('.detail-main'),'从右栏进入当前事项详情')
   location.hash='board'
@@ -162,7 +209,7 @@ async function run() {
     document.getElementById(combo.getAttribute('aria-controls')!)!.contains(active()),'键盘高亮与候选列表关联')
   input(combo,'没有这样的命令');await tick();check(!combo.hasAttribute('aria-activedescendant'),'空列表清除活动候选')
   button('关闭',modal()).click();location.hash='settings?tab=network'
-  await until(()=>document.querySelector('.queue-list'),'加载设备')
+  await until(()=>document.querySelector('.device-list'),'加载设备')
   button('吊销').click();await tick()
   check(document.activeElement===button('取消',modal()) && modal().textContent?.includes(device.name) && modal().textContent?.includes('重新配对'),'吊销后果和默认焦点')
   button('取消',modal()).click();await tick();check(!revokeCount,'取消未发请求')

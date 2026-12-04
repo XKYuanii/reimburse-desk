@@ -50,7 +50,9 @@ try {
     if (method==='Runtime.consoleAPICalled' && params.args[0]?.value==='layout') console.log(...params.args.map(arg=>arg.value))
   })
   await command('Runtime.enable')
-  await command('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})
+  const mobileNavigation = new URL(url).searchParams.get('view') === 'mobile-navigation'
+  await command('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:mobileNavigation})
+  if (mobileNavigation) await command('Emulation.setSafeAreaInsetsOverride',{insets:{top:34,left:18,right:22}})
   await command('Page.navigate',{url})
   // Keep the viewport override active through the assertions. Chrome clears it on disconnect.
   let done

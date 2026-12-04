@@ -875,3 +875,102 @@ def test_reclassify_rolls_back_role_job_and_link_on_write_failure(tmp_path, monk
         assert source(db, original.sha256) == original
         assert not db.execute("SELECT 1 FROM recognition_jobs").fetchone()
         assert not db.execute("SELECT 1 FROM attachments").fetchone()
+
+
+def test_confirm_amount_inline_voucher_correction_and_repair_protection(api, xml):
+    from backend.core.models import SourceFile
+    from backend.infra.service import Service
+
+    path = api.expense("转换器采购", 0).removeprefix("/api")
+    # Simulate a payment screenshot with conflicting OCR candidates so it starts unverified,
+    # and an invoice initially parsed as 52.00 instead of 52.54.
+    ambiguous_pay = api.add("pay.png", "账单详情\n付款成功\n实付款 52.84\n实付款 52.54\n支付时间 2026-11-25".encode())
+    detail = api.add("detail.png", "订单详情\n商品名称：公牛转换器".encode())
+    inv = api.add("invoice.xml", bill(xml, 5200, "2" * 20))
+    for sha in (ambiguous_pay, detail, inv):
+        rec = get(api, "/files/" + sha)
+        change(api, path + "/attachments/" + sha, {"expected_role": rec["role"]}, "PUT")
+
+    before = get(api, path + "?accounting=true")
+    assert before["confirmed_amount_cents"] is None and before["status"]["light"] == "red"
+    pay_before = get(api, "/files/" + ambiguous_pay)
+    inv_before = get(api, "/files/" + inv)
+    assert "支付金额证据冲突" in [f.get("value") for f in pay_before["extracted_facts"] if f.get("field") == "payment_exception"]
+
+    # Exceeding invoice face (53.00 > 52.54) must reject and roll back voucher edits atomically.
+    bad_payload = {
+        "paid_cents": 5300,
+        "expected_amount_version": before["amount_version"],
+        "expected_attachments": [a["sha256"] for a in before["attachments"]],
+        "payments": [{"sha256": ambiguous_pay, "paid_amount_cents": 5300, "expected_role_version": pay_before["role_version"]}],
+        "invoices": [{"sha256": inv, "invoice_no": "2" * 20, "amount_cents": 5254, "issue_date": "2026-11-25",
+                      "expected_role_version": inv_before["role_version"]}],
+    }
+    change(api, path + "/confirm-amount", bad_payload, "PUT", 409)
+    assert get(api, "/files/" + ambiguous_pay)["paid_amount_cents"] is None
+    assert get(api, "/files/" + inv)["invoice"]["amount_cents"] == 5200
+
+    # Correcting payment to 52.54 and invoice to 52.54 in one confirm-amount call turns the item green.
+    good_payload = {
+        **bad_payload,
+        "paid_cents": 5254,
+        "payments": [{"sha256": ambiguous_pay, "paid_amount_cents": 5254, "expected_role_version": pay_before["role_version"]}],
+    }
+    change(api, path + "/confirm-amount", good_payload, "PUT")
+    after = get(api, path + "?accounting=true")
+    assert after["confirmed_amount_cents"] == 5254 and after["claim_amount_cents"] == 5254
+    assert after["invoice_total_cents"] == 5254 and after["status"]["light"] == "green" and after["amount_locked"]
+
+    verified_pay = SourceFile.model_validate(get(api, "/files/" + ambiguous_pay))
+    assert verified_pay.manually_verified and verified_pay.valid_paid_amount == 5254
+
+    # Local repair re-reading a wrong OCR number or statement_row must never clobber a manually verified payment.
+    wrong_local = verified_pay.model_copy(update={
+        "manually_verified": False, "paid_amount_cents": 5284, "amount_cents": 5284,
+        "extracted_facts": [
+            {"field": "role", "value": "payment"},
+            {"field": "statement_row", "value": "52.84"},
+            {"field": "payment_exception", "value": "支付金额证据冲突"},
+        ],
+    })
+    repaired = Service._repair_fields(verified_pay, wrong_local)
+    assert repaired.manually_verified and repaired.valid_paid_amount == 5254 and repaired.ocr_error is None
+
+    with ZipFile(BytesIO(api.request("GET", "/api/export").data)) as archive:
+        rows = list(load_workbook(BytesIO(archive.read("报销清单.xlsx"))).active.values)
+        assert ("转换器采购", 52.54) in rows
+
+    # Once sealed, another item sharing the payment via allocation cannot mutate the raw payment amount,
+    # nor exceed the remaining unallocated balance, while a valid allocation update succeeds.
+    second = api.expense("分摊事项", 0).removeprefix("/api")
+    change(api, second + "/attachments/" + ambiguous_pay, {"allocation_cents": 2000}, "PUT")
+    first_for_alloc = get(api, path + "?accounting=true")
+    change(api, path + "/confirm-amount", {
+        "paid_cents": 3254,
+        "expected_amount_version": first_for_alloc["amount_version"],
+        "allocations": [{"sha256": ambiguous_pay, "allocation_cents": 3254}],
+    }, "PUT")
+    item_row = get(api, path + "?accounting=true")
+    change(api, "/expenses/progress", {
+        "target_progress": "submitted",
+        "items": [{"id": item_row["id"], "expected_state_version": item_row["state_version"],
+                   "expected_amount_version": item_row["amount_version"], "expected_progress": "unsubmitted"}],
+    })
+    second_row = get(api, second + "?accounting=true")
+    change(api, second + "/confirm-amount", {
+        "paid_cents": 1500,
+        "expected_amount_version": second_row["amount_version"],
+        "payments": [{"sha256": ambiguous_pay, "paid_amount_cents": 1500}],
+    }, "PUT", 409)
+    change(api, second + "/confirm-amount", {
+        "paid_cents": 2500,
+        "expected_amount_version": second_row["amount_version"],
+        "allocations": [{"sha256": ambiguous_pay, "allocation_cents": 2500}],
+    }, "PUT", 409)
+    change(api, second + "/confirm-amount", {
+        "paid_cents": 1500,
+        "expected_amount_version": second_row["amount_version"],
+        "allocations": [{"sha256": ambiguous_pay, "allocation_cents": 1500}],
+    }, "PUT")
+    assert get(api, second + "?accounting=true")["confirmed_amount_cents"] == 1500
+    assert get(api, "/files/" + ambiguous_pay)["paid_amount_cents"] == 5254

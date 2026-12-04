@@ -56,10 +56,10 @@ def test_theme_text_contrast(preset, mode):
         return sum(v * weight for v, weight in zip(linear, (.2126, .7152, .0722)))
 
     pairs = [
-        ("--ink-primary", ["--surface-canvas", "--surface-card"]),
-        ("--ink-secondary", ["--surface-card", "--surface-subtle"]),
+        ("--ink-primary", ["--surface-canvas", "--surface-card", "--surface-sidebar", "--surface-subtle"]),
+        ("--ink-secondary", ["--surface-card", "--surface-subtle", "--surface-sidebar"]),
         ("--accent-fg", ["--accent"]),
-        ("--accent-ink", ["--surface-canvas", "--surface-card"]),
+        ("--accent-ink", ["--surface-canvas", "--surface-card", "--surface-subtle"]),
         ("--ink-muted", ["--surface-card", "--surface-canvas", "--surface-sidebar", "--surface-titlebar",
                          "--surface-subtle", "--accent-soft"]),
         ("--status-warn-fg", ["--surface-card", "--surface-canvas", "--surface-subtle", "--status-warn-bg"]),

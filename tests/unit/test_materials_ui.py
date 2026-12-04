@@ -118,6 +118,16 @@ def test_paired_browser_silent_refresh(tmp_path):
     run_page(tmp_path, "paired-refresh.test.ts", "paired-refresh-passed", paired=True)
 
 
+def test_mobile_navigation_and_pairing(tmp_path):
+    run_page(tmp_path, "mobile-navigation.test.ts", "mobile-navigation-passed", paired=True,
+             view="mobile-navigation", window_size="390,844", snapshot=tmp_path / "capture.png")
+
+
+def test_device_pairing_controls(tmp_path):
+    run_page(tmp_path, "device-manager.test.tsx", "device-manager-passed",
+             view="device-manager", window_size="1024,800", snapshot=tmp_path / "device-manager.png")
+
+
 def run_page(tmp_path, entry, expected, snapshot=None, view="", window_size=None, *, paired=False):
     frontend = Path(__file__).resolve().parents[2] / "frontend"
     browser = (os.environ.get("UI_AUDIT_BROWSER") or shutil.which("chromium") or shutil.which("google-chrome")
@@ -133,7 +143,9 @@ def run_page(tmp_path, entry, expected, snapshot=None, view="", window_size=None
     subprocess.run(["node", "-e", build, "tests/" + entry, str(assets / "page.js")], cwd=frontend, check=True)
     page = assets / "page.html"
     shutil.copyfile(frontend / "public/appearance.js", assets / "appearance.js")
-    page.write_text('<!doctype html><meta charset="utf-8"><script src="appearance.js"></script>'
+    page.write_text('<!doctype html><meta charset="utf-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
+                    '<script src="appearance.js"></script>'
                     '<link rel="stylesheet" href="page.css"><div id="root"></div><script src="page.js"></script>',
                     encoding="utf-8")
     # A loopback origin exercises the desktop management session. API responses stay in memory.

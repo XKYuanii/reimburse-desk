@@ -82,7 +82,7 @@ h2 { font-size:16px; }
 :root[data-preset=classic-cobalt][data-mode=dark] .total { --decoration-blend:lighten; }
 .total::before,.total .paper-art { mix-blend-mode:var(--decoration-blend,normal); }
 :root[data-preset=custom] .btn.primary { border-color:var(--accent-ink); }
-:root[data-preset=custom] :is(.icon-button,.detail-money,.capture-card summary,.pairing-digits,.disclosure,.local-seal) { color:var(--accent-ink); }
+:root[data-preset=custom] :is(.icon-button,.detail-money,.capture-card summary,.disclosure,.local-seal) { color:var(--accent-ink); }
 :root[data-preset=custom] input:is([type=checkbox],[type=radio]):is(:checked,:indeterminate) { border-color:var(--accent-ink); }
 :root[data-preset=custom] :is(input[type=radio]:checked,input[type=checkbox]:indeterminate,.toggle-row input:checked)::after { background:var(--accent-fg); }
 :root[data-preset=custom] :is(button,a,input,select,textarea,summary):focus-visible { outline-color:var(--accent-ink); }
@@ -434,8 +434,15 @@ h2 { font-size:16px; }
   .workspace>.skin-layer { inset:0; }
   .workspace { overflow:visible;scrollbar-gutter:auto;min-height:100dvh; }
   main { gap:12px;padding:16px max(14px,env(safe-area-inset-right)) calc(22px + env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)); }
-  .mobile-nav { display:flex;flex-wrap:wrap;gap:12px;padding:2px 14px;background:var(--surface-sidebar);border-bottom:1px solid var(--line); }
-  .mobile-nav a { display:inline-flex;align-items:center;min-height:44px; }
+  .app-shell:not(:has(> .mobile-nav)) > .workspace > main { padding-top:calc(16px + env(safe-area-inset-top, 0px)); }
+  .mobile-nav {
+    position:sticky; top:0; z-index:20;
+    display:grid; grid-template-columns:repeat(4,minmax(0,1fr));
+    padding:calc(6px + env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 0 max(14px, env(safe-area-inset-left, 0px));
+    background:var(--surface-sidebar); border-bottom:1px solid var(--line);
+  }
+  .mobile-nav a { display:grid; place-items:center; min-height:44px; min-width:44px; white-space:nowrap; color:var(--ink-secondary); }
+  .mobile-nav a[aria-current=page] { color:var(--ink-primary); font-weight:700; box-shadow:inset 0 -2px var(--accent); }
   h1 { font-size:25px; }
   .capture-card { padding:15px;gap:12px; }
   .capture-card .section-head { min-height:32px; }
@@ -457,7 +464,7 @@ h2 { font-size:16px; }
   .library-toolbar select,.library-toolbar .search input:not([type]) { font-size:16px; }
   .setting-tabs { gap:6px 12px; }
   .setting-tabs button { min-height:44px; }
-  .toast { bottom:calc(12px + env(safe-area-inset-bottom)); }
+  .toast { bottom:calc(12px + env(safe-area-inset-bottom)); z-index:21; }
   .summary { grid-template-columns:1fr 1fr; }
   .summary .total { grid-column:1/-1; }
   .detail-main .page-heading { flex-wrap:wrap; }
@@ -518,6 +525,24 @@ h2 { font-size:16px; }
 }
 .picker-row > div:first-child, .amount-review-row > div { min-width: 0; overflow-wrap: anywhere; }
 .picker-row small, .amount-review-row small { display: block; color: var(--ink-secondary); }
+.amount-review-editable { align-items: flex-start; }
+.amount-review-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; }
+.amount-review-meta .text-button { min-height: 24px; padding: 0; font-size: 12px; }
+.amount-review-controls { display: grid; gap: 8px; flex: 0 0 124px; justify-items: end; }
+.amount-review-field { display: grid; gap: 4px; width: 100%; font-size: 12px; color: var(--ink-secondary); text-align: right; }
+.amount-review-field input { text-align: right; padding: 6px 9px; min-height: 34px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.amount-review-invoice-meta { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 8px; margin-top: 8px; }
+.amount-review-invoice-meta .amount-review-field { text-align: left; }
+.amount-review-invoice-meta .amount-review-field input { text-align: left; font-weight: 500; }
+@media (max-width: 767px) {
+  .amount-review-meta .text-button, .amount-review-field input { min-height: var(--control-height); }
+}
+@media (max-width: 520px) {
+  .amount-review-editable { flex-direction: column; align-items: stretch; }
+  .amount-review-controls { flex-basis: auto; justify-items: stretch; }
+  .amount-review-field, .amount-review-field input { text-align: left; }
+  .amount-review-invoice-meta { grid-template-columns: minmax(0, 1fr); }
+}
 .picker-row .actions { flex-shrink: 0; }
 .amount-review-totals { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; margin: 0; }
 .amount-review-totals dd { text-align: right; margin: 0; font-variant-numeric: tabular-nums; }

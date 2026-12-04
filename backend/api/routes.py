@@ -14,11 +14,13 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from pydantic import Field
+
 from backend.core.capture import DeviceName, GroupMode
 from backend.core.bundler import transaction_payment
 from backend.core.matcher import invoice_index
 from backend.core.models import (AutoOrientation, BatchDelete, Category, Cents, Digest, ExpenseAttachment, ExpenseFields,
-                                 ExpectedProgress, ManualOrientation, OrientationRequest, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title, Version)
+                                 ExpectedProgress, InvoiceNo, ManualOrientation, OrientationRequest, Mode, InvoiceRecord, Model, PayoutConfirm, PayoutQuery, ProgressChange, Reason, Role, Title, Version)
 from backend.infra.db import source, sources
 from backend.infra import clipboard, material_archive
 from backend.core.itinerary import check_font_license
@@ -256,9 +258,32 @@ class ExpensePatch(Model):
     expense_date: date | None = None
 
 
+class PaymentReviewUpdate(Model):
+    sha256: Digest
+    paid_amount_cents: Cents
+    expected_role_version: Version | None = None
+
+
+class InvoiceReviewUpdate(Model):
+    sha256: Digest
+    invoice_no: InvoiceNo
+    amount_cents: Cents
+    issue_date: date | None = None
+    expected_role_version: Version | None = None
+
+
+class AllocationReviewUpdate(Model):
+    sha256: Digest
+    allocation_cents: Cents | None = None
+
+
 class AmountConfirmation(Model):
     paid_cents: Cents
     expected_amount_version: Version
+    expected_attachments: list[Digest] | None = None
+    payments: list[PaymentReviewUpdate] = Field(default_factory=list)
+    invoices: list[InvoiceReviewUpdate] = Field(default_factory=list)
+    allocations: list[AllocationReviewUpdate] = Field(default_factory=list)
 
 
 class ScopeChange(Model):
@@ -486,7 +511,11 @@ def get_expense(item_id: str, app: AppService, accounting: bool = False):
 
 @router.put("/expenses/{item_id}/confirm-amount")
 def confirm_amount(item_id: str, body: AmountConfirmation, app: AppService):
-    return app.confirm_paid_total(item_id, body.paid_cents, body.expected_amount_version)
+    return app.confirm_paid_total(
+        item_id, body.paid_cents, body.expected_amount_version,
+        expected_attachments=body.expected_attachments,
+        payments=body.payments, invoices=body.invoices, allocations=body.allocations,
+    )
 
 
 @router.patch("/expenses/{item_id}")

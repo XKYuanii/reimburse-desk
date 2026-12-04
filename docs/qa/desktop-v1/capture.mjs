@@ -338,7 +338,7 @@ async function capture() {
     if (await evaluate('location.href')===url) await cdp('Page.reload')
     else await cdp('Page.navigate',{url})
     await wait(ready)
-    await evaluate('document.fonts.ready.then(()=>new Promise(requestAnimationFrame))')
+    await evaluate('Promise.all([document.fonts.ready,...document.getAnimations().map(a=>a.finished.catch(()=>{}))]).then(()=>new Promise(requestAnimationFrame))')
   }
   async function equalEdges(label,selector) {
     const boxes=await evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(selector)}),e=>{
@@ -498,6 +498,7 @@ async function capture() {
     const snapshot=condition=>wait('fetch('+JSON.stringify(source)+').then(r=>r.json()).then(s=>'+condition+')')
     server.stdin.write('missing-title\n')
     await snapshot('s.file.item_title===null')
+    await evaluate("window.dispatchEvent(new Event('workspace-sync'))")
     await go('materials','document.querySelector(".product-name-action") && '+allLibraryRows)
     for (const [width,height] of [[1240,800],[1024,768],[390,844]]) {
       await viewport(width,height,width===390)
@@ -1033,7 +1034,7 @@ async function capture() {
   await click('.command-trigger')
   assert.deepEqual(await pasteSamples('.command-search input'),[true,true,true])
   assert.equal(await evaluate('!!document.querySelector(".toast")'),false)
-  await change('.command-search input','打开手机快传')
+  await change('.command-search input','打开手机收件')
   await click('.command-results button')
   assert.deepEqual(await pasteSamples('body'),[true,false,false])
   await wait('document.querySelector(".toast")?.textContent.includes("手机收件页仅接收手机上传")')
@@ -1051,7 +1052,9 @@ async function capture() {
 
   // Drive the real frontend Tauri subscription in Chromium. Only the native IPC boundary is simulated.
   await go('materials','document.querySelector(".library-toolbar")')
-  await evaluate(await nativeStub())
+  const {identifier:desktopStubId}=await cdp('Page.addScriptToEvaluateOnNewDocument',{source:await nativeStub()})
+  await cdp('Page.reload')
+  await wait('document.querySelector(".library-toolbar")')
   const polls=[], probes=[], lists=[]
   await cdp('Network.enable')
   socket.addEventListener('message',({data})=>{
@@ -1379,6 +1382,8 @@ async function capture() {
   assert.deepEqual(await selected(),checked)
   for(const [w,h] of [[1024,768],[1240,800]]) {
     await viewport(w,h);await boardToolbar()
+    await evaluate("document.querySelector('.table-foot .danger').scrollIntoView({block:'end'})")
+    await afterLayout()
     assert.ok(await evaluate(`(() => {
       const button=document.querySelector('.table-foot .danger'), r=button.getBoundingClientRect()
       return button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))
@@ -1386,6 +1391,8 @@ async function capture() {
   }
   await dismissToast()
   await viewport(1024,768)
+  await evaluate("document.querySelector('.table-foot').scrollIntoView({block:'end'})")
+  await afterLayout()
   await shot('board-selection-1024.png',1024,768)
   await viewport(1240,800)
   await click('.table-foot .danger')
@@ -1440,13 +1447,15 @@ async function capture() {
   const assisted=(await localApi('/expenses')).find(i=>i.transactions.length===3 && i.confirmed_amount_cents===6990)
   assert.equal(assisted?.status.light,'green')
   console.log('bundle assist: opted in, validated multi-member card, confirmed 69.90 / 70.00, green')
+  await cdp('Page.removeScriptToEvaluateOnNewDocument',{identifier:desktopStubId})
   const {code}=await localApi('/devices/'+device.device.device_id+'/pairing-code',{method:'POST'})
   await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
   await cdp('Page.navigate',{url:'http://capture.test:'+backendPort+'/capture?code='+encodeURIComponent(code)})
   await wait('document.querySelector(".capture-controls") && !location.search && !document.querySelector(".capture-actions .secondary")?.disabled')
   assert.ok(await evaluate('!document.querySelector(".sidebar").getClientRects().length && !document.querySelector(".titlebar").getClientRects().length'))
+  assert.equal(await evaluate('document.querySelector(".mobile-nav a[aria-current=page]")?.textContent'),'手机快传')
   assert.equal(await evaluate('[...document.querySelectorAll("main input,main select,main textarea")].filter(e=>e.getClientRects().length && parseFloat(getComputedStyle(e).fontSize)<16).length'),0)
-  assert.equal(await evaluate('[...document.querySelectorAll("main button,main input,main select,main a,main summary")].filter(e=>{const r=e.getBoundingClientRect();return r.width && (r.height<44 || r.width<44)}).length'),0)
+  assert.equal(await evaluate('[...document.querySelectorAll(".mobile-nav a,main button,main input,main select,main a,main summary")].filter(e=>{const r=e.getBoundingClientRect();return r.width && (r.height<44 || r.width<44)}).length'),0)
   await shot('capture-390.png',390,844)
 }
 try {

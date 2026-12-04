@@ -51,9 +51,21 @@ const phone = phoneDestination()
 const destinations: [string, string, IconName][] = [
   ['board', '工作台', 'board'], ['materials', '材料库', 'folder'], [phone.page, phone.name, 'phone'], ['settings', '设置与关于', 'settings'],
 ]
+function currentDestination(route: string) {
+  return route.startsWith('expense/') ? 'board' : route === 'capture' ? phone.page : route
+}
+
+export function MobileNav({ route }: { route: string }) {
+  const current = currentDestination(route)
+  return <nav className="mobile-nav" aria-label="手机导航">{destinations.map(([target, name]) =>
+    <a key={target} href={'#' + target} aria-current={current === target ? 'page' : undefined}>
+      {target === 'settings' ? '设置' : name}
+    </a>)}</nav>
+}
+
 export function Sidebar({ route, items, count, connection, network, notify }: { route: string; items: Expense[]; count: number; connection: string; network:boolean|null; notify: Notify }) {
   const contextMenu = useExpenseContextMenu()
-  const nav = route.startsWith('expense/') ? 'board' : route === 'capture' ? phone.page : route
+  const nav = currentDestination(route)
   const active = items.filter(i => !i.sealed).reverse()
   return <aside className="sidebar"><SkinLayer slot="sidebar" />
     <div className="desk-brand"><span className="brand-mark"><Icon name="layers" size={23} /></span><div><b>个人工作区</b><small>本地报销账本</small></div></div>

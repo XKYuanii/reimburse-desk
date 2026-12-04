@@ -524,6 +524,8 @@ class Service:
                 changes["invoice"] = None
             elif role == "invoice" and current.invoice:
                 changes.update(status="parsed", amount_cents=current.invoice.amount_cents, event_date=current.invoice.issue_date)
+            else:
+                changes["manually_verified"] = False
         candidate = current.vision_candidate
         if candidate and candidate.weak_role:
             changes.update(vision_candidate=None, llm_error=None, llm_error_code=None)
@@ -656,19 +658,79 @@ class Service:
                 db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE expense_id=?", (item_id,))
             return expense(db, item_id)
 
-    def confirm_paid_total(self, item_id, cents, expected_version):
-        with self.db.transaction(write=True) as db:
-            item = bundles.editable(db, item_id)
-            if item.amount_version != expected_version:
-                raise StateConflict("核对金额已变更，请刷新后重试")
-            payments = [f for t in bundles.transactions(db, item_id) for f in t.files if f.role == "payment"]
-            db.execute("""UPDATE expenses SET manual_amount_cents=?,amount_locked=1,lock_evidence=?
-                          WHERE id=?""", (cents, lock_evidence(payments), item_id))
-            self._recalculate_all(db)
-            updated = expense(db, item_id)
-            if updated.confirmed_amount_cents != cents:
-                raise StateConflict(updated.payment_warning or "实付依据已变更，请刷新后核对")
-            return updated
+    def confirm_paid_total(self, item_id, cents, expected_version, *,
+                           expected_attachments=None, payments=(), invoices=(), allocations=()):
+        hard_blockers = PAYMENT_BLOCKERS - {"支付金额证据冲突"}
+        review_digests = sorted({*(u.sha256 for u in payments), *(u.sha256 for u in invoices)})
+        with ExitStack() as stack:
+            for digest in review_digests:
+                stack.enter_context(self._review_lock(digest))
+            ctx = self._copy_change() if (payments or invoices or allocations) else self.db.transaction(write=True)
+            with ctx as db:
+                item = bundles.editable(db, item_id)
+                if item.amount_version != expected_version:
+                    raise StateConflict("核对金额已变更，请刷新后重试")
+                attached = {r[0] for r in db.execute("SELECT sha256 FROM attachments WHERE expense_id=?", (item_id,))}
+                if expected_attachments is not None and attached != set(expected_attachments):
+                    raise StateConflict("关联材料已变更，请刷新后重试")
+                if any(u.sha256 not in attached for u in (*payments, *invoices, *allocations)):
+                    raise StateConflict("关联材料已变更，请刷新后重试")
+                for u in payments:
+                    current = self._editable_material(db, u.sha256)
+                    bundles.check_cross_owner(db, item_id, u.sha256)
+                    if u.expected_role_version is not None and current.role_version != u.expected_role_version:
+                        raise StateConflict("材料已更新，请刷新后重试")
+                    if current.role != "payment":
+                        raise StateConflict("材料角色已变更，请刷新后重试")
+                    kept_facts = [
+                        f for f in current.extracted_facts
+                        if f.get("field") not in {"role", "paid_amount_cents", "amount_cents"}
+                        and not (f.get("field") == "payment_exception" and f.get("value") not in hard_blockers)
+                    ]
+                    kept_facts.extend([
+                        dict(field="role", value="payment", source="manual"),
+                        dict(field="paid_amount_cents", value=u.paid_amount_cents, source="manual"),
+                    ])
+                    record = current.model_copy(update={
+                        "status": "parsed", "paid_amount_cents": u.paid_amount_cents, "amount_cents": u.paid_amount_cents,
+                        "manually_verified": True, "role_review_required": False, "role_version": current.role_version + 1,
+                        "vision_candidate": None, "ocr_error": None, "llm_error": None, "llm_error_code": None,
+                        "extracted_facts": kept_facts,
+                    })
+                    self._save_source(db, record, reconcile=False)
+                    db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (u.sha256,))
+                for inv in invoices:
+                    current = self._editable_material(db, inv.sha256)
+                    bundles.check_cross_owner(db, item_id, inv.sha256)
+                    if inv.expected_role_version is not None and current.role_version != inv.expected_role_version:
+                        raise StateConflict("材料已更新，请刷新后重试")
+                    if current.role != "invoice":
+                        raise StateConflict("材料角色已变更，请刷新后重试")
+                    invoice_rec = InvoiceRecord(invoice_no=inv.invoice_no, amount_cents=inv.amount_cents, issue_date=inv.issue_date)
+                    record = current.model_copy(update={
+                        "role": "invoice", "status": "parsed", "invoice": invoice_rec, "amount_cents": invoice_rec.amount_cents,
+                        "event_date": invoice_rec.issue_date, "manually_verified": True, "role_review_required": False,
+                        "role_version": current.role_version + 1, "vision_candidate": None, "ocr_error": None,
+                        "llm_error": None, "llm_error_code": None,
+                    })
+                    self._save_source(db, record, reconcile=False)
+                    db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (inv.sha256,))
+                for alloc in allocations:
+                    if alloc.allocation_cents is None:
+                        bundles.check_cross_owner(db, item_id, alloc.sha256)
+                    db.execute("UPDATE attachments SET allocation_cents=? WHERE expense_id=? AND sha256=?",
+                               (alloc.allocation_cents, item_id, alloc.sha256))
+                payment_files = [f for t in bundles.transactions(db, item_id) for f in t.files if f.role == "payment"]
+                db.execute("""UPDATE expenses SET manual_amount_cents=?,amount_locked=1,lock_evidence=?
+                              WHERE id=?""", (cents, lock_evidence(payment_files), item_id))
+                if payments or invoices or allocations:
+                    self._reconcile(db)
+                else:
+                    self._recalculate_all(db)
+                updated = expense(db, item_id)
+                if updated.confirmed_amount_cents != cents:
+                    raise StateConflict(updated.payment_warning or "实付依据已变更，请刷新后核对")
+                return updated
 
     def delete(self, item_id: str):
         with self._progress_transaction([item_id]) as db:
@@ -1878,13 +1940,14 @@ class Service:
         for name in ("item_title", "merchant", "paid_at", "paid_at_precision", "ordered_at", "ordered_at_precision"):
             if getattr(local, name):
                 updates[name] = getattr(local, name)
-        if local.paid_amount_cents is not None and local.role in ("detail", "payment"):
+        if local.paid_amount_cents is not None and local.role in ("detail", "payment") and not previous.manually_verified:
             if previous.valid_paid_amount not in (None, local.paid_amount_cents):
                 return previous.model_copy(update={"ocr_error": "本地重读的实付金额与原支付证据不一致，请核对"})
             updates.update(amount_cents=local.amount_cents, paid_amount_cents=local.paid_amount_cents)
-        if any(f.get("field") == "statement_row" for f in local.extracted_facts):
+        if not previous.manually_verified and any(f.get("field") == "statement_row" for f in local.extracted_facts):
             updates.update(amount_cents=None, paid_amount_cents=None, event_date=None, order_no=None, payment_no=None)
-        updates.update(status=local.status, local_repair_version=_LOCAL_REPAIR_VERSION, ocr_error=None)
+        updates.update(status=previous.status if previous.manually_verified else local.status,
+                       local_repair_version=_LOCAL_REPAIR_VERSION, ocr_error=None)
         if previous.vision_candidate:
             candidate = previous.vision_candidate
             if (candidate.role == local.role and candidate.amount_cents == local.amount_cents
@@ -1902,19 +1965,21 @@ class Service:
             updates["order_no"] = local.order_no
         if local.payment_no:
             updates["payment_no"] = local.payment_no
-        replaced = set(updates) | {"role", "trip_row", "trip_rows_verified", "statement_row", "invoice_order_refs"}
+        replaced = (set(updates) | {"trip_row", "trip_rows_verified", "statement_row", "invoice_order_refs"}
+                    | (set() if previous.manually_verified else {"role"}))
         if local.order_no or local.payment_no:
             replaced.add("legacy_identifier")
-        if local.amount_cents is not None or local.payment_exceptions:
+        if not previous.manually_verified and (local.amount_cents is not None or local.payment_exceptions):
             replaced.add("payment_exception")
         if local.role == "invoice":
             replaced.add("multiple_order_numbers")
         facts = [f for f in previous.extracted_facts if f.get("field") not in replaced]
         facts.extend(f for f in local.extracted_facts if f.get("field") in replaced)
         if previous.manually_verified:
-            updates["invoice"] = previous.invoice
+            updates.update(invoice=previous.invoice, amount_cents=previous.amount_cents,
+                           paid_amount_cents=previous.paid_amount_cents)
             if previous.role == "invoice":
-                updates.update(event_date=previous.event_date, amount_cents=previous.amount_cents)
+                updates["event_date"] = previous.event_date
         for f in previous.extracted_facts:
             if f.get("field") == "payment_exception" and f.get("value") in PAYMENT_BLOCKERS and f not in facts:
                 facts.append(f)

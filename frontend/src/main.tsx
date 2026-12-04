@@ -3,7 +3,7 @@ import { ExpenseConfirmation } from './components/ExpenseConfirmation'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ExpenseMenus } from './components/ExpenseMenu'
-import { expenseSnapshot, mutate, type SyncState, ApiError, authorizeLink, redeemCode, currentSessionGuard, invalidateWorkspaceSession, workspaceScope, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, phoneDestination, readRoute, staleWorkspaceMessage, storeToken, workspaceCredential, type BundleSuggestion, type Expense, type SourceFile } from './api'
+import { expenseSnapshot, mutate, type SyncState, ApiError, authorizeLink, redeemCode, currentSessionGuard, invalidateWorkspaceSession, workspaceScope, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, workspaceCredential, type BundleSuggestion, type Expense, type SourceFile } from './api'
 import { SubmitExport, type SavedExport } from './components/ExportDialogs'
 import { Inbox, type InboxReader } from './Inbox'
 import { Board } from './Board'
@@ -18,7 +18,7 @@ import { ImportPanel, Library, partitionSuggestions, uploadClipboardFiles, useIm
 import { Icon, Modal, PreviewProvider } from './ui'
 import { isDesktop, localWorkspace, onWindowVisible, openDataDir, pickImportFiles, revealPathInExplorer } from './desktop/bridge'
 import { ThemeProvider,presets,useAppearance,type Appearance } from './theme/appearance'
-import { TitleBar, Sidebar, SkinLayer } from './components/DesktopShell'
+import { MobileNav, TitleBar, Sidebar, SkinLayer } from './components/DesktopShell'
 import { FileDrop, inboxDropMessage } from './components/FileDrop'
 import { folderLimit, materialAccept } from './materialFiles'
 import { CommandPanel,type Command } from './components/CommandPanel'
@@ -251,7 +251,8 @@ function App() {
     notify('已删除报销事项')
   }
   const clearSession = useCallback(() => {
-    invalidateWorkspaceSession(); pairing.current = null; lastRefresh.current = 0
+    if (session.current) invalidateWorkspaceSession()
+    pairing.current = null; lastRefresh.current = 0
     session.current?.abort()
     session.current = null
     revision.current++
@@ -268,6 +269,7 @@ function App() {
     const active = new AbortController()
     session.current = active
     credential.current = workspaceCredential(); scope.current = workspaceScope()
+    setToken(deviceToken())
     setConnection('connecting')
     try {
       if (code) {
@@ -284,11 +286,11 @@ function App() {
         if (active.signal.aborted || isWorkspaceExpired() || (next.code && next.code !== code)
             || workspaceScope(next.page) !== scope.current || workspaceCredential(next.page) !== credential.current) return
         storeToken(granted)
+        setToken(granted)
         if (readRoute().code === code) clearPairingCode()
       }
       pairing.current = null
       credential.current = workspaceCredential()
-      setToken(deviceToken())
       if (!localWorkspace() && !deviceToken()) setConnection('pairing')
       else await refresh()
     } catch (e) {
@@ -376,7 +378,7 @@ function App() {
     return () => window.removeEventListener('paste', paste)
   })
   const library = route === 'materials'
-  const phone = phoneDestination()
+  const showMobileNav = connection !== 'pairing' && (loaded || !!token || (localWorkspace() && (!capture || !locationState.code)))
   const detail = route.startsWith('expense/')
   const board = !settings && !library && !capture && !inbox && !detail
   const item = detail ? items.find(i=>i.id===route.slice(8)) :
@@ -464,7 +466,7 @@ function App() {
   return <PreviewProvider route={route} files={files} items={items} currentItemId={item?.id} refresh={refresh}><ExpenseMenus refresh={refresh} notify={notify} onExport={doExport} onDelete={askDelete}><div className={'app-shell'+(capture?' capture-shell':'')}>
     <TitleBar search={()=>setCommand(true)} notify={notify}/>
     <Sidebar route={route} items={items} count={files.length} connection={connection} network={network} notify={notify}/>
-    {!capture && <nav className="mobile-nav" aria-label="手机导航"><a href="#board">工作台</a><a href="#materials">材料库</a><a href={'#'+phone.page}>{phone.name}</a><a href="#settings">设置</a></nav>}
+    {showMobileNav && <MobileNav route={route}/>}
     <div className={board || library || inbox ? "workspace workspace-page" : "workspace"}><SkinLayer slot="canvas"/><main>
       {!detail && !settings && !(board && loaded) && <div className="page-heading"><div><h1>{page}</h1></div></div>}
       {appearance.error && !settings && <div className="error" role="alert">{appearance.error} <button className="text-button" onClick={appearance.retry}>重新读取外观</button></div>}
@@ -486,8 +488,8 @@ function App() {
       onChange={e=>{const files=Array.from(e.target.files || []);e.target.value='';if(files.length)void batch.upload(files).then(result=>notify(result.message,result.kind)).catch(e=>notify(errorText(e),'error'))}}/>
     <FileDrop enabled={inbox || loaded && !settings && (localWorkspace() || !capture)} upload={batch.upload} notify={notify}/>
     {command && <CommandPanel items={items} files={files} actions={commands} close={()=>setCommand(false)}/>}
-    {reviewing && <AmountReview item={reviewing} close={() => setAmountReviewId('')}
-      saved={async () => { await refresh(); notify('已按实付合计确认金额') }} />}
+    {reviewing && <AmountReview item={reviewing} files={files} items={items} refresh={refresh} close={() => setAmountReviewId('')}
+      saved={async message => { await refresh(); notify(message ?? '已按实付合计确认金额') }} />}
     {reasonEdit && <ItineraryEditor {...reasonEdit} items={items} close={() => setReasonEdit(null)} saved={refresh} />}
     {form && <ExpenseForm item={form === 'new' ? undefined : form} close={() => setForm(null)}
       saved={async () => { await refresh(); notify(form === 'new' ? '已新建报销事项' : '已保存报销事项') }} />}

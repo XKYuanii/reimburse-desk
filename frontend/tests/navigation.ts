@@ -73,6 +73,8 @@ export async function checkNavigation() {
     check(document.querySelector('.board-list') && !document.querySelector('.pairing-card'),'慢设置响应断开了工作台')
     check(!calls.some(s=>s==='GET /sync-state' || s==='GET /expenses' || s==='GET /settings/runtime'), '普通切页重启了同步')
     await go('inbox','.inbox-panel')
+    check(document.querySelector('.mobile-nav [aria-current="page"]')?.getAttribute('href') === '#inbox',
+      '本机窄屏导航应指向手机收件')
     await until(()=>inboxReads===1, '收件页没有请求初始数据')
     check(!document.querySelector('.inbox-panel .empty-state'), '收件加载中显示空态')
     await go('materials','.library')
@@ -114,6 +116,8 @@ export async function checkNavigation() {
     await addPending([{captureId:'sealed-queue',queuedAt:1,position:0,file:new File(['demo'],'封板前已入队.pdf'),
       groupMode:'expense',expenseId:'戊',title:'',category:'general',reason:''}])
     await go('capture','.capture-stack')
+    check(document.querySelector('.mobile-nav [aria-current="page"]')?.getAttribute('href') === '#inbox',
+      '本机直接打开快传仍应选中手机入口')
     await until(()=>captures===1, '采集列表没有加载')
     const list=Array.from(document.querySelectorAll('.capture-card')).find(card=>card.querySelector('h2')?.textContent==='最近上传与识别状态')!
     check(list.textContent?.includes('正在读取采集记录') && !list.textContent.includes('暂无上传记录'), '采集加载中显示空态')
@@ -160,6 +164,7 @@ export async function checkNavigation() {
     revoked=true
     click('刷新',document.querySelector('.capture-stack')!)
     await until(()=>document.querySelector('.pairing-card'),'当前凭据收到 401 后未返回配对')
+    check(!document.querySelector('.mobile-nav'), '配对时仍显示了手机导航')
     check(!localStorage.getItem('reimburse_device_token'),'当前 401 未清除失效凭据')
     check(!document.querySelector('.quick-list>a, .capture-stack'), '401 后仍显示前一会话数据')
     await go('board','.board-list')
