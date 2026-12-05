@@ -1,9 +1,9 @@
 import type { Notice, Notify } from './api'
 import { ExpenseConfirmation } from './components/ExpenseConfirmation'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ExpenseMenus } from './components/ExpenseMenu'
-import { expenseSnapshot, mutate, type SyncState, ApiError, authorizeLink, redeemCode, currentSessionGuard, invalidateWorkspaceSession, workspaceScope, clearPairingCode, deviceToken, errorText, exportSelected, get, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, workspaceCredential, type BundleSuggestion, type Expense, type SourceFile } from './api'
+import { expenseSnapshot, mutate, type SyncState, ApiError, authorizeLink, redeemCode, currentSessionGuard, invalidateWorkspaceSession, workspaceScope, clearPairingCode, deviceToken, errorText, exportSelected, get, getWithRevision, isWorkspaceExpired, readRoute, staleWorkspaceMessage, storeToken, workspaceCredential, type BundleSuggestion, type Expense, type SourceFile } from './api'
 import { SubmitExport, type SavedExport } from './components/ExportDialogs'
 import { Inbox, type InboxReader } from './Inbox'
 import { Board } from './Board'
@@ -13,8 +13,9 @@ import { CaptureView, PairingCard } from './CaptureView'
 import { ExpenseDetail } from './ExpenseDetail'
 import { ItineraryEditor } from './ItineraryEditor'
 import { AmountReview, ExpenseForm } from './ExpenseForm'
-import { SettingsView } from './SettingsView'
 import { ImportPanel, Library, partitionSuggestions, uploadClipboardFiles, useImport } from './materials'
+
+const SettingsView = lazy(() => import('./SettingsView').then(m => ({ default: m.SettingsView })))
 import { Icon, Modal, PreviewProvider } from './ui'
 import { isDesktop, localWorkspace, onWindowVisible, openDataDir, pickImportFiles, revealPathInExplorer } from './desktop/bridge'
 import { ThemeProvider,presets,useAppearance,type Appearance } from './theme/appearance'
@@ -47,6 +48,7 @@ function App() {
   const loaded = connection === 'online'
   const [network,setNetwork] = useState<boolean|null>(null)
   const [loadError, setLoadError] = useState('')
+  const [syncDegraded, setSyncDegraded] = useState(false)
   const [toast,setToast] = useState<Notice|null>(null)
   const [exported,setExported] = useState<{batch:SavedExport; current:()=>boolean}|null>(null)
   const [rangeOpen,setRangeOpen] = useState(false)
@@ -80,18 +82,50 @@ function App() {
   const pairing = useRef<string|null>(null)
   const exchanges = useRef(new Map<string,Promise<string>>())
   const lastRefresh = useRef(0)
+  const syncedRevision = useRef<number | undefined>(undefined)
+  const retryRefreshTimer = useRef<number | undefined>(undefined)
   const timeout = useRef<number | undefined>(undefined)
-  const refresh = useCallback(async (signal?: AbortSignal) => {
+  const refresh = useCallback(async (signal?: AbortSignal, attempt = 0) => {
     const active = session.current
     if (!active || pairing.current || isWorkspaceExpired()) return
+    clearTimeout(retryRefreshTimer.current)
+    retryRefreshTimer.current = undefined
     const version = ++revision.current
     const readSignal = signal ?? active.signal
+    const isManaged = localWorkspace() && readRoute().page !== 'capture'
     try {
-      const [expenses, library, pending, state] = await Promise.all([
-        get<Expense[]>('/expenses',readSignal), get<SourceFile[]>('/files',readSignal), get<BundleSuggestion[]>('/bundle/suggestions',readSignal),
-        localWorkspace() && readRoute().page !== 'capture' ? get<BundleAssistState>('/bundle/suggestions/assist-state',readSignal).catch(()=>null) : null])
+      const [expRes, libRes, sugRes, state] = await Promise.all([
+        getWithRevision<Expense[]>('/expenses',readSignal),
+        getWithRevision<SourceFile[]>('/files',readSignal),
+        getWithRevision<BundleSuggestion[]>('/bundle/suggestions',readSignal),
+        isManaged ? get<BundleAssistState>('/bundle/suggestions/assist-state',readSignal).catch(()=>null) : null])
       if (!readSignal.aborted && !active.signal.aborted && !isWorkspaceExpired() && revision.current === version) {
-        setItems(expenses); setFiles(library); setSuggestions(pending); setAssist(state ?? {available:false, suggestions:[]})
+        const rExp = expRes.revision, rLib = libRes.revision, rSug = sugRes.revision
+        const consistent = rExp !== null && rExp === rLib && rExp === rSug
+        if (!consistent) {
+          // Never commit mixed-revision or untagged lists to the UI; preserve the prior
+          // consistent snapshot and expose a recoverable sync state after bounded retries.
+          syncedRevision.current = -1
+          if (attempt < 2) {
+            await new Promise<void>(resolve => { window.setTimeout(resolve, 15 * (attempt + 1)) })
+            if (readSignal.aborted || active.signal.aborted || isWorkspaceExpired() || revision.current !== version) return
+            return await refresh(signal, attempt + 1)
+          }
+          if (lastRefresh.current === 0) {
+            setConnection('offline')
+            setLoadError('工作区数据暂未同步，请重新加载')
+          } else {
+            setSyncDegraded(true)
+          }
+          retryRefreshTimer.current = window.setTimeout(() => {
+            retryRefreshTimer.current = undefined
+            if (session.current === active && !active.signal.aborted && !isWorkspaceExpired()) void refresh()
+          }, 120)
+          return
+        }
+        setSyncDegraded(false)
+        setItems(expRes.data); setFiles(libRes.data); setSuggestions(sugRes.data); setAssist(state ?? {available:false, suggestions:[]})
+        syncedRevision.current = rExp
         lastRefresh.current = Date.now()
         setConnection('online'); setLoadError('')
       }
@@ -100,6 +134,7 @@ function App() {
       if (signal) throw e
       const unauthorized = e instanceof ApiError && e.status === 401
       setItems([]); setFiles([]); setSuggestions([])
+      syncedRevision.current = undefined
       setConnection(unauthorized ? 'pairing' : 'offline')
       setLoadError(unauthorized ? '' : errorText(e))
     }
@@ -139,7 +174,7 @@ function App() {
   useEffect(() => {
     const active = session.current
     if (!active || !loaded || expired || capture) return
-    let lastRevision: number | undefined
+    let lastRevision: number | undefined = syncedRevision.current
     let disposed = false
     let nativeVisible = false
     let timer: number | undefined
@@ -182,17 +217,20 @@ function App() {
         const [state] = await Promise.all([sync, receiptReader.current?.(signal)])
         if (signal.aborted) return
         setNetwork(state.listen_lan)
-        if (lastRevision !== state.revision || queued.length) {
-          const version = revision.current + 1
+        const knownRevision = syncedRevision.current !== undefined ? syncedRevision.current : lastRevision
+        if (knownRevision !== state.revision || queued.length) {
+          const startRev = revision.current
           await refresh(signal)
-          if (signal.aborted || revision.current !== version) return
-          if (force || Date.now() - lastRefresh.current >= 30_000) await refresh(signal)
-          if (signal.aborted) return
-          for (const digest of queued) pendingTitles.current.delete(digest)
-          setRecognizing(new Set(state.active_jobs.filter(job=>!job.title_only).map(job=>job.sha256)))
-          setTitleDigests(new Set([...pendingTitles.current.keys(), ...state.active_jobs.filter(job=>job.title_only).map(job=>job.sha256)]))
+          if (signal.aborted || revision.current <= startRev) return
+          if (syncedRevision.current !== -1) {
+            for (const digest of queued) pendingTitles.current.delete(digest)
+          }
+          lastRevision = syncedRevision.current !== undefined ? syncedRevision.current : state.revision
+        } else {
           lastRevision = state.revision
         }
+        setRecognizing(new Set(state.active_jobs.filter(job=>!job.title_only).map(job=>job.sha256)))
+        setTitleDigests(new Set([...pendingTitles.current.keys(), ...state.active_jobs.filter(job=>job.title_only).map(job=>job.sha256)]))
         delay = state.active_jobs.length ? 1500 : state.listen_lan || inboxReader.current ? 5000 : 0
       } catch { /* Keep the current snapshot and retry a failed probe. */ }
       finally {
@@ -252,7 +290,8 @@ function App() {
   }
   const clearSession = useCallback(() => {
     if (session.current) invalidateWorkspaceSession()
-    pairing.current = null; lastRefresh.current = 0
+    clearTimeout(retryRefreshTimer.current); retryRefreshTimer.current = undefined
+    pairing.current = null; lastRefresh.current = 0; syncedRevision.current = undefined
     session.current?.abort()
     session.current = null
     revision.current++
@@ -260,7 +299,7 @@ function App() {
     setNetwork(null); setItems([]); setFiles([]); setSuggestions([]); setAssist({available:false,suggestions:[]})
     setSelected([]); setFocus(null); setRangeOpen(false); setForm(null); setReasonEdit(null); setAmountReviewId('')
     setToast(null); setSavedPath(null)
-    setDeletion(null); setExported(null); setCommand(false); setLoadError('')
+    setDeletion(null); setExported(null); setCommand(false); setLoadError(''); setSyncDegraded(false)
     pendingTitles.current.clear(); setRecognizing(new Set()); setTitleDigests(new Set())
   }, [])
   const connect = useCallback(async (code = readRoute().code) => {
@@ -341,6 +380,7 @@ function App() {
       window.removeEventListener('storage', credentialsChanged)
       window.removeEventListener('hashchange', navigate)
       session.current?.abort()
+      clearTimeout(retryRefreshTimer.current)
       clearTimeout(timeout.current)
     }
   }, [connect,clearSession])
@@ -471,7 +511,8 @@ function App() {
       {!detail && !settings && !(board && loaded) && <div className="page-heading"><div><h1>{page}</h1></div></div>}
       {appearance.error && !settings && <div className="error" role="alert">{appearance.error} <button className="text-button" onClick={appearance.retry}>重新读取外观</button></div>}
       {connection === 'offline' && !settings && <div className="error retry" role="alert">{loadError} <button className="text-button" onClick={() => void connect()}>重新加载</button></div>}
-      {settings ? <SettingsView section={locationState.settingsTab} modelFocus={locationState.modelFocus} notify={notify}/> : connection === 'pairing' ? <PairingCard message={loadError} authorized={changeToken} /> : connection === 'connecting' ? <p className="empty-text">正在连接工作区…</p> :
+      {syncDegraded && loaded && !settings && <div className="error retry" role="status">数据正在同步，当前显示上一份已同步内容 <button className="text-button" onClick={() => void refresh()}>刷新</button></div>}
+      {settings ? <Suspense fallback={null}><SettingsView section={locationState.settingsTab} modelFocus={locationState.modelFocus} notify={notify}/></Suspense> : connection === 'pairing' ? <PairingCard message={loadError} authorized={changeToken} /> : connection === 'connecting' ? <p className="empty-text">正在连接工作区…</p> :
         capture && (loaded || !readRoute().code) ? <CaptureView key={sessionId} items={items} files={files} productNameDigest={locationState.productNameDigest}
           refresh={refresh} notify={notify} token={token} changeToken={changeToken} /> :
         !loaded ? null :

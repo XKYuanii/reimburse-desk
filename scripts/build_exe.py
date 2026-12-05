@@ -4,14 +4,14 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 import tomllib
 import tarfile
 from urllib.parse import urlsplit
@@ -21,15 +21,29 @@ from packaging.utils import canonicalize_name
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.artifact_audit import GUI, MANIFEST, PE, RECEIPTS, audit_artifact, inspect_content, recorded_files, redirected
+from scripts.artifact_audit import (GUI, MANIFEST, PE, RECEIPTS, audit_artifact, compile_checked_pyc_batch,
+                                    inspect_content, recorded_files, redirected)
 from scripts.audit_licenses import Audit, NOTICE_NAME, PYPDF_DATA, ROOT
-from scripts.release_inputs import (CPYTHON, EMBED, MS_TERMS, NATIVE_TERMS, PINS, PTH, RUST_COMMIT, cpython_notices,
-                                    fetch, pinned, rust_notices, sha)
+from scripts.release_inputs import (CACHE, CPYTHON, EMBED, MS_TERMS, NATIVE_TERMS, PINS, PTH, RUST_COMMIT,
+                                    cpython_notices, fetch, pinned, rust_notices, sha)
 
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 OUT = ROOT / "release/报销台"
 PUBLIC = {"index.html", "manifest.webmanifest", "third-party-licenses.txt", "favicon.ico", "appearance.js",
           "apple-touch-icon.png", "icon-192.png", "icon-512.png"}
+LAZY_WHEELS = frozenset({"et-xmlfile", "fonttools", "openpyxl", "pypdf"})
+COLD_WHEEL_PREFIXES = (
+    "pydantic/v1/",
+    "pydantic/deprecated/",
+    "uvicorn/supervisors/",
+    "uvicorn/protocols/websockets/",
+    "uvicorn/middleware/wsgi.py",
+    "starlette/testclient.py",
+    "fastapi/testclient.py",
+    "click/testing.py",
+    "anyio/pytest_plugin.py",
+)
+STATIC_NOTO_WGHT400_SHA256 = "4c21abe355a8174ef6370e979357c081f4f09714de6cd13b0cd10443517d732a"
 
 
 def compile_launcher(output, icon):
@@ -123,6 +137,7 @@ class Package:
         record = None
         rows = []
         license_files = []
+        pending_pycs: list[tuple[str, str, str, bytes]] = []
         with ZipFile(wheel) as archive:
             for entry in archive.infolist():
                 path = PurePosixPath(entry.filename)
@@ -150,12 +165,29 @@ class Package:
                 self.add(site + entry.filename, data, source, terms)
                 hashed = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
                 rows.append((entry.filename, "sha256=" + hashed, len(data)))
+                if (
+                    path.suffix == ".py"
+                    and name not in LAZY_WHEELS
+                    and not entry.filename.startswith(COLD_WHEEL_PREFIXES)
+                    and re.fullmatch(r"[A-Za-z0-9_]+\.py", path.name)
+                ):
+                    pyc_rel = (path.parent / "__pycache__" / (path.stem + ".cpython-312.pyc")).as_posix()
+                    pending_pycs.append((pyc_rel, entry.filename, source, data))
                 if is_notice:
                     license_files.append(entry.filename + "\n" + data.decode("utf-8-sig"))
                 if entry.filename in PYPDF_DATA:
                     license_files.append(entry.filename + "\n" + data.decode().split("\n\n", 1)[0])
                 if name == "pydantic-core" and "/sboms/" in entry.filename:
                     self.notices.extend(rust_notices(data))
+        if pending_pycs:
+            compiled = compile_checked_pyc_batch({
+                pyc_rel: (dfile, src_bytes) for pyc_rel, dfile, _, src_bytes in pending_pycs
+            })
+            for pyc_rel, _, source, _ in pending_pycs:
+                pyc_data = compiled[pyc_rel]
+                self.add(site + pyc_rel, pyc_data, source + " (PEP 552 CHECKED_HASH pyc)")
+                pyc_hash = base64.urlsafe_b64encode(hashlib.sha256(pyc_data).digest()).rstrip(b"=").decode()
+                rows.append((pyc_rel, "sha256=" + pyc_hash, len(pyc_data)))
         if not record or not license_files:
             raise ValueError(f"{wheel.name}: 缺少 RECORD 或许可证")
         output = StringIO(newline="")
@@ -171,29 +203,88 @@ class Package:
                 rel = path.relative_to(ROOT)
                 if not (set(rel.parts) & {"tests", "test", "__pycache__"} or path.name.startswith("test_")):
                     resources.append(rel)
+        app_pycs: dict[str, tuple[str, bytes]] = {}
         for rel in resources:
-            self.add("app/" + rel.as_posix(), (ROOT / rel).read_bytes(), rel.as_posix())
+            raw = (ROOT / rel).read_bytes()
+            posix = rel.as_posix()
+            self.add("app/" + posix, raw, posix)
+            if rel.suffix == ".py" and re.fullmatch(r"[A-Za-z0-9_]+\.py", rel.name):
+                pyc_rel = "app/" + (PurePosixPath(posix).parent / "__pycache__" / (rel.stem + ".cpython-312.pyc")).as_posix()
+                app_pycs[pyc_rel] = (posix, raw)
+        for pyc_rel, pyc_data in compile_checked_pyc_batch(app_pycs).items():
+            posix, _ = app_pycs[pyc_rel]
+            self.add(pyc_rel, pyc_data, posix + " (PEP 552 CHECKED_HASH pyc)")
         dist = ROOT / "frontend/dist"
         index = (dist / "index.html").read_text("utf-8")
         assets = re.findall(r'(?:href|src)="/(assets/main-[A-Z0-9]+\.(?:css|js))"', index)
         if sorted(Path(a).suffix for a in assets) != [".css", ".js"]:
             raise ValueError("前端入口或静态资源不完整")
-        for name in sorted(PUBLIC | set(assets)):
+        meta_path = ROOT / "build/frontend-assets.json"
+        if not meta_path.is_file():
+            raise ValueError("缺少前端构建闭包清单 build/frontend-assets.json")
+        asset_meta = json.loads(meta_path.read_bytes())
+        if set(assets) != {asset_meta.get("entry_js"), asset_meta.get("entry_css")}:
+            raise ValueError("index.html 入口与 esbuild metafile 入口不一致")
+        expected_assets = set(asset_meta.get("assets", ()))
+        actual_assets = {"assets/" + p.name for p in (dist / "assets").iterdir() if p.is_file()}
+        if not expected_assets or actual_assets != expected_assets:
+            raise ValueError("frontend/dist/assets 与 esbuild metafile 导入闭包不一致")
+        if any(not re.fullmatch(r"assets/(?:main-[A-Z0-9]+\.(?:css|js)|chunk-[A-Z0-9]+\.js)", a) for a in expected_assets):
+            raise ValueError("前端构建闭包包含非法资源路径")
+        for name in sorted(PUBLIC | expected_assets):
             source = "frontend/dist/" + name
             self.add("app/" + source, (dist / name).read_bytes(), source)
         self.notices.append((dist / "third-party-licenses.txt").read_text("utf-8"))
 
     def font(self):
+        import fontTools
         from fontTools.ttLib import TTFont
+        from fontTools.varLib.instancer import instantiateVariableFont
         from backend.core.itinerary import check_font_license
+
         font = pinned("NotoSansSC.ttf")
-        with TTFont(font, lazy=True) as face:
-            check_font_license(face)
-            if not all(ord(c) in face.getBestCmap() for c in "报销出行事由"):
+        upstream_url, upstream_sha = PINS["NotoSansSC.ttf"]
+        cached_static = CACHE / f"NotoSansSC-wght400-ft{fontTools.__version__}-{upstream_sha}.ttf"
+        with TTFont(font, lazy=True) as upstream_face:
+            check_font_license(upstream_face)
+            expected_cmap = dict(upstream_face.getBestCmap())
+            if not all(ord(c) in expected_cmap for c in "报销出行事由"):
                 raise ValueError("OFL 字体缺少中文覆盖")
-        for name in ("NotoSansSC.ttf", "OFL.txt"):
-            self.add("fonts/" + name, pinned(name).read_bytes(), PINS[name][0], "OFL-1.1")
-        self.notices.append(PINS["NotoSansSC.ttf"][0] + "\n" + pinned("OFL.txt").read_text("utf-8"))
+        static_bytes = None
+        if cached_static.is_file():
+            candidate = cached_static.read_bytes()
+            if sha(candidate) == STATIC_NOTO_WGHT400_SHA256:
+                static_bytes = candidate
+        if static_bytes is None:
+            with TTFont(font, recalcTimestamp=False) as face:
+                if "fvar" in face:
+                    defaults = {
+                        a.axisTag: max(a.minValue, min(400, a.maxValue)) if a.axisTag == "wght" else a.defaultValue
+                        for a in face["fvar"].axes
+                    }
+                    instantiateVariableFont(face, defaults, inplace=True)
+                buf = BytesIO()
+                face.save(buf)
+                static_bytes = buf.getvalue()
+            if sha(static_bytes) != STATIC_NOTO_WGHT400_SHA256:
+                raise ValueError(f"静态实例化后的 OFL 字体摘要与受审基线不符: {sha(static_bytes)}")
+            cached_static.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=cached_static.parent, prefix="noto-static-", suffix=".tmp", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(static_bytes)
+            try:
+                os.replace(tmp_path, cached_static)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        with TTFont(BytesIO(static_bytes), lazy=True) as verified_face:
+            check_font_license(verified_face)
+            if "fvar" in verified_face or dict(verified_face.getBestCmap()) != expected_cmap:
+                raise ValueError("静态实例化后的 OFL 字体校验失败")
+        self.add("fonts/NotoSansSC.ttf", static_bytes,
+                 f"{upstream_url} (wght=400 static instance SHA-256 {STATIC_NOTO_WGHT400_SHA256} from {upstream_sha})",
+                 "OFL-1.1")
+        self.add("fonts/OFL.txt", pinned("OFL.txt").read_bytes(), PINS["OFL.txt"][0], "OFL-1.1")
+        self.notices.append(upstream_url + "\n" + pinned("OFL.txt").read_text("utf-8"))
 
 
 def check_previous(folder):
@@ -231,8 +322,15 @@ def prepare_inputs():
     audit.frontend(lock)
     if audit.errors:
         raise ValueError("\n".join(audit.errors))
-    sources = [ROOT / "desktop/launcher/Launcher.cs", ROOT / "frontend/build.mjs", ROOT / "frontend/vite.config.ts",
-               *(ROOT / "frontend/src").rglob("*")]
+    sources = [
+        ROOT / "desktop/launcher/Launcher.cs",
+        ROOT / "frontend/build.mjs",
+        ROOT / "frontend/vite.config.ts",
+        ROOT / "backend/infra/ocr/recognize.ps1",
+        *(ROOT / "frontend/src").rglob("*"),
+        *(p for p in (ROOT / "backend").rglob("*.py") if "__pycache__" not in p.parts),
+        *(p for p in (ROOT / "desktop").rglob("*.py") if "__pycache__" not in p.parts),
+    ]
     for source in sources:
         if source.is_file() and (problem := inspect_content(source.name, source.read_bytes())):
             raise ValueError(f"{source}: {problem}")

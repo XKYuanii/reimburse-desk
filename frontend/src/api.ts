@@ -95,6 +95,7 @@ export interface SourceFile extends Pick<Orientation, 'rotation' | 'rotation_ver
   manually_verified: boolean
   role_review_required: boolean
   role_version?: number
+  import_epoch?: number | null
   vision_candidate?: {role: Role; amount_cents: number|null; event_date: string|null; conflicts: string[]} | null
   role_source?: 'filename' | 'llm' | null
   ocr_error: string | null
@@ -275,7 +276,7 @@ export function issues(item: Expense, includeReason = true) {
 }
 
 const TOKEN_KEY = 'reimburse_device_token'
-export const deviceToken = () => localStorage.getItem(TOKEN_KEY) ?? ''
+export const deviceToken = () => typeof localStorage === 'undefined' ? '' : (localStorage.getItem(TOKEN_KEY) ?? '')
 export function storeToken(value: string) {
   if (value) localStorage.setItem(TOKEN_KEY, value)
   else localStorage.removeItem(TOKEN_KEY)
@@ -295,10 +296,64 @@ export function workspaceScope(page = readRoute().page) {
 
 // Requests in ordinary views share a generation until the workspace reconnects.
 let generation = 0
-export function invalidateWorkspaceSession() { generation++ }
-export function currentSessionGuard() {
-  const started = generation, scope = workspaceScope(), token = workspaceCredential()
-  return () => started === generation && !isWorkspaceExpired() && workspaceScope() === scope && workspaceCredential() === token
+const sessionInvalidationListeners = new Set<() => void>()
+export interface SessionIdentity {
+  readonly gen: number
+  readonly scope: 'local' | 'device'
+  readonly cred: string
+}
+export const sessionGeneration = () => generation
+export function captureSessionIdentity(): SessionIdentity {
+  if (typeof window === 'undefined' || typeof location === 'undefined') {
+    return { gen: generation, scope: 'local', cred: '' }
+  }
+  return { gen: generation, scope: workspaceScope(), cred: workspaceCredential() }
+}
+export function isSessionIdentityCurrent(id: SessionIdentity): boolean {
+  if (typeof window === 'undefined' || typeof location === 'undefined') {
+    return id.gen === generation && !workspaceExpired
+  }
+  return id.gen === generation && !workspaceExpired && workspaceScope() === id.scope && workspaceCredential() === id.cred
+}
+export function onSessionInvalidated(listener: () => void) {
+  sessionInvalidationListeners.add(listener)
+  return () => { sessionInvalidationListeners.delete(listener) }
+}
+export function invalidateWorkspaceSession() {
+  generation++
+  for (const fn of sessionInvalidationListeners) fn()
+}
+export interface RequestSession {
+  readonly gen: number
+  readonly scope: 'local' | 'device'
+  readonly cred: string
+  readonly explicitHeader: boolean
+}
+export function captureRequestSession(path: string, explicitToken: string | null): RequestSession {
+  if (typeof window === 'undefined' || typeof location === 'undefined') {
+    return { gen: generation, scope: 'local', cred: explicitToken ?? '', explicitHeader: explicitToken !== null }
+  }
+  const forceDevice = path === '/session' || path === '/capture'
+  return {
+    gen: generation,
+    scope: forceDevice ? 'device' : workspaceScope(),
+    cred: explicitToken ?? (forceDevice ? deviceToken() : workspaceCredential()),
+    explicitHeader: explicitToken !== null,
+  }
+}
+export function isRequestSessionCurrent(rs: RequestSession, path: string): boolean {
+  if (workspaceExpired) return false
+  if (path === '/devices/exchange') return true
+  if (rs.gen !== generation) return false
+  if (typeof window === 'undefined' || typeof location === 'undefined' || rs.explicitHeader) return true
+  const forceDevice = path === '/session' || path === '/capture'
+  const curScope = forceDevice ? 'device' : workspaceScope()
+  const curCred = forceDevice ? deviceToken() : workspaceCredential()
+  return curScope === rs.scope && curCred === rs.cred
+}
+function assertRequestSession(rs: RequestSession, path: string) {
+  if (workspaceExpired) throw new ApiError(409, staleWorkspaceMessage)
+  if (!isRequestSessionCurrent(rs, path)) throw new DOMException('工作区会话已切换', 'AbortError')
 }
 
 export function phoneDestination() {
@@ -330,12 +385,57 @@ export const staleWorkspaceMessage = '工作区或后台服务已变更，当前
 let workspaceExpired = false
 export const isWorkspaceExpired = () => workspaceExpired
 
-export async function request(path: string, init?: RequestInit) {
+export function currentSessionGuard() {
+  const id = captureSessionIdentity()
+  return () => isSessionIdentityCurrent(id)
+}
+
+const responseSessions = new WeakMap<Response, { rs: RequestSession; path: string }>()
+
+function bindResponseSession(res: Response, rs: RequestSession, path: string): Response {
+  if (responseSessions.has(res)) return res
+  responseSessions.set(res, { rs, path })
+  for (const method of ['json', 'blob', 'text', 'arrayBuffer'] as const) {
+    const fn = res[method]
+    if (typeof fn === 'function') {
+      const boundFn = fn.bind(res)
+      Object.defineProperty(res, method, {
+        configurable: true,
+        value: async () => {
+          assertRequestSession(rs, path)
+          const val = await boundFn()
+          assertRequestSession(rs, path)
+          return val
+        },
+      })
+    }
+  }
+  return res
+}
+
+export async function readResponseJson<T>(res: Response): Promise<T> {
+  const bound = responseSessions.get(res)
+  if (bound) assertRequestSession(bound.rs, bound.path)
+  const data = await res.json() as T
+  if (bound) assertRequestSession(bound.rs, bound.path)
+  return data
+}
+
+export async function readResponseBlob(res: Response): Promise<Blob> {
+  const bound = responseSessions.get(res)
+  if (bound) assertRequestSession(bound.rs, bound.path)
+  const blob = await res.blob()
+  if (bound) assertRequestSession(bound.rs, bound.path)
+  return blob
+}
+
+export async function request(path: string, init?: RequestInit, options?: { allowNotModified?: boolean }) {
   let response: Response
-  const current = currentSessionGuard()
-  const requestToken = () => path === '/session' || path === '/capture' ? deviceToken() : workspaceCredential()
-  const token = new Headers(init?.headers).get('X-Device-Token') ?? requestToken()
+  const explicitToken = new Headers(init?.headers).get('X-Device-Token')
+  const rs = captureRequestSession(path, explicitToken)
+  const token = rs.cred
   const desktop = isDesktop()
+  if (init?.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
   if (workspaceExpired) throw new ApiError(409, staleWorkspaceMessage)
   try {
     const headers = new Headers(init?.headers)
@@ -348,21 +448,25 @@ export async function request(path: string, init?: RequestInit) {
       headers.set('X-Reimburse-Workspace', info.workspace_id)
       base = info.backend_url
     }
-    if (workspaceExpired) throw new ApiError(409, staleWorkspaceMessage)
-    if (!current() && !path.startsWith('/devices/')) throw new DOMException('工作区会话已切换', 'AbortError')
+    if (init?.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+    assertRequestSession(rs, path)
     response = await fetch(base + '/api' + path, { ...init, headers, redirect: 'error', cache: 'no-store' })
   } catch (e) {
-    if (init?.signal?.aborted || e instanceof ApiError) throw e
+    if (init?.signal?.aborted || e instanceof ApiError || (e instanceof DOMException && e.name === 'AbortError')) throw e
     throw new Error('无法连接本地服务，请检查连接后重试')
   }
+  assertRequestSession(rs, path)
+  if (options?.allowNotModified && response.status === 304) return bindResponseSession(response, rs, path)
   if (!response.ok) {
-    if (response.status === 401 && !init?.signal?.aborted && !path.startsWith('/devices') && path !== '/session' && current() && workspaceCredential() === token) {
+    if (response.status === 401 && !init?.signal?.aborted && !path.startsWith('/devices') && path !== '/session' && isRequestSessionCurrent(rs, path) && workspaceCredential() === token) {
       window.dispatchEvent(new CustomEvent('workspace-unauthorized', {detail:token}))
     }
     const data = await response.json().catch(() => ({}))
+    assertRequestSession(rs, path)
     if (desktop && response.status === 409 && data?.code === 'workspace_instance_changed') {
       if (!workspaceExpired) {
         workspaceExpired = true
+        invalidateWorkspaceSession()
         window.dispatchEvent(new Event('workspace-expired'))
       }
       throw new ApiError(409, staleWorkspaceMessage)
@@ -377,10 +481,25 @@ export async function request(path: string, init?: RequestInit) {
       (path.startsWith('/files') || path === '/clipboard/paste' || path === '/capture')) {
     window.dispatchEvent(new Event('workspace-sync'))
   }
-  return response
+  return bindResponseSession(response, rs, path)
+}
+export function requestConditional(path: string, etag: string | null, signal?: AbortSignal) {
+  return request(
+    path,
+    { signal, headers: etag ? { 'If-None-Match': etag } : undefined },
+    { allowNotModified: Boolean(etag) },
+  )
 }
 export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  return (await request(path, { signal })).json()
+  const res = await request(path, { signal })
+  return readResponseJson<T>(res)
+}
+export async function getWithRevision<T>(path: string, signal?: AbortSignal): Promise<{ data: T; revision: number | null }> {
+  const res = await request(path, { signal })
+  const rawRev = res.headers.get('X-Workspace-Revision')
+  const revision = rawRev !== null && /^\d+$/.test(rawRev) ? Number(rawRev) : null
+  const data = await readResponseJson<T>(res)
+  return { data, revision }
 }
 export async function findCapture(id: string, signal?: AbortSignal) {
   try { return await get<CaptureReceipt>('/captures/' + encodeURIComponent(id), signal) }
@@ -389,20 +508,26 @@ export async function findCapture(id: string, signal?: AbortSignal) {
     throw e
   }
 }
-export function mutate(path: string, method: 'PUT' | 'PATCH' | 'POST' | 'DELETE', body?: object) {
+export function mutate(path: string, method: 'PUT' | 'PATCH' | 'POST' | 'DELETE', body?: object, signal?: AbortSignal) {
   return request(path, {
     method,
+    signal,
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   })
 }
 
-export function deleteFile(digest: string) {
-  return mutate('/files/' + encodeURIComponent(digest), 'DELETE')
+export function deleteFile(digest: string, options?: { opId?: string; expectedImportEpoch?: number | null; signal?: AbortSignal }) {
+  const qs = new URLSearchParams()
+  if (options?.opId) qs.set('op_id', options.opId)
+  if (options?.expectedImportEpoch != null) qs.set('expected_import_epoch', String(options.expectedImportEpoch))
+  const suffix = qs.toString() ? '?' + qs.toString() : ''
+  return mutate('/files/' + encodeURIComponent(digest) + suffix, 'DELETE', undefined, options?.signal)
 }
 
 export async function redeemCode(code: string): Promise<string> {
-  const result = await (await mutate('/devices/exchange', 'POST', { code })).json()
+  const res = await mutate('/devices/exchange', 'POST', { code })
+  const result = await readResponseJson<{ token: string }>(res)
   return result.token
 }
 
@@ -431,8 +556,10 @@ export async function exportSelected(items: Expense[]) {
   if (!current() || !saved) return null
   return {...saved, pending, message: saved.path ? '报销包已保存' : '已发起下载'}
 }
-export async function downloadZip(response: Response, filename: string) {
-  return !!await saveExportFile(response, filename)
+export async function downloadZip(response: Response, filename: string, current = currentSessionGuard()) {
+  if (!current()) return false
+  const saved = await saveExportFile(response, filename, current)
+  return current() && !!saved
 }
 export async function uploadCapture(form: FormData): Promise<CaptureReceipt> {
   const response = await request('/capture', {
@@ -440,5 +567,5 @@ export async function uploadCapture(form: FormData): Promise<CaptureReceipt> {
     body: form,
   })
   if (response.status !== 200 && response.status !== 201) throw new Error('尚未收到入库回执')
-  return response.json()
+  return readResponseJson<CaptureReceipt>(response)
 }

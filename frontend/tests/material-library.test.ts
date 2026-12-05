@@ -58,10 +58,10 @@ async function run() {
       receipts.set(capture.capture_id, capture)
       return Response.json(capture, {status:201})
     }
-    if (path === '/files') return Response.json(files)
-    if (path === '/expenses') return Response.json(items)
+    if (path === '/files') return Response.json(files, {headers:{'X-Workspace-Revision':String(revision)}})
+    if (path === '/expenses') return Response.json(items, {headers:{'X-Workspace-Revision':String(revision)}})
     if (path === '/sync-state') return Response.json({revision,listen_lan:false,active_jobs:[]})
-    if (path === '/bundle/suggestions') return Response.json(files.includes(payment) ? suggestions : [])
+    if (path === '/bundle/suggestions') return Response.json(files.includes(payment) ? suggestions : [], {headers:{'X-Workspace-Revision':String(revision)}})
     if (path === '/bundle/suggestions/assist-state') return Response.json({available:false,suggestions:[]})
     if (path?.startsWith('/captures/')) return Response.json(receipts.get(path.slice('/captures/'.length)))
     if (path?.endsWith('/original')) return new Response('<invoice/>')
@@ -173,6 +173,45 @@ async function run() {
   const toast = document.querySelector('.toast')
   if (toast) button('关闭提示',toast).click()
   document.querySelector('.workspace')!.scrollTo(0,0)
+
+  // Verify real React 19 <Library /> unmount in desktop Tauri mode cancels in-flight batch delete before fetch!
+  const wAny = window as unknown as Record<string, unknown>
+  wAny.isTauri = true
+  wAny.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string) => {
+      if (cmd === 'get_desktop_runtime_info') {
+        return { backend_url: location.origin, app_version: '1.0.0', data_dir: null, is_portable: true, is_tauri: true, workspace_id: 'ws-dom', instance_token: 'inst-dom' }
+      }
+      return null
+    },
+  }
+  const origFetch = window.fetch
+  const unmountDeleteCalls: string[] = []
+  window.fetch = async (input, init) => {
+    if (init?.method === 'DELETE') unmountDeleteCalls.push(String(input))
+    return origFetch(input, init)
+  }
+  try {
+    // Pre-warm desktop runtime cache
+    const { request: apiRequest } = await import('../src/api')
+    await apiRequest('/sync-state')
+    const orderBox = checks().find(c => c.getAttribute('aria-label')?.includes(order.original_name))!
+    if (!orderBox.checked) { orderBox.click(); await tick() }
+    bulk.click(); await tick()
+    const confirmDialog = document.querySelector('dialog[open]')!
+    check(confirmDialog, '删除确认弹窗已打开')
+    const confirmBtn = button('确认删除', confirmDialog)
+    // Click confirm and immediately unmount <Library /> by switching route synchronously via hashchange!
+    confirmBtn.click()
+    location.hash = 'board'
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+    await tick(); await tick()
+    check(unmountDeleteCalls.length === 0, '卸载材料库后不应发出任何 DELETE 请求: ' + unmountDeleteCalls.join(','))
+  } finally {
+    delete wAny.isTauri
+    delete wAny.__TAURI_INTERNALS__
+    window.fetch = origFetch
+  }
 }
 
 run().then(()=>'material-library-passed', error=>'material-library-failed '+error.message)

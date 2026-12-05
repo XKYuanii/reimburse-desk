@@ -1,6 +1,6 @@
 import type { Notify } from '../api'
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { get, mutate, errorText, localDateTime, type DeviceRecord, type DeviceListResponse } from '../api'
+import { currentSessionGuard, get, mutate, errorText, localDateTime, type DeviceRecord, type DeviceListResponse } from '../api'
 import { getDesktopRuntimeInfo } from '../desktop/bridge'
 import { copyText, Icon, Modal } from '../ui'
 
@@ -25,13 +25,16 @@ export function DeviceManager({ notify }: { notify: Notify }) {
     return () => window.clearTimeout(timer)
   }, [shortCode])
   const loadDevices = useCallback(async () => {
+    const current = currentSessionGuard()
     try {
       const [res, runtime] = await Promise.all([get<DeviceListResponse>('/devices'), getDesktopRuntimeInfo()])
+      if (!current()) return
       setPort(new URL(runtime.backend_url).port)
       setDevices(res.devices)
       setLanIps(res.lan_ips)
       setDeviceError('')
-    } catch {
+    } catch (e) {
+      if (!current() || (e instanceof DOMException && e.name === 'AbortError')) return
       setDeviceError('无法读取配对设备，请重新加载')
       setDevices(null)
     }
@@ -44,6 +47,7 @@ export function DeviceManager({ notify }: { notify: Notify }) {
   async function createDevice(event: FormEvent) {
     event.preventDefault()
     if (!deviceName.trim()) return
+    const current = currentSessionGuard()
     setDeviceError('')
     setIssuing(true)
     try {
@@ -51,38 +55,54 @@ export function DeviceManager({ notify }: { notify: Notify }) {
         device: DeviceRecord
         token: string
       }
+      if (!current()) return
       setMinted(res)
       await loadDevices()
+      if (!current()) return
       await generateShortCode(res.device.device_id)
     } catch (e) {
-      setDeviceError(errorText(e))
-    } finally { setIssuing(false) }
+      if (current() && !(e instanceof DOMException && e.name === 'AbortError')) setDeviceError(errorText(e))
+    } finally {
+      if (current()) setIssuing(false)
+    }
   }
 
   async function revoke(id: string) {
     if (revokeBusy) return
+    const current = currentSessionGuard()
     setRevokeBusy(true); setRevokeError('')
     try {
       await mutate('/devices/' + encodeURIComponent(id), 'DELETE')
+      if (!current()) return
       setPairLink(null)
       if (shortCode?.deviceId === id) setShortCode(null)
       if (minted?.device.device_id === id) setMinted(null)
       await loadDevices()
+      if (!current()) return
       setRevoking(null); notify('已吊销该设备凭据')
-    } catch (e) { setRevokeError(errorText(e)) } finally { setRevokeBusy(false) }
+    } catch (e) {
+      if (current() && !(e instanceof DOMException && e.name === 'AbortError')) setRevokeError(errorText(e))
+    } finally {
+      if (current()) setRevokeBusy(false)
+    }
   }
 
   async function deleteRevoked(id?: string) {
+    const current = currentSessionGuard()
     setDeletingDevices(true)
     setDeviceError('')
     try {
       const path = id ? '/devices/' + encodeURIComponent(id) + '/record' : '/devices/revoked'
       const { deleted } = await (await mutate(path, 'DELETE')).json()
+      if (!current()) return
       await loadDevices()
+      if (!current()) return
       notify(id ? '已删除设备记录' : `已清理 ${deleted} 条已吊销设备记录`)
     } catch (e) {
-      setDeviceError(errorText(e))
-    } finally { setDeletingDevices(false) }
+      if (current() && !(e instanceof DOMException && e.name === 'AbortError')) setDeviceError(errorText(e))
+    } finally {
+      if (current()) setDeletingDevices(false)
+    }
   }
 
   const revokedCount = devices?.filter(d => d.revoked_at).length ?? 0
@@ -95,23 +115,35 @@ export function DeviceManager({ notify }: { notify: Notify }) {
     return base.origin + '/capture'
   }
   async function generateShortCode(id: string) {
+    const current = currentSessionGuard()
     setIssuing(true)
     try {
       const res = await (await mutate('/devices/' + encodeURIComponent(id) + '/pairing-code?numeric=true', 'POST')).json()
+      if (!current()) return
       setShortCode({ deviceId: id, code: res.code, expires: res.expires_at })
       setDeviceError('')
-    } catch (e) { setDeviceError(errorText(e)) } finally { setIssuing(false) }
+    } catch (e) {
+      if (current() && !(e instanceof DOMException && e.name === 'AbortError')) setDeviceError(errorText(e))
+    } finally {
+      if (current()) setIssuing(false)
+    }
   }
   async function copyPairingLink(id: string) {
+    const current = currentSessionGuard()
     setPairLink(null)
     try {
       const base = dailyAddress()
       const result = await (await mutate('/devices/' + encodeURIComponent(id) + '/pairing-code', 'POST')).json()
+      if (!current()) return
       const link = base + '?code=' + encodeURIComponent(result.code)
-      if (await copyText(link)) notify('已复制配对链接，5 分钟内可兑换一次')
+      const copied = await copyText(link)
+      if (!current()) return
+      if (copied) notify('已复制配对链接，5 分钟内可兑换一次')
       else { setPairLink({deviceId: id, url: link}); notify('请选中并复制配对链接','error') }
       setDeviceError('')
-    } catch (e) { setDeviceError(errorText(e)) }
+    } catch (e) {
+      if (current() && !(e instanceof DOMException && e.name === 'AbortError')) setDeviceError(errorText(e))
+    }
   }
   async function copyValue(value: string, label: string) {
     const copied = await copyText(value)

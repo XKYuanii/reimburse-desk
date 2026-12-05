@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from desktop.paths import data_directory, workspace_tag
@@ -38,17 +38,41 @@ def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
     if start_worker:
         service.set_wake(worker.wake)
 
+    def _signal_ready():
+        ready_name = os.environ.get("REIMBURSE_READY_EVENT")
+        if not ready_name or os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.OpenEventW.restype = wintypes.HANDLE
+        kernel.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel.SetEvent.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenEventW(0x0002, False, ready_name)  # EVENT_MODIFY_STATE
+        if handle:
+            try:
+                kernel.SetEvent(handle)
+            finally:
+                kernel.CloseHandle(handle)
+
     @asynccontextmanager
     async def lifespan(app):
         with active_workspace(data_dir):
             service.initialize()
+            service.db.set_pool_size(8)
+            LocalOCR.retain_pool()
             if start_worker:
                 worker.start()
+            _signal_ready()
             try:
                 yield
             finally:
                 if start_worker:
                     worker.stop()
+                LocalOCR.release_pool()
+                service.db.set_pool_size(0)
 
     app = FastAPI(title="个人报销", lifespan=lifespan)
     packaged = os.environ.get("REIMBURSE_PACKAGED") == "1"
@@ -65,8 +89,9 @@ def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
     app.add_middleware(CORSMiddleware, allow_origins=origins,
                        allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
                        allow_headers=["Content-Type", "X-Device-Token", "Authorization",
-                                      "X-Reimburse-Instance", "X-Reimburse-Workspace"],
-                       expose_headers=["Content-Disposition", "X-Rotation-Version", "X-Upright-SHA256"])
+                                      "X-Reimburse-Instance", "X-Reimburse-Workspace", "If-None-Match"],
+                       expose_headers=["Content-Disposition", "X-Rotation-Version", "X-Upright-SHA256",
+                                       "ETag", "X-Workspace-Revision"])
     app.include_router(router)
 
     @app.exception_handler(RequestValidationError)
@@ -105,10 +130,13 @@ def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
         path = data_dir / "icons" / name
         if not path.is_file():
             path = static_dir / name
-        if not path.is_file():
-            raise HTTPException(status_code=404)
+        try:
+            body = path.read_bytes()
+        except OSError:
+            raise HTTPException(status_code=404) from None
         media_type = "image/vnd.microsoft.icon" if name.endswith(".ico") else "image/png"
-        return FileResponse(path, media_type=media_type, headers={"Cache-Control": "no-cache"})
+        headers = {"Cache-Control": "no-cache", "Content-Length": str(len(body))}
+        return Response(b"" if request.method == "HEAD" else body, media_type=media_type, headers=headers)
 
     for name in ("favicon.ico", "apple-touch-icon.png", "icon-192.png", "icon-512.png"):
         app.add_api_route("/" + name, app_icon, methods=["GET", "HEAD"], include_in_schema=False)

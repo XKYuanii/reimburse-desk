@@ -4,12 +4,11 @@ from uuid import uuid4
 import sqlite3
 import os
 import json
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 
 from fastapi import APIRouter, Body, Depends, Form, HTTPException, Path as PathParam, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
-from fontTools.ttLib import TTFont, TTLibError
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,6 +26,7 @@ from backend.core.itinerary import check_font_license
 from backend.infra.backup import MAX_ARCHIVE, backup_filename, create_backup, verify_backup
 from backend.infra.documents import PREVIEW_TYPES, system_font
 from backend.infra.ocr import LocalOCR, llm_vision
+from backend.infra.filestore import is_safe_real_dir
 from backend.infra.service import PairingRateLimited, Service
 from desktop import autostart
 from backend.infra.themes import MAX_ICON_PNG, MAX_IMAGE, Theme
@@ -111,26 +111,73 @@ def sync_state(request: Request, app: AppService):
     return {**app.sync_state(), "listen_lan": request.app.state.listen_lan}
 
 
+_FONT_STATUS_LOCK = Lock()
+_FONT_STATUS_CACHE: dict[tuple[str, int, int], dict[str, object]] = {}
+
+
+def _cached_font_status(font_path: Path | None) -> dict[str, object]:
+    from fontTools.ttLib import TTFont, TTLibError
+
+    try:
+        resolved = system_font(font_path)
+        st = resolved.stat()
+        cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+        with _FONT_STATUS_LOCK:
+            hit = _FONT_STATUS_CACHE.get(cache_key)
+        if hit is not None:
+            return dict(hit)
+        with TTFont(resolved, lazy=True) as font:
+            check_font_license(font)
+        status: dict[str, object] = {"compliant": True, "detail": "OFL，可嵌入并子集化"}
+        with _FONT_STATUS_LOCK:
+            if len(_FONT_STATUS_CACHE) >= 8:
+                _FONT_STATUS_CACHE.clear()
+            _FONT_STATUS_CACHE[cache_key] = status
+        return dict(status)
+    except (OSError, ValueError, TTLibError, KeyError) as exc:
+        return {"compliant": False, "detail": str(exc)}
+
+
+def _workspace_bytes(root: Path) -> int:
+    try:
+        root_st = root.lstat()
+    except FileNotFoundError:
+        return 0
+    if not is_safe_real_dir(root_st):
+        return 0
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if is_safe_real_dir(st):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += st.st_size
+                    except FileNotFoundError:
+                        pass
+        except FileNotFoundError:
+            pass
+    return total
+
+
 @management.get("/settings")
-def get_settings(request: Request, app: AppService, section: Literal["network"] | None = None):
+def get_settings(request: Request, app: AppService, section: Literal["network", "usage"] | None = None):
     if section == "network":
         return {"desktop": app.settings.load().desktop.model_dump()}
-    try:
-        with TTFont(system_font(app.font_path), lazy=True) as font:
-            check_font_license(font)
-        font_status = {"compliant": True, "detail": "OFL，可嵌入并子集化"}
-    except (OSError, ValueError, TTLibError, KeyError) as exc:
-        font_status = {"compliant": False, "detail": str(exc)}
+    if section == "usage":
+        return {"usage": app.text_assistant.usage()}
+    font_status = _cached_font_status(app.font_path)
     with app.db.transaction() as db:
         originals = db.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
         expenses = db.execute("SELECT COUNT(*) FROM expenses").fetchone()[0]
-    total = 0
-    for path in app.db.location.parent.rglob("*"):
-        try:
-            if path.is_file() and not path.is_symlink():
-                total += path.stat().st_size
-        except FileNotFoundError:
-            pass  # Concurrent GC / SQLite checkpoint.
+    total = _workspace_bytes(app.db.location.parent)
     public = app.settings.load().public()
     public["text_llm"]["usage"] = app.text_assistant.usage()
     return {**public, "autostart": autostart.is_enabled(request.app.state.autostart_registry),
@@ -357,10 +404,16 @@ def import_file(file: UploadFile, response: Response, app: AppService, request: 
     return record
 
 
+def _json_revision_response(body: bytes, rev: int, extra_headers: dict[str, str] | None = None) -> Response:
+    headers = dict(extra_headers) if extra_headers else {}
+    headers["X-Workspace-Revision"] = str(rev)
+    return Response(body, media_type="application/json", headers=headers)
+
+
 @router.get("/files")
 def list_files(app: AppService):
-    with app.db.transaction() as db:
-        return sources(db)
+    body, rev = app.files_json_with_revision()
+    return _json_revision_response(body, rev)
 
 
 @router.post("/comparison/payment")
@@ -383,9 +436,14 @@ def get_file(digest: Digest, app: AppService, include_title_job: bool = False):
 
 
 @router.delete("/files/{digest}", status_code=204)
-def delete_file(digest: Digest, app: AppService):
+def delete_file(
+    digest: Digest,
+    app: AppService,
+    op_id: Annotated[str | None, Query(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")] = None,
+    expected_import_epoch: Annotated[int | None, Query(ge=1)] = None,
+):
     try:
-        app.delete_file(digest)
+        app.delete_file(digest, op_id=op_id, expected_import_epoch=expected_import_epoch)
     except OSError as exc:
         raise HTTPException(500, "材料文件清理未完成，请关闭占用文件的程序并重启报销台") from exc
     return Response(status_code=204)
@@ -407,8 +465,19 @@ def invoices(app: AppService):
         return list(invoice_index(sources(db)).values())
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target = etag.removeprefix("W/")
+    for raw in if_none_match.split(","):
+        token = raw.strip()
+        if token == "*" or token.removeprefix("W/") == target:
+            return True
+    return False
+
+
 @router.get("/files/{digest}/preview")
-def preview(digest: Digest, app: AppService, rotation_version: int | None = None):
+def preview(digest: Digest, request: Request, app: AppService, rotation_version: int | None = None):
     record, data, info, mime, _ = app.file_image(digest, rotation_version)
     headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
                "X-Rotation-Version": str(record.rotation_version)}
@@ -416,15 +485,21 @@ def preview(digest: Digest, app: AppService, rotation_version: int | None = None
         if info.reason:
             raise HTTPException(415, info.reason)
         try:
-            data, sha = app.upright_png(data, digest, info.exif, record.rotation)
+            data, sha = app.upright_png(data, digest, info.exif, record.rotation, verified=True)
         except ValueError as exc:
             raise HTTPException(415, str(exc)) from exc
         headers["X-Upright-SHA256"] = sha
         mime = "image/png"
         with app.db.transaction() as db:
             app.check_direction(source(db, digest), record.rotation_version)
+        etag = f'"{sha}-v{record.rotation_version}"'
     elif mime not in PREVIEW_TYPES.values():
         raise HTTPException(415, "不支持预览此文件类型")
+    else:
+        etag = f'"{digest}-v{record.rotation_version}"'
+    headers["ETag"] = etag
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
     return Response(data, media_type=mime, headers=headers)
 
 
@@ -439,23 +514,24 @@ def pdf_original(digest: Digest, app: AppService):
 
 
 @router.get("/files/{digest}/pdf-pages")
-def pdf_pages(data: Annotated[bytes, Depends(pdf_original)]):
-    info = {"available": False, "page_count": None, "pages": []}
-    if os.name == "nt":
-        info = {**json.loads(LocalOCR.pdf_page(data, 0)), "available": True}
-    return JSONResponse(info, headers=_PREVIEW_HEADERS)
+def pdf_pages(digest: Digest, app: AppService, data: Annotated[bytes, Depends(pdf_original)]):
+    return JSONResponse(app.pdf_pages_info(digest, data), headers=_PREVIEW_HEADERS)
 
 
 @router.get("/files/{digest}/pdf-pages/{page}")
-def pdf_page(digest: Digest, page: Annotated[int, PathParam(ge=1, le=12)], app: AppService,
+def pdf_page(digest: Digest, page: Annotated[int, PathParam(ge=1, le=12)], request: Request, app: AppService,
              data: Annotated[bytes, Depends(pdf_original)]):
     if os.name != "nt":
         raise HTTPException(503, "当前系统不支持 PDF 页面渲染")
     try:
-        png = app.pdf_page_png(data, digest, page)
+        png, sha = app.pdf_page_png_with_hash(data, digest, page)
     except IndexError as exc:
         raise HTTPException(404, str(exc)) from exc
-    return Response(png, media_type="image/png", headers=_PREVIEW_HEADERS)
+    etag = f'"{sha}"'
+    headers = {**_PREVIEW_HEADERS, "ETag": etag}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(png, media_type="image/png", headers=headers)
 
 
 @router.get("/files/{digest}/original")
@@ -501,7 +577,8 @@ def create_expense(body: ExpenseFields, app: AppService):
 
 @router.get("/expenses")
 def list_expenses(app: AppService):
-    return app.items()
+    body, rev = app.items_json_with_revision()
+    return _json_revision_response(body, rev)
 
 
 @router.get("/expenses/{item_id}")
@@ -605,9 +682,9 @@ class SealRequest(Model):
 
 
 @router.get("/bundle/suggestions")
-def suggestions(app: AppService, response: Response):
-    response.headers["Cache-Control"] = "no-store"
-    return app.suggestions()
+def suggestions(app: AppService):
+    body, rev = app.suggestions_json_with_revision()
+    return _json_revision_response(body, rev, {"Cache-Control": "no-store"})
 
 
 @router.post("/bundle/suggestions/{key}/{decision}")

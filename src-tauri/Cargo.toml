@@ -27,3 +27,7 @@ windows-sys = { version = "0.61", features = [
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

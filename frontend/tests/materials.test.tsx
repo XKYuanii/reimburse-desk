@@ -430,3 +430,281 @@ test('identical model diagnostics appear once in the import receipt and library'
     assert.match(html, /已保留本地结果/)
   }
 })
+
+test('preview revalidation detaches aborted in-flight entry synchronously and getWithRevision verifies session after json body', async () => {
+  const prevFetch = globalThis.fetch
+  const prevWindow = (globalThis as Record<string, unknown>).window
+  const prevLocation = (globalThis as Record<string, unknown>).location
+  const prevStorage = (globalThis as Record<string, unknown>).localStorage
+  const store = new Map<string, string>()
+  ;(globalThis as Record<string, unknown>).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v) },
+    removeItem: (k: string) => { store.delete(k) },
+  }
+  ;(globalThis as Record<string, unknown>).location = {
+    hash: '#capture', search: '', pathname: '/capture', hostname: 'paired.test', href: 'http://paired.test/capture#capture',
+  }
+  ;(globalThis as Record<string, unknown>).window = {
+    isTauri: false,
+    setTimeout,
+    clearTimeout,
+    dispatchEvent: () => true,
+  }
+  try {
+    const { getWithRevision, storeToken } = await import('../src/api')
+    const { revalidateOrFetchBlob, clearPreviewCache } = await import('../src/previewCache')
+    clearPreviewCache()
+    storeToken('token-A')
+
+    // 1. Cancel last subscriber of in-flight preview, then immediately remount in the same tick: must issue 2 fetches!
+    let previewFetches = 0
+    globalThis.fetch = (async (_url, init) => {
+      previewFetches++
+      const callNum = previewFetches
+      return await new Promise<Response>((resolve, reject) => {
+        if (init?.signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'))
+          return
+        }
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+        setTimeout(() => {
+          resolve(new Response('png-' + callNum, { status: 200, headers: { 'Content-Type': 'application/pdf', ETag: '"v1"' } }))
+        }, 15)
+      })
+    }) as typeof fetch
+
+    const c1 = new AbortController()
+    const p1 = revalidateOrFetchBlob({ cacheKey: 'k1', urlPath: '/files/a/preview', version: 0, decodeSize: false, signal: c1.signal })
+    c1.abort()
+    const c2 = new AbortController()
+    const p2 = revalidateOrFetchBlob({ cacheKey: 'k1', urlPath: '/files/a/preview', version: 0, decodeSize: false, signal: c2.signal })
+    await assert.rejects(p1, (e: unknown) => e instanceof DOMException && e.name === 'AbortError')
+    const res2 = await p2
+    assert.equal(previewFetches, 2)
+    assert.equal(await res2.blob.text(), 'png-2')
+
+    // 2. Credential switch AFTER response headers arrive but BEFORE json() resolves must reject stale response!
+    let releaseJson!: () => void
+    const jsonGate = new Promise<void>(r => { releaseJson = r })
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'X-Workspace-Revision': '7' }),
+      json: async () => {
+        await jsonGate
+        return [{ id: 'stale-row' }]
+      },
+    } as unknown as Response)) as typeof fetch
+
+    const readPromise = getWithRevision('/expenses')
+    await new Promise(r => setTimeout(r, 5))
+    storeToken('token-B')
+    releaseJson()
+    await assert.rejects(readPromise, (e: unknown) => e instanceof DOMException && e.name === 'AbortError')
+
+    // 3. Direct (await mutate(...)).json() and (await request(...)).blob() also enforce post-body session verification!
+    const { mutate, request } = await import('../src/api')
+    let releaseMutateJson!: () => void
+    const mutateGate = new Promise<void>(r => { releaseMutateJson = r })
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => { await mutateGate; return { saved: true } },
+      blob: async () => { await mutateGate; return new Blob(['secret']) },
+      text: async () => '',
+    } as unknown as Response)) as typeof fetch
+    const directMutate = (async () => (await mutate('/settings', 'PATCH', { a: 1 })).json())()
+    await new Promise(r => setTimeout(r, 5))
+    storeToken('token-C')
+    releaseMutateJson()
+    await assert.rejects(directMutate, (e: unknown) => e instanceof DOMException && e.name === 'AbortError')
+
+    // 4. Device management pairing-code endpoint AND desktop backup arrayBuffer()/downloadZip() reject on session invalidation!
+    const { invalidateWorkspaceSession, downloadZip, currentSessionGuard } = await import('../src/api')
+    let releasePairJson!: () => void
+    const pairGate = new Promise<void>(r => { releasePairJson = r })
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => { await pairGate; return { code: '123456', expires_at: 9999999999 } },
+      arrayBuffer: async () => { await pairGate; return new TextEncoder().encode('zip-bytes').buffer },
+    } as unknown as Response)) as typeof fetch
+    const pairCall = (async () => (await mutate('/devices/dev-1/pairing-code', 'POST')).json())()
+    await new Promise(r => setTimeout(r, 5))
+    invalidateWorkspaceSession()
+    releasePairJson()
+    await assert.rejects(pairCall, (e: unknown) => e instanceof DOMException && e.name === 'AbortError')
+
+    let nativeSaves = 0
+    let discardedTickets: string[] = []
+    let releasePickDialog!: () => void
+    const pickDialogGate = new Promise<void>(r => { releasePickDialog = r })
+    let mode: 'buf' | 'dialog' = 'buf'
+    const mockTauri = {
+      invoke: async (cmd: string, _args?: unknown, options?: { headers?: Record<string, string> }) => {
+        if (cmd === 'get_desktop_runtime_info') {
+          return { backend_url: 'http://127.0.0.1:8000', app_version: '1.0.0', data_dir: null, is_portable: true, is_tauri: true, workspace_id: 'ws-1', instance_token: 'inst-1' }
+        }
+        const phase = options?.headers?.['X-Export-Phase']
+        if (phase === 'pick') {
+          if (mode === 'dialog') await pickDialogGate
+          return '__reimburse_export_ticket__:tok-mid-dialog'
+        }
+        if (phase === 'discard') {
+          discardedTickets.push(String(options?.headers?.['X-Export-Ticket'] ?? ''))
+          return null
+        }
+        nativeSaves++
+        return 'D:/backup.zip'
+      },
+    }
+    const winObj = (globalThis as unknown as { window: Record<string, unknown> }).window
+    ;(globalThis as Record<string, unknown>).isTauri = true
+    ;(globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = mockTauri
+    winObj.isTauri = true
+    winObj.__TAURI_INTERNALS__ = mockTauri
+    let releaseBuf!: () => void
+    const bufGate = new Promise<void>(r => { releaseBuf = r })
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'Content-Disposition': 'attachment; filename="backup-20261205-210000.zip"' }),
+      arrayBuffer: async () => {
+        if (mode === 'buf') await bufGate
+        return new TextEncoder().encode('zip-bytes').buffer
+      },
+    } as unknown as Response)) as typeof fetch
+    const guard = currentSessionGuard()
+    const backupRes = await mutate('/backup/export', 'POST')
+    const zipPromise = downloadZip(backupRes, 'backup-20261205-210000.zip', guard)
+    await new Promise(r => setTimeout(r, 5))
+    invalidateWorkspaceSession()
+    releaseBuf()
+    await assert.rejects(zipPromise, (e: unknown) => e instanceof DOMException && e.name === 'AbortError')
+    assert.equal(nativeSaves, 0)
+
+    // 5. Session invalidation WHILE native Win32 Save As dialog is open discards ticket and writes 0 bytes!
+    mode = 'dialog'
+    const guard2 = currentSessionGuard()
+    const backupRes2 = await mutate('/backup/export', 'POST')
+    const zipPromise2 = downloadZip(backupRes2, 'backup-20261205-210000.zip', guard2)
+    await new Promise(r => setTimeout(r, 5))
+    invalidateWorkspaceSession()
+    releasePickDialog()
+    assert.equal(await zipPromise2, false)
+    await new Promise(r => setTimeout(r, 5))
+    assert.equal(nativeSaves, 0)
+    assert.deepEqual(discardedTickets, ['tok-mid-dialog'])
+    delete (globalThis as Record<string, unknown>).isTauri
+    delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__
+    winObj.isTauri = false
+
+    // 6. Batch delete stops immediately on mid-batch credential change without sending 2nd DELETE under new token!
+    const { executeBatchDelete } = await import('../src/materials')
+    const { deleteFile } = await import('../src/api')
+    storeToken('batch-tok-1')
+    const deleteCalls: Array<{ url: string; token: string | null }> = []
+    let releaseFirstDel!: () => void
+    const firstDelGate = new Promise<void>(r => { releaseFirstDel = r })
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      deleteCalls.push({ url: String(input), token: new Headers(init?.headers).get('X-Device-Token') })
+      await firstDelGate
+      return new Response(null, { status: 204 })
+    }) as typeof fetch
+    const batchGuard = currentSessionGuard()
+    const batchPromise = executeBatchDelete({
+      pending: [
+        { sha256: 'a'.repeat(64), original_name: '1.png', import_epoch: 1 } as SourceFile,
+        { sha256: 'b'.repeat(64), original_name: '2.png', import_epoch: 2 } as SourceFile,
+      ],
+      alive: batchGuard,
+      deleteOps: new Map(),
+      runDelete: deleteFile,
+    })
+    await new Promise(r => setTimeout(r, 5))
+    storeToken('batch-tok-2')
+    releaseFirstDel()
+    assert.equal(await batchPromise, null)
+    assert.equal(deleteCalls.length, 1)
+    assert.equal(deleteCalls[0].token, 'batch-tok-1')
+
+    // 7. Desktop Tauri batch delete unmounting during getDesktopRuntimeInfo() microtask sends 0 DELETE fetches!
+    const { saveExportFile } = await import('../src/desktop/bridge')
+    const repickCalls: Array<{ phase?: string; forceDialog?: string; ticket?: string }> = []
+    const tauriDesktop = {
+      invoke: async (cmd: string, _args?: unknown, options?: { headers?: Record<string, string> }) => {
+        if (cmd === 'get_desktop_runtime_info') {
+          return { backend_url: 'http://127.0.0.1:8000', app_version: '1.0.0', data_dir: null, is_portable: true, is_tauri: true, workspace_id: 'ws-1', instance_token: 'inst-1' }
+        }
+        const h = options?.headers ?? {}
+        repickCalls.push({ phase: h['X-Export-Phase'], forceDialog: h['X-Export-Force-Dialog'], ticket: h['X-Export-Ticket'] })
+        if (h['X-Export-Phase'] === 'pick' && h['X-Export-Force-Dialog'] !== '1') {
+          return '__reimburse_export_ticket__:tok-autodir'
+        }
+        if (h['X-Export-Phase'] === 'commit' && h['X-Export-Ticket'] === 'tok-autodir') {
+          return '__reimburse_export_repick__'
+        }
+        if (h['X-Export-Phase'] === 'pick' && h['X-Export-Force-Dialog'] === '1') {
+          return '__reimburse_export_ticket__:tok-dialog-fallback'
+        }
+        if (h['X-Export-Phase'] === 'commit' && h['X-Export-Ticket'] === 'tok-dialog-fallback') {
+          return 'D:/fallback-chosen.zip'
+        }
+        return null
+      },
+    }
+    ;(globalThis as Record<string, unknown>).isTauri = true
+    ;(globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = tauriDesktop
+    winObj.isTauri = true
+    winObj.__TAURI_INTERNALS__ = tauriDesktop
+    // Pre-warm desktopRuntimePromise, then verify synchronous unmount + AbortController stops fetch!
+    globalThis.fetch = (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch
+    await mutate('/health-warmup', 'POST').catch(() => {})
+    let mountedFlag = true
+    const unmountCtrl = new AbortController()
+    const desktopDeleteFetches: Array<{ method?: string; mounted: boolean }> = []
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      desktopDeleteFetches.push({ method: init?.method, mounted: mountedFlag })
+      return new Response(null, { status: 204 })
+    }) as typeof fetch
+    const dGuard = currentSessionGuard()
+    const dPromise = executeBatchDelete({
+      pending: [{ sha256: 'c'.repeat(64), original_name: '3.png', import_epoch: 1 } as SourceFile],
+      alive: () => mountedFlag && !unmountCtrl.signal.aborted && dGuard(),
+      signal: unmountCtrl.signal,
+      deleteOps: new Map(),
+      runDelete: deleteFile,
+    })
+    mountedFlag = false
+    unmountCtrl.abort()
+    assert.equal(await dPromise, null)
+    assert.deepEqual(desktopDeleteFetches, [])
+
+    // 8. AutoDir commit failure falls back to Save As dialog (X-Export-Force-Dialog: 1) under session guard!
+    const fakeZipResp = {
+      arrayBuffer: async () => new TextEncoder().encode('zip-payload').buffer,
+    } as unknown as Response
+    const savedFallback = await saveExportFile(fakeZipResp, '报销材料.zip', currentSessionGuard())
+    assert.deepEqual(savedFallback, { path: 'D:/fallback-chosen.zip' })
+    assert.deepEqual(repickCalls, [
+      { phase: 'pick', forceDialog: undefined, ticket: undefined },
+      { phase: 'commit', forceDialog: undefined, ticket: 'tok-autodir' },
+      { phase: 'pick', forceDialog: '1', ticket: undefined },
+      { phase: 'commit', forceDialog: undefined, ticket: 'tok-dialog-fallback' },
+    ])
+    delete (globalThis as Record<string, unknown>).isTauri
+    delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__
+    winObj.isTauri = false
+  } finally {
+    globalThis.fetch = prevFetch
+    if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window
+    else (globalThis as Record<string, unknown>).window = prevWindow
+    if (prevLocation === undefined) delete (globalThis as Record<string, unknown>).location
+    else (globalThis as Record<string, unknown>).location = prevLocation
+    if (prevStorage === undefined) delete (globalThis as Record<string, unknown>).localStorage
+    else (globalThis as Record<string, unknown>).localStorage = prevStorage
+  }
+})

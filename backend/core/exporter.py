@@ -7,9 +7,6 @@ from decimal import Decimal
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from openpyxl import Workbook
-from openpyxl.styles import Alignment
-
 from .bundler import draft_title, payment_groups
 from .matcher import content_hash, mixed_itineraries
 from .models import ExpenseAttachment, ExpenseItem, Mode, SourceFile, yuan
@@ -125,19 +122,23 @@ def project_expense(entry, index):
     return title, display, names
 
 
-def _row(sheet, values):
-    sheet.append([_INVALID_XML.sub("", v) if isinstance(v, str) else v for v in values])
-    for cell in sheet[sheet.max_row]:
-        if isinstance(cell.value, str):
+def _row(sheet, row_idx: int, values):
+    for col_idx, raw in enumerate(values, 1):
+        val = _INVALID_XML.sub("", raw) if isinstance(raw, str) else raw
+        cell = sheet.cell(row=row_idx, column=col_idx, value=val)
+        if isinstance(val, str):
             cell.data_type = "s"  # Even a manually confirmed title beginning with '=' is text.
             cell.number_format = "@"
-        elif isinstance(cell.value, Decimal):
+        elif isinstance(val, Decimal):
             cell.number_format = "0.00"
 
 
 def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes],
                read_copy: Callable[[str], bytes], *, observations: Sequence[SourceFile] = (),
                read_upright=None) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment
+
     for entry in items:
         if mixed_itineraries(f.source for f in entry.files):
             raise ValueError(f"「{entry.item.title}」含多份行程单，请按行程单拆分事项后导出")
@@ -147,7 +148,9 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
     expenses.freeze_panes = "A2"
     expenses.column_dimensions["A"].width = 64
     expenses.column_dimensions["B"].width = 18
-    _row(expenses, ["项目", "申报金额"])
+    wrap_align = Alignment(wrap_text=True, vertical="center")
+    current_row = 1
+    _row(expenses, current_row, ["项目", "申报金额"])
     folders = set()
     pending = 0
     claim_total = 0
@@ -166,9 +169,10 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
                 display += "（待核对）"
             else:
                 claim_total += cents
-            _row(expenses, [display, None if cents is None else Decimal(yuan(cents))])
-            expenses.cell(expenses.max_row, 1).alignment = Alignment(wrap_text=True, vertical="center")
-            expenses.cell(expenses.max_row, 2).number_format = "0.00"
+            current_row += 1
+            _row(expenses, current_row, [display, None if cents is None else Decimal(yuan(cents))])
+            expenses.cell(current_row, 1).alignment = wrap_align
+            expenses.cell(current_row, 2).number_format = "0.00"
 
             by_source = {sha: n for n, tx in enumerate(entry.transactions, 1) for sha in tx["source_hashes"]}
             debits = {}
@@ -229,7 +233,8 @@ def export_zip(items: Sequence[ExportItem], read_original: Callable[[str], bytes
                     copy = _take_name(prefix + role, description, review + "（含出行事由）", ".pdf", names, 96)
                     archive.writestr(folder + "/" + copy, annotated)
         label = f"已核定小计（{pending} 笔待核对）" if 0 < pending < len(items) else "申报合计"
-        _row(expenses, [label, "待核对" if pending and pending == len(items) else Decimal(yuan(claim_total))])
+        current_row += 1
+        _row(expenses, current_row, [label, "待核对" if pending and pending == len(items) else Decimal(yuan(claim_total))])
         excel = BytesIO()
         workbook.save(excel)
         archive.writestr("报销清单.xlsx", excel.getvalue())

@@ -26,19 +26,37 @@ def editable(db, item_id):
     return item
 
 
-def transactions(db, item_id=None):
-    rows = db.execute("""SELECT t.id,t.expense_id,t.legacy,a.allocation_cents,s.role,s.parse_json FROM transactions t
-                       JOIN attachments a ON a.transaction_id=t.id AND a.expense_id=t.expense_id
-                       JOIN sources s USING(sha256) """ +
-                      ("WHERE t.expense_id=? " if item_id is not None else "") +
-                      "ORDER BY t.id,s.sha256", (item_id,) if item_id is not None else ())
+def transactions(db, item_id=None, *, by_hash=None):
     by_tx = defaultdict(list)
     allocations = defaultdict(dict)
-    for row in rows:
-        f = source_from_row(row)
-        by_tx[row["id"], row["expense_id"], row["legacy"]].append(f)
-        if row["allocation_cents"] is not None:
-            allocations[row["id"]][f.sha256] = row["allocation_cents"]
+    params = (item_id,) if item_id is not None else ()
+    where = "WHERE t.expense_id=? " if item_id is not None else ""
+    if by_hash is not None:
+        rows = db.execute(
+            "SELECT t.id,t.expense_id,t.legacy,a.sha256,a.allocation_cents FROM transactions t "
+            "JOIN attachments a ON a.transaction_id=t.id AND a.expense_id=t.expense_id "
+            + where + "ORDER BY t.id,a.sha256",
+            params,
+        )
+        for row in rows:
+            sha = row["sha256"]
+            f = by_hash[sha]
+            by_tx[row["id"], row["expense_id"], row["legacy"]].append(f)
+            if row["allocation_cents"] is not None:
+                allocations[row["id"]][sha] = row["allocation_cents"]
+    else:
+        rows = db.execute(
+            "SELECT t.id,t.expense_id,t.legacy,a.allocation_cents,s.role,s.parse_json FROM transactions t "
+            "JOIN attachments a ON a.transaction_id=t.id AND a.expense_id=t.expense_id "
+            "JOIN sources s USING(sha256) "
+            + where + "ORDER BY t.id,s.sha256",
+            params,
+        )
+        for row in rows:
+            f = source_from_row(row)
+            by_tx[row["id"], row["expense_id"], row["legacy"]].append(f)
+            if row["allocation_cents"] is not None:
+                allocations[row["id"]][f.sha256] = row["allocation_cents"]
     return [Transaction(key, owner, tuple(files), allocations[key], bool(legacy))
             for (key, owner, legacy), files in by_tx.items()]
 
@@ -209,21 +227,31 @@ def material_status(item, files, conflicts, copies, covered, scopes):
     return status
 
 
-def protected_owners(db):
+def protected_owners(db, *, conflicts=None, by_hash=None):
     files = defaultdict(list)
     copies = defaultdict(set)
     scopes = defaultdict(dict)
     covered = defaultdict(set)
     for owner, _, digest in covered_payments(db):
         covered[owner].add(digest)
-    for row in db.execute("SELECT expense_id,transaction_id,copy_hash,s.* FROM attachments JOIN sources s USING(sha256)"):
-        owner = row["expense_id"]
-        files[owner].append(source_from_row(row))
-        scopes[owner][row["sha256"]] = row["transaction_id"]
-        if row["copy_hash"]:
-            copies[owner].add(row["sha256"])
-    conflicts = {n for n, r in invoice_index(source_from_row(row) for row in db.execute(
-        "SELECT * FROM sources WHERE role='invoice'")).items() if r["conflict"]}
+    if by_hash is not None:
+        for row in db.execute("SELECT expense_id,transaction_id,copy_hash,sha256 FROM attachments"):
+            owner = row["expense_id"]
+            sha = row["sha256"]
+            files[owner].append(by_hash[sha])
+            scopes[owner][sha] = row["transaction_id"]
+            if row["copy_hash"]:
+                copies[owner].add(sha)
+    else:
+        for row in db.execute("SELECT expense_id,transaction_id,copy_hash,s.sha256,s.role,s.parse_json FROM attachments JOIN sources s USING(sha256)"):
+            owner = row["expense_id"]
+            files[owner].append(source_from_row(row))
+            scopes[owner][row["sha256"]] = row["transaction_id"]
+            if row["copy_hash"]:
+                copies[owner].add(row["sha256"])
+    if conflicts is None:
+        conflicts = {n for n, r in invoice_index(source_from_row(row) for row in db.execute(
+            "SELECT role, parse_json FROM sources WHERE role='invoice'")).items() if r["conflict"]}
     protected = set()
     for row in db.execute("SELECT * FROM expenses"):
         item = ExpenseItem(**dict(row))
@@ -251,13 +279,13 @@ def proposals(db, *, automatic=False):
     blocked = rejections(db)
     shared = {r[0] for r in db.execute("SELECT sha256 FROM attachments GROUP BY sha256 HAVING count(*)>1")}
     conflicts = {n for n, rec in invoice_index(source_from_row(r) for r in db.execute(
-        "SELECT * FROM sources WHERE role='invoice'")).items() if rec["conflict"]}
+        "SELECT role, parse_json FROM sources WHERE role='invoice'")).items() if rec["conflict"]}
     owners = defaultdict(list)
     for t in groups:
         owners[t.expense_id].append(t)
     unsafe = {t.expense_id for t in groups if t.hashes & shared or t.allocations
               or any(f.invoice and f.invoice.invoice_no in conflicts for f in t.files)}
-    complete = protected_owners(db)
+    complete = protected_owners(db, conflicts=conflicts)
     scoped = shared_files(db)
     groups = [t for t in groups if t.expense_id in items and t.expense_id not in unsafe]
     members = {owner: set().union(*(t.hashes for t in ts)) for owner, ts in owners.items()}

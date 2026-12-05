@@ -18,7 +18,7 @@ import zipfile
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from zlib import error as DeflateError
 
-from .db import Database, SCHEMA_VERSION
+from .db import Database, SCHEMA_VERSION, close_databases_under
 from .filestore import FileStore
 
 DATABASE = "reimburse.sqlite3"
@@ -134,7 +134,7 @@ def _create_backup(data_dir, destination):
         # All publications and GC use BEGIN IMMEDIATE. Pin the referenced inodes
         # before releasing that lock; ZIP compression never stalls incoming writes.
         with closing(_readonly(root / DATABASE)) as live:
-            with Database(root / DATABASE).transaction(write=True):
+            with Database(root / DATABASE, pool_size=0).transaction(write=True):
                 live.execute("BEGIN")
                 live.execute("PRAGMA trusted_schema=OFF")
                 version, files = _index(live)
@@ -373,6 +373,7 @@ def active_workspace(data_dir):
                 yield
                 return
         with workspace_lease(target, exclusive=True):
+            close_databases_under(target)
             _recover_locked(target)
 
 
@@ -381,6 +382,7 @@ def restore_backup(zip_path, target_data_dir):
     if target == target.parent:
         raise ValueError("恢复目标必须是报销数据目录")
     with workspace_lease(target, exclusive=True):
+        close_databases_under(target)
         _recover_locked(target)
         if target.exists() and any(target.iterdir()) and not (target / DATABASE).is_file():
             raise ValueError("目标为非空且无法识别的报销数据目录")

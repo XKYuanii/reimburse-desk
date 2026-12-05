@@ -51,6 +51,7 @@ pub struct Engine {
     _job: OwnedHandle,
     process: OwnedHandle,
     stop: OwnedHandle,
+    ready: OwnedHandle,
     instance_token: String,
 }
 
@@ -85,6 +86,7 @@ fn environment(
     exe: &Path,
     app: &Path,
     stop: &str,
+    ready: &str,
     instance_token: &str,
 ) -> Vec<u16> {
     let mut vars: BTreeMap<String, OsString> = env::vars_os()
@@ -105,6 +107,7 @@ fn environment(
     }
     vars.insert("REIMBURSE_DATA".into(), paths.data.clone().into());
     vars.insert("REIMBURSE_STOP_EVENT".into(), stop.into());
+    vars.insert("REIMBURSE_READY_EVENT".into(), ready.into());
     vars.insert("REIMBURSE_INSTANCE_TOKEN".into(), instance_token.into());
     let mut block = Vec::new();
     for (key, value) in vars {
@@ -130,6 +133,11 @@ impl Engine {
             paths.workspace,
             std::process::id()
         );
+        let ready_name = format!(
+            r"Local\Reimburse.Ready.{}.{}",
+            paths.workspace,
+            std::process::id()
+        );
         let mut command = wide(format!(
             "\"{}\" -B {}-m backend.sidecar --port {}{}",
             python.display(),
@@ -137,9 +145,10 @@ impl Engine {
             net.port,
             if net.listen_lan { " --listen-lan" } else { "" }
         ));
-        let env = environment(paths, exe, app, &stop_name, &instance_token);
+        let env = environment(paths, exe, app, &stop_name, &ready_name, &instance_token);
         unsafe {
             let stop = owned(CreateEventW(null(), 1, 0, wide(&stop_name).as_ptr()))?;
+            let ready = owned(CreateEventW(null(), 0, 0, wide(&ready_name).as_ptr()))?;
             let job = owned(CreateJobObjectW(null(), null()))?;
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -199,6 +208,7 @@ impl Engine {
             Ok(Self {
                 _job: job,
                 stop,
+                ready,
                 process: owned(child.hProcess)?,
                 instance_token,
             })
@@ -350,25 +360,52 @@ pub fn start(
         )
     };
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut signaled_ready = engine.is_none();
+    let mut waits = 0u32;
     loop {
+        let mut probe = signaled_ready;
         if let Some(ref e) = engine {
-            if unsafe { WaitForSingleObject(e.process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+            if !signaled_ready {
+                let handles = [e.process.as_raw_handle(), e.ready.as_raw_handle()];
+                let wait_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250))
+                    .as_millis() as u32;
+                let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
+                if status == WAIT_OBJECT_0 {
+                    return Err(format!(
+                        "侧车已退出，请检查端口 {port}、工作区或 Python 运行时"
+                    ));
+                }
+                if status == WAIT_OBJECT_0 + 1 {
+                    signaled_ready = true;
+                    probe = true;
+                } else {
+                    waits = waits.saturating_add(1);
+                    probe = waits % 4 == 0;
+                }
+            } else if unsafe { WaitForSingleObject(e.process.as_raw_handle(), 0) } == WAIT_OBJECT_0
+            {
                 return Err(format!(
                     "侧车已退出，请检查端口 {port}、工作区或 Python 运行时"
                 ));
             }
         }
-        if let Some(token) = healthy(
-            port,
-            &paths.workspace,
-            engine.as_ref().map(|e| e.instance_token.as_str()),
-        )? {
-            return Ok((format!("http://127.0.0.1:{port}"), token, engine));
+        if probe {
+            if let Some(token) = healthy(
+                port,
+                &paths.workspace,
+                engine.as_ref().map(|e| e.instance_token.as_str()),
+            )? {
+                return Ok((format!("http://127.0.0.1:{port}"), token, engine));
+            }
         }
         if Instant::now() >= deadline {
             return Err(format!("等待端口 {port} 的本工作区服务超时"));
         }
-        thread::sleep(Duration::from_millis(120));
+        if signaled_ready {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

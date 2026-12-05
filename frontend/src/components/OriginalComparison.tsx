@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { canPreview, money, request, roleNames, type SourceFile } from '../api'
 
 const limit = 4
@@ -29,7 +29,7 @@ function amount(file: SourceFile) {
   return file.amount_cents
 }
 
-function RecognitionFields({files, scope, expanded, toggle}: {
+const RecognitionFields = memo(function RecognitionFields({files, scope, expanded, toggle}: {
   files:SourceFile[]; scope:SourceFile[]; expanded:boolean; toggle:()=>void
 }) {
   const tableId = useId()
@@ -80,10 +80,10 @@ function RecognitionFields({files, scope, expanded, toggle}: {
             {mismatch && <span className="visually-hidden">不一致，</span>}{values[n] || '—'}</td>
         })}</tr>
       })}</tbody></table></div>
-}
+})
 
-function CompareCell({file,locked,view,update,renderAsset}: {
-  file:SourceFile; locked:boolean; view:View; update:(patch:Partial<View>)=>void; renderAsset:RenderAsset
+function CompareCell({file,locked,view,onPatch,renderAsset}: {
+  file:SourceFile; locked:boolean; view:View; onPatch:(hash:string, patch:Partial<View>)=>void; renderAsset:RenderAsset
 }) {
   const stage = useRef<HTMLDivElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
@@ -91,6 +91,9 @@ function CompareCell({file,locked,view,update,renderAsset}: {
   const anchor = useRef<{page:Element; x:number; y:number; clientX:number; clientY:number}|null>(null)
   const [pageCount,setPageCount] = useState(0)
   const previewable = canPreview(file)
+  const stateRef = useRef({ hash: file.sha256, view, onPatch, previewable })
+  stateRef.current = { hash: file.sha256, view, onPatch, previewable }
+  const update = useCallback((patch: Partial<View>) => stateRef.current.onPatch(stateRef.current.hash, patch), [])
 
   useLayoutEffect(()=>{
     const frame = stage.current!
@@ -115,23 +118,60 @@ function CompareCell({file,locked,view,update,renderAsset}: {
       pane.scrollBy(rect.left+rect.width*point.x-point.clientX, rect.top+rect.height*point.y-point.clientY)
     }
     anchor.current = null
-    function wheel(event:WheelEvent) {
-      if (!event.ctrlKey || !previewable) return
-      event.preventDefault()
-      const delta = event.deltaY * (event.deltaMode===1 ? 16 : event.deltaMode===2 ? pane.clientHeight : 1)
-      const scale = Math.max(50,Math.min(600, Math.round(view.scale*Math.exp(-delta/500))))
-      if (scale===view.scale) return
-      const page = (event.target as Element).closest('.compare-page') ?? pane.querySelector('.compare-page')
-      if (page) {
-        const rect = page.getBoundingClientRect()
-        anchor.current = {page, x:(event.clientX-rect.left)/rect.width, y:(event.clientY-rect.top)/rect.height,
-          clientX:event.clientX, clientY:event.clientY}
+  },[view.scale,view.mode,view.angle])
+
+  useEffect(()=>{
+    const pane = viewport.current!
+    let rafId = 0
+    let pendingScale: number | null = null
+    let pendingEvent: { target: Element | null; clientX: number; clientY: number } | null = null
+    function flushZoom() {
+      rafId = 0
+      const { hash, view: cur, onPatch: apply } = stateRef.current
+      if (pendingScale === null || pendingScale === cur.scale) {
+        pendingScale = null
+        pendingEvent = null
+        return
       }
-      update({scale})
+      const ev = pendingEvent
+      const nextScale = pendingScale
+      pendingScale = null
+      pendingEvent = null
+      const page = ev?.target?.closest('.compare-page') ?? pane.querySelector('.compare-page')
+      if (page && ev) {
+        const rect = page.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          anchor.current = {
+            page,
+            x: (ev.clientX - rect.left) / rect.width,
+            y: (ev.clientY - rect.top) / rect.height,
+            clientX: ev.clientX,
+            clientY: ev.clientY,
+          }
+        }
+      }
+      apply(hash, { scale: nextScale })
+    }
+    function wheel(event:WheelEvent) {
+      const { view: cur, previewable: ok } = stateRef.current
+      if (!event.ctrlKey || !ok) return
+      event.preventDefault()
+      const base = pendingScale ?? cur.scale
+      const delta = event.deltaY * (event.deltaMode===1 ? 16 : event.deltaMode===2 ? pane.clientHeight : 1)
+      const scale = Math.max(50,Math.min(600, Math.round(base*Math.exp(-delta/500))))
+      if (scale === base) return
+      pendingScale = scale
+      pendingEvent = { target: event.target as Element | null, clientX: event.clientX, clientY: event.clientY }
+      if (!rafId) rafId = requestAnimationFrame(flushZoom)
     }
     pane.addEventListener('wheel',wheel,{passive:false})
-    return ()=>pane.removeEventListener('wheel',wheel)
-  },[view,update,previewable])
+    return ()=>{
+      if (rafId) cancelAnimationFrame(rafId)
+      pane.removeEventListener('wheel',wheel)
+    }
+  },[])
+
+  const layout = useMemo<PageLayout>(()=>({...view,setPageCount}),[view])
 
   function reset(mode:View['mode']) {
     update({mode,scale:100,angle:0})
@@ -162,7 +202,7 @@ function CompareCell({file,locked,view,update,renderAsset}: {
           if (start?.id===e.pointerId) e.currentTarget.scrollTo(start.left+start.x-e.clientX,start.top+start.y-e.clientY)
         }}
         onLostPointerCapture={e=>{drag.current=null; e.currentTarget.classList.remove('grabbing')}}>
-        <div className="compare-media">{renderAsset(file,{...view,setPageCount})}</div>
+        <div className="compare-media">{renderAsset(file,layout)}</div>
       </div>
     </div>
     {previewable && <div className="compare-controls">
@@ -184,26 +224,32 @@ export function OriginalComparison({files:source,initial,protectedFile,renderAss
   files:SourceFile[]; initial:string[]; protectedFile:(hash:string)=>boolean; renderAsset:RenderAsset
 }) {
   // The invoice is the reference document, so it always leads; files keep their own order within a role.
-  const files=byRole(source)
+  const files = useMemo(()=>byRole(source),[source])
   const [selected,setSelected]=useState(()=>byRole(initial.flatMap(hash=>source.find(f=>f.sha256===hash) ?? [])).map(f=>f.sha256).slice(0,limit))
   const [views,setViews]=useState<Record<string,View>>({})
   const [sync,setSync]=useState(false)
   const [expanded,setExpanded]=useState(true)
-  const visible=files.filter(f=>selected.includes(f.sha256))
-  function update(hash:string,patch:Partial<View>,all=sync) {
+  const selectedSet = useMemo(()=>new Set(selected),[selected])
+  const visible = useMemo(()=>files.filter(f=>selectedSet.has(f.sha256)),[files,selectedSet])
+  const syncRef = useRef(sync)
+  syncRef.current = sync
+  const filesRef = useRef(files)
+  filesRef.current = files
+  const update = useCallback((hash:string, patch:Partial<View>, all=syncRef.current)=>{
     setViews(old=>{
       const next={...old,[hash]:{...resting,...old[hash],...patch}}
       if (all && (patch.scale!==undefined || patch.mode!==undefined)) {
         const {scale,mode}=next[hash]
-        for (const f of files) next[f.sha256]={...resting,...next[f.sha256],scale,mode}
+        for (const f of filesRef.current) next[f.sha256]={...resting,...next[f.sha256],scale,mode}
       }
       return next
     })
-  }
+  },[])
+  const toggleExpanded = useCallback(()=>setExpanded(v=>!v),[])
   return <div className={'multi-comparison'+(expanded ? '' : ' fields-collapsed')} style={{'--compare-count':Math.max(1,visible.length)} as CSSProperties}>
     <fieldset className="compare-choices"><legend className="visually-hidden">显示文件，最多四份</legend>
       {files.map(f=><label key={f.sha256} title={f.original_name}><input type="checkbox" value={f.sha256}
-        checked={selected.includes(f.sha256)} disabled={!selected.includes(f.sha256) && visible.length>=limit}
+        checked={selectedSet.has(f.sha256)} disabled={!selectedSet.has(f.sha256) && visible.length>=limit}
         onChange={e=>setSelected(e.target.checked ? [...visible.map(f=>f.sha256),f.sha256] : selected.filter(h=>h!==f.sha256))}/>
         <span>{f.original_name}</span></label>)}
       <label className="sync-zoom"><input type="checkbox" checked={sync} onChange={e=>{
@@ -211,7 +257,7 @@ export function OriginalComparison({files:source,initial,protectedFile,renderAss
         if(e.target.checked && visible.length) update(visible[0].sha256,views[visible[0].sha256] ?? resting,true)
       }}/>同步缩放</label></fieldset>
     {visible.length ? <><div className="original-comparison">{visible.map(f=><CompareCell key={f.sha256} file={f} locked={protectedFile(f.sha256)}
-      view={views[f.sha256] ?? resting} update={patch=>update(f.sha256,patch)} renderAsset={renderAsset}/>)}</div>
-      <RecognitionFields files={visible} scope={source} expanded={expanded} toggle={()=>setExpanded(!expanded)}/></> : <p className="inset">请选择要对比的文件。</p>}
+      view={views[f.sha256] ?? resting} onPatch={update} renderAsset={renderAsset}/>)}</div>
+      <RecognitionFields files={visible} scope={source} expanded={expanded} toggle={toggleExpanded}/></> : <p className="inset">请选择要对比的文件。</p>}
   </div>
 }

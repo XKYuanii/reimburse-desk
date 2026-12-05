@@ -1,7 +1,7 @@
 import type { Notify } from './api'
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
 import { VirtualEndpointNotice, virtualEndpointCode } from './VirtualEndpointNotice'
-import { ApiError, downloadZip, errorText, friendlyMessage, get, mutate, readRoute, request, type ModelConnection, type TextModelSettings } from './api'
+import { ApiError, currentSessionGuard, downloadZip, errorText, friendlyMessage, get, mutate, readRoute, request, type ModelConnection, type TextModelSettings } from './api'
 import { ThemeSettings } from './theme/ThemeSettings'
 import { DeviceManager } from './components/DeviceManager'
 import { getExportDir,pickExportDir,clearExportDir,getAutostart,getDesktopRuntimeInfo,isDesktop,onFileDrop,openDataDir,readSelectedFile,setAutostart } from './desktop/bridge'
@@ -450,18 +450,26 @@ function BackupCard({ storage, describe, notify }: { storage: StorageStats; desc
   const inFlight = useRef(false)
   const [size, unit] = storageSize(storage.total_bytes)
   async function download() {
+    const current = currentSessionGuard()
     setExporting(true); setExportResult(null)
     try {
       const response = await mutate('/backup/export', 'POST')
+      if (!current()) return
       const name = /backup-\d{8}-\d{6}\.zip/i.exec(response.headers.get('Content-Disposition') ?? '')
-      if (await downloadZip(response, name?.[0] ?? 'backup.zip')) {
+      if (await downloadZip(response, name?.[0] ?? 'backup.zip', current) && current()) {
         setExportResult({ ok: true, message: '备份已导出' })
       }
-    } catch (e) { setExportResult({ ok: false, message: describe(e) }) }
-    finally { setExporting(false) }
+    } catch (e) {
+      if (current() && !(e instanceof DOMException && e.name === 'AbortError')) {
+        setExportResult({ ok: false, message: describe(e) })
+      }
+    } finally {
+      if (current()) setExporting(false)
+    }
   }
   async function verify(source: File | string | null) {
     if (inFlight.current) return
+    const current = currentSessionGuard()
     const name = typeof source === 'string' ? source.split(/[\\/]/).pop() || '' : source?.name || ''
     setFilename(name)
     if (!source || !/\.zip$/i.test(name)) {
@@ -471,13 +479,21 @@ function BackupCard({ storage, describe, notify }: { storage: StorageStats; desc
     inFlight.current = true; setVerifying(true); setReport(null)
     try {
       const file = typeof source === 'string' ? await readSelectedFile(source, true) : source
+      if (!current()) return
       if (!file) throw new Error('无法读取备份包，请重新拖入文件')
       const body = new FormData()
       body.append('file', file)
       const response = await request('/backup/verify', { method: 'POST', body })
-      setReport(await response.json())
-    } catch (e) { setReport({ ok: false, errors: [describe(e)] }) }
-    finally { inFlight.current = false; setVerifying(false) }
+      const data = await response.json()
+      if (current()) setReport(data)
+    } catch (e) {
+      if (current() && !(e instanceof DOMException && e.name === 'AbortError')) {
+        setReport({ ok: false, errors: [describe(e)] })
+      }
+    } finally {
+      inFlight.current = false
+      if (current()) setVerifying(false)
+    }
   }
   const verifyNativeDrop = useEffectEvent((backup: string | null) => { void verify(backup) })
   useEffect(() => {

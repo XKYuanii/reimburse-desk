@@ -16,10 +16,11 @@ async function run() {
       if (new Headers(init?.headers).get('X-Device-Token')!=='paired') throw Error('缺少设备凭据')
       if (revoked) return Response.json({detail:'配对已吊销'},{status:401})
       return Response.json([{id:'a',title:'现场核对'+reads,progress:'unsubmitted',category:'general',transactions:[],
-        attachments:[],confirmed_amount_cents:0,claim_amount_cents:0,status:{light:'green',missing:[],conflicts:[]}}])
+        attachments:[],confirmed_amount_cents:0,claim_amount_cents:0,status:{light:'green',missing:[],conflicts:[]}}],
+        {headers:{'X-Workspace-Revision':String(reads)}})
     }
     if (path==='/sync-state' || path==='/settings/runtime') managedReads++
-    return Response.json([])
+    return Response.json([], {headers:{'X-Workspace-Revision':String(Math.max(1, reads))}})
   }
   await import('../src/main')
   const title=()=>document.querySelector('.item-name a')?.textContent

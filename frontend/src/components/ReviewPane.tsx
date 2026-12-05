@@ -1,6 +1,6 @@
 import { MaterialPicker, type SlotRole } from './MaterialPicker'
 import { RoleSelect } from './RoleSelect'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { ProgressBadge } from './ExpenseMenu'
 import { confirmedClaim, displayClaim, money, roleNames, type Expense, type Role, type SourceFile } from '../api'
 import { needsProductName, ProductNameAction, type ProductNameJobs } from '../materials'
@@ -55,11 +55,11 @@ function EvidenceGroups({item, originals, refresh, editReason, pick, detail}: {
 }
 export function ReviewPane({ item, items, detail, files, edit, editReason, manage, refresh, onDelete, titleJobs }: { editReason: (item: Expense) => void; items: Expense[]; titleJobs: ProductNameJobs; onDelete: (item: Expense) => void; item?: Expense; detail: boolean; files: SourceFile[]; edit: () => void; manage: () => void; refresh: () => Promise<void> }) {
   const [picker, setPicker] = useState<{id: string; role: SlotRole} | null>(null)
-  const protectedFiles = new Set(items.filter(i=>i.sealed).flatMap(i=>i.attachments.map(a=>a.sha256)))
+  const protectedFiles = useMemo(() => new Set(items.filter(i=>i.sealed).flatMap(i=>i.attachments.map(a=>a.sha256))), [items])
   const claim = item && confirmedClaim(item)
   const previewAmount = claim == null ? '待核对' : money(claim)
-  const originals = item ? expenseOriginals(item, files) : []
-  const linked = originals.flatMap(({file}) => file ? [file] : [])
+  const originals = useMemo(() => item ? expenseOriginals(item, files) : [], [item, files])
+  const linked = useMemo(() => originals.flatMap(({file}) => file ? [file] : []), [originals])
   return <aside className="review-pane card" id="expense-originals" aria-label="对比原件" tabIndex={-1}><div className="review-bar">
     <div className="heading-icon"><Icon name="panel" size={17}/><h2>对比原件 <small>· {originals.length} 份</small></h2></div>
     {item && linked.length>1 && <CompareOriginals key={item.id} files={linked} label="同时核对" className="text-button"/>}</div>

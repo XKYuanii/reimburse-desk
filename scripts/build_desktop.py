@@ -63,7 +63,9 @@ def staged_icons(source, work):
 
 
 def make_bundle(stage, work, pins, npm):
-    subprocess.run(["cargo", "fetch", "--locked"], cwd=TAURI, env=cargo_env(), check=True)
+    offline = subprocess.run(["cargo", "fetch", "--offline", "--locked"], cwd=TAURI, env=cargo_env(), capture_output=True)
+    if offline.returncode != 0:
+        subprocess.run(["cargo", "fetch", "--locked"], cwd=TAURI, env=cargo_env(), check=True)
     package = Package(stage)
     prepare_sidecar(package, pins, npm)
     dist = ROOT / "frontend/dist"

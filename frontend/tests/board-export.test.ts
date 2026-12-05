@@ -117,7 +117,8 @@ async function run() {
     if (path.endsWith('/original')) return new Response('<sample/>')
     if (path.endsWith('/preview')) return new Response('',{headers:{'Content-Type':'application/pdf'}})
     if (path.endsWith('/orientation')) return Response.json({supports_rotation:false})
-    return Response.json(path==='/expenses'?items:path==='/files'?files:path==='/bundle/suggestions'?cards:[])
+    const revHeaders = {'X-Workspace-Revision': String(revision)}
+    return Response.json(path==='/expenses'?items:path==='/files'?files:path==='/bundle/suggestions'?cards:[], {headers: revHeaders})
   }
   HTMLAnchorElement.prototype.click = function() { if (this.download) downloads++; else HTMLElement.prototype.click.call(this) }
   await import('../src/main')

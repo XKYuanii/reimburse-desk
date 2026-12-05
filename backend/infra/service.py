@@ -1,16 +1,22 @@
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import date, datetime, timezone
+from io import BytesIO
 from pathlib import Path, PureWindowsPath
 import json
 import logging
+import math
+import os
+import re
 import secrets
 import socket
 import sqlite3
+import struct
+import subprocess
 from threading import Lock
 import time
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from weakref import WeakValueDictionary
 
@@ -57,21 +63,203 @@ from . import bundles
 from .bundle_assist import Candidates, fingerprint
 from .bundles import StateConflict
 from .backup import active_workspace
-from .db import Database, MissingRecord, SCHEMA_VERSION, expense, source, source_from_row, sources
+from .db import Database, MissingRecord, PROJECTION_VERSION, SCHEMA_VERSION, expense, prune_corrupt_retired_rows, settle_completed_cleanups, source, source_from_row, sources
 from .documents import HEIF_FORMATS, OCR_FORMATS, PARSERS, PREVIEW_TYPES, RASTER_TYPES, SUPPORTED, inspect_source, preview_type, source_format, system_font
-from .filestore import FileStore
+from .filestore import FileStore, is_safe_real_dir
 from .documents import enhance_image, vision_allowed
-from .ocr import llm_vision
+from .ocr import LocalOCR, OCRProvider, _ORIG_RUN_BYTES, _ORIG_SUBPROCESS_RUN, llm_vision
 from .ocr.text_llm import TextAssistant
 from .settings import SettingsStore
-from .ocr import LocalOCR, OCRProvider
 from .worker import WritebackError
 
 _CAPTURE_ID = TypeAdapter(CaptureId)
 _DEVICE_NAME = TypeAdapter(DeviceName)
+_SOURCE_LIST_ADAPTER = TypeAdapter(list[SourceFile])
+_ANY_JSON_ADAPTER = TypeAdapter(Any)
+_ORIG_LOCAL_PDF_PAGE = getattr(LocalOCR.pdf_page, "__func__", LocalOCR.pdf_page)
 _MISSING_TITLE_PNG = "HEIC/HEIF 材料补识别商品名需要 PNG 副本，请到手机采集页补传识别 PNG"
 _ORIENTATION_RETAINED = "新方向未能识别出有效内容，已保留原识别结果"
 _LOCAL_REPAIR_VERSION = 1
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_TMP_STAGED_RE = re.compile(r"^tmp[a-z0-9_]{8}$")
+
+
+def _is_valid_sharded_sha256(name: str, path: Path) -> bool:
+    return bool(_HEX64_RE.fullmatch(name)) and path.parent.name == name[:2]
+
+
+def _scan_two_level_files(area: Path):
+    try:
+        root_info = area.lstat()
+    except FileNotFoundError:
+        return
+    if not is_safe_real_dir(root_info):
+        return
+    with os.scandir(area) as shards:
+        for shard in shards:
+            if len(shard.name) != 2 or not all(c in "0123456789abcdef" for c in shard.name):
+                continue
+            try:
+                shard_info = shard.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not is_safe_real_dir(shard_info):
+                continue
+            shard_path = Path(shard.path)
+            with os.scandir(shard_path) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            yield entry.name, shard_path / entry.name
+                    except FileNotFoundError:
+                        continue
+
+
+def _resolve_pdf_obj(obj):
+    from pypdf.generic import IndirectObject
+
+    steps = 0
+    while isinstance(obj, IndirectObject):
+        steps += 1
+        if steps > 16:
+            raise ValueError("PDF indirect cycle")
+        obj = obj.get_object()
+    return obj
+
+
+def _parse_pdf_box(raw) -> tuple[float, float, float, float] | None:
+    raw = _resolve_pdf_obj(raw)
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    coords = []
+    for item in raw:
+        val = _resolve_pdf_obj(item)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            try:
+                val = float(val)
+            except Exception:
+                return None
+        fval = float(val)
+        if not math.isfinite(fval):
+            return None
+        coords.append(fval)
+    return coords[0], coords[1], coords[2], coords[3]
+
+
+def _fast_pdf_pages_info(data: bytes) -> dict | None:
+    if len(data) > 32 * 1024 * 1024:
+        return None
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(BytesIO(data), strict=True)
+        if reader.is_encrypted:
+            return None
+        root = _resolve_pdf_obj(reader.trailer.get("/Root"))
+        if not isinstance(root, dict):
+            return None
+        pages_root = _resolve_pdf_obj(root.get("/Pages"))
+        if not isinstance(pages_root, dict):
+            return None
+        raw_total = _resolve_pdf_obj(pages_root.get("/Count"))
+        if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total <= 0 or raw_total > 5000:
+            return None
+        target = min(12, raw_total)
+        leaves: list[tuple[dict, tuple[float, float, float, float] | None, tuple[float, float, float, float] | None, object, object]] = []
+        # Lazy cursor DFS over /Pages tree (max 64 visited nodes, O(depth) stack) without expanding huge /Kids arrays.
+        stack: list[list[object]] = [[pages_root, None, 0, None, None, 0, None]]
+        seen_ids: set[int] = set()
+        visited = 0
+        while stack and (len(leaves) < target or raw_total <= 12):
+            frame = stack[-1]
+            if frame[1] is None:
+                visited += 1
+                if visited > 64:
+                    return None
+                node = _resolve_pdf_obj(frame[0])
+                if not isinstance(node, dict):
+                    return None
+                obj_id = id(node)
+                if obj_id in seen_ids:
+                    return None
+                seen_ids.add(obj_id)
+                mb = _parse_pdf_box(node["/MediaBox"]) if "/MediaBox" in node else frame[3]
+                if "/MediaBox" in node and mb is None:
+                    return None
+                cb = _parse_pdf_box(node["/CropBox"]) if "/CropBox" in node else frame[4]
+                if "/CropBox" in node and cb is None:
+                    return None
+                rot = _resolve_pdf_obj(node["/Rotate"]) if "/Rotate" in node else frame[5]
+                unit = _resolve_pdf_obj(node["/UserUnit"]) if "/UserUnit" in node else frame[6]
+                ntype = str(_resolve_pdf_obj(node.get("/Type", "")))
+                if ntype == "/Pages":
+                    kids = _resolve_pdf_obj(node.get("/Kids"))
+                    if not isinstance(kids, (list, tuple)) or len(kids) > 5000:
+                        return None
+                    frame[0] = node
+                    frame[1] = kids
+                    frame[2] = 0
+                    frame[3], frame[4], frame[5], frame[6] = mb, cb, rot, unit
+                elif ntype == "/Page":
+                    stack.pop()
+                    leaves.append((node, mb, cb, rot, unit))
+                    if len(leaves) >= target and raw_total > 12:
+                        break
+                else:
+                    return None
+            else:
+                kids = frame[1]
+                idx = frame[2]
+                if idx >= len(kids):  # type: ignore[arg-type]
+                    stack.pop()
+                else:
+                    frame[2] = idx + 1  # type: ignore[operator]
+                    stack.append([kids[idx], None, 0, frame[3], frame[4], frame[5], frame[6]])  # type: ignore[index]
+        if raw_total <= 12 and len(leaves) != raw_total:
+            return None
+        if len(leaves) < target:
+            return None
+        pages = []
+        for _, mb_coords, cb_coords, raw_rot, raw_unit in leaves[:target]:
+            if mb_coords is None or mb_coords[:2] != (0.0, 0.0):
+                return None
+            if cb_coords is not None and cb_coords != mb_coords:
+                return None
+            if raw_unit is not None:
+                if isinstance(raw_unit, bool):
+                    return None
+                try:
+                    uval = float(raw_unit)
+                except Exception:
+                    return None
+                if uval != 1.0:
+                    return None
+            if raw_rot is None:
+                rot_deg = 0
+            elif isinstance(raw_rot, int) and not isinstance(raw_rot, bool):
+                rot_deg = raw_rot % 360
+            else:
+                return None
+            if rot_deg not in (0, 90, 180, 270):
+                return None
+            pw = mb_coords[2] - mb_coords[0]
+            ph = mb_coords[3] - mb_coords[1]
+            if not (pw > 0 and ph > 0 and math.isfinite(pw) and math.isfinite(ph)):
+                return None
+            if rot_deg in (90, 270):
+                pw, ph = ph, pw
+            ratio = 2400.0 / max(pw, ph)
+            raw_w = pw * ratio
+            raw_h = ph * ratio
+            # WinRT PdfPage.Size uses float32 DIPs + Round-Half-To-Even; defer ambiguous half-pixel ties to WinRT.
+            if abs((raw_w - math.floor(raw_w)) - 0.5) < 0.02 or abs((raw_h - math.floor(raw_h)) - 0.5) < 0.02:
+                return None
+            w = max(1, int(round(raw_w)))
+            h = max(1, int(round(raw_h)))
+            pages.append({"width": w, "height": h})
+        return {"page_count": raw_total, "pages": pages}
+    except Exception:
+        return None
 
 
 def _utc_now() -> str:
@@ -115,6 +303,12 @@ class Service:
         self.ocr = ocr
         self.font_path = font_path
         self._wake: Callable[[], None] | None = None
+        self._meta_lock = Lock()
+        self._pdf_inflight = WeakValueDictionary()
+        self._codec_ok: OrderedDict[str, bool] = OrderedDict()
+        self._pdf_meta: OrderedDict[str, dict] = OrderedDict()
+        self._snap_lock = Lock()
+        self._snap_cache: OrderedDict[tuple[int, int, str, int], bytes] = OrderedDict()
 
     def set_wake(self, wake: Callable[[], None] | None) -> None:
         self._wake = wake
@@ -131,7 +325,14 @@ class Service:
         self._upgrade_legacy_parses()
         # Reconcile files left by earlier versions or an interrupted publication.
         with self.db.transaction(write=True) as db:
-            self.store.collect_originals({row[0] for row in db.execute("SELECT sha256 FROM sources")})
+            indexed_sources = {row[0] for row in db.execute("SELECT sha256 FROM sources")}
+            deferred_orig = self.store.collect_originals(indexed_sources)
+            deferred_up = self.store.collect_upright(indexed_sources)
+            db.execute("DELETE FROM preview_bindings WHERE source_sha NOT IN (SELECT sha256 FROM sources)")
+            db.execute("DELETE FROM retired_originals WHERE sha256 IN (SELECT sha256 FROM sources)")
+            still_locked = (deferred_orig | deferred_up) - indexed_sources
+            if still_locked:
+                db.executemany("INSERT OR IGNORE INTO retired_originals(sha256, import_epoch) VALUES (?, 0)", [(d,) for d in still_locked])
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version < 4:
                 now = _utc_now()
@@ -170,13 +371,38 @@ class Service:
                 bundles.migrate_group_scopes(db)
             if version < 17:
                 self._reconcile(db)
+                db.execute(
+                    "INSERT INTO runtime_meta(key, int_value) VALUES ('projection_version', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET int_value=excluded.int_value",
+                    (PROJECTION_VERSION,),
+                )
             else:
-                self._recalculate_all(db)
+                proj_row = db.execute("SELECT int_value FROM runtime_meta WHERE key='projection_version'").fetchone()
+                if version < SCHEMA_VERSION or proj_row is None or proj_row[0] != PROJECTION_VERSION:
+                    self._recalculate_all(db)
+                    db.execute(
+                        "INSERT INTO runtime_meta(key, int_value) VALUES ('projection_version', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET int_value=excluded.int_value",
+                        (PROJECTION_VERSION,),
+                    )
             if version < SCHEMA_VERSION:
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            for path in self.store.derived.glob("*/*"):
-                if len(path.name) == 64 and path.is_file():
-                    db.execute("INSERT OR IGNORE INTO retired_copies VALUES (?)", (path.name,))
+            referenced_copies = {
+                row[0] for row in db.execute("SELECT DISTINCT copy_hash FROM attachments WHERE copy_hash IS NOT NULL")
+            }
+            derived_names: list[tuple[str]] = []
+            for name, path in _scan_two_level_files(self.store.derived):
+                if _is_valid_sharded_sha256(name, path):
+                    if name not in referenced_copies:
+                        derived_names.append((name,))
+                elif _TMP_STAGED_RE.fullmatch(name) and path.is_relative_to(self.store.root):
+                    try:
+                        self.store.unlink(path)
+                    except OSError as exc:
+                        if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)):
+                            raise
+            if derived_names:
+                db.executemany("INSERT OR IGNORE INTO retired_copies VALUES (?)", derived_names)
             active_ocr = {
                 row["ocr_copy_hash"]
                 for row in db.execute(
@@ -184,10 +410,24 @@ class Service:
                     "WHERE ocr_copy_hash IS NOT NULL AND status IN ('queued', 'running')"
                 ).fetchall()
             }
-            for path in self.store.ocr_staging.glob("*/*"):
-                if path.is_file() and path.name not in active_ocr:
-                    self.store.unlink(path)
-        self._collect_copies()
+            retired_ocr: list[tuple[str]] = []
+            for name, path in _scan_two_level_files(self.store.ocr_staging):
+                if name in active_ocr:
+                    continue
+                if _is_valid_sharded_sha256(name, path):
+                    retired_ocr.append((name,))
+                elif path.is_relative_to(self.store.root):
+                    try:
+                        self.store.unlink(path)
+                    except OSError as exc:
+                        if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)):
+                            raise
+            if retired_ocr:
+                db.executemany("INSERT OR IGNORE INTO retired_ocr_staging VALUES (?)", retired_ocr)
+        self.store.collect_ocr_tempdirs()
+        self._collect_copies(retry=False)
+        self._collect_ocr_staging(retry=False)
+        self._collect_retired_originals_best_effort()
 
     def _upgrade_legacy_parses(self):
         # Historic parse_json contains the detected role. The separate SQL
@@ -203,8 +443,8 @@ class Service:
             if detected.format not in PARSERS and not (detected.format in OCR_FORMATS and detected.role == "invoice"):
                 continue
             try:
-                data = self.store.original(detected.sha256)
-            except FileNotFoundError:
+                data = self.store.verified_original(detected.sha256)
+            except (FileNotFoundError, ValueError):
                 record = detected.model_copy(update={"invoice": None, "amount_cents": None, "status": "invalid"})
             else:
                 record = inspect_source(data, detected.original_name, detected.sha256, self.store, self.ocr, detected.format)
@@ -221,13 +461,197 @@ class Service:
         with self.db.transaction(write=True) as db:
             db.execute("PRAGMA user_version=2")
 
-    def _collect_copies(self):
+    def _collect_copies(
+        self,
+        *,
+        only_digests: set[str] | None = None,
+        strict_digests: set[str] | None = None,
+        obligation_cleanup_ids: set[int] | None = None,
+        retry: bool = False,
+    ):
+        with self.db.transaction() as db:
+            if not db.execute("SELECT 1 FROM retired_copies LIMIT 1").fetchone():
+                return
+        if not retry:
+            with self.db.transaction(write=True) as db:
+                prune_corrupt_retired_rows(db)
+                db.execute(
+                    "DELETE FROM retired_copies "
+                    "WHERE EXISTS (SELECT 1 FROM attachments WHERE attachments.copy_hash = retired_copies.digest)"
+                )
+                db.execute(
+                    "DELETE FROM cleanup_obligations WHERE kind='copy' "
+                    "AND EXISTS (SELECT 1 FROM attachments WHERE attachments.copy_hash = cleanup_obligations.digest)"
+                )
+                rows = [r["digest"] for r in db.execute("SELECT digest FROM retired_copies").fetchall()]
+                if only_digests is not None:
+                    rows = [d for d in rows if d in only_digests]
+                cleaned: list[tuple[str]] = []
+                for digest in rows:
+                    try:
+                        self.store.unlink(self.store.path(self.store.derived, digest))
+                        cleaned.append((digest,))
+                    except OSError as exc:
+                        transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                        if not transient:
+                            raise
+                if cleaned:
+                    db.executemany("DELETE FROM retired_copies WHERE digest=?", cleaned)
+                    db.executemany("DELETE FROM cleanup_obligations WHERE kind='copy' AND digest=?", cleaned)
+                settle_completed_cleanups(db)
+            return
+
         with self.db.transaction(write=True) as db:
-            for row in db.execute("SELECT digest FROM retired_copies").fetchall():
-                digest = row["digest"]
-                if not db.execute("SELECT 1 FROM attachments WHERE copy_hash=? LIMIT 1", (digest,)).fetchone():
-                    self.store.unlink(self.store.path(self.store.derived, digest))
-                db.execute("DELETE FROM retired_copies WHERE digest=?", (digest,))
+            prune_corrupt_retired_rows(db)
+            db.execute(
+                "DELETE FROM retired_copies "
+                "WHERE EXISTS (SELECT 1 FROM attachments WHERE attachments.copy_hash = retired_copies.digest)"
+            )
+            db.execute(
+                "DELETE FROM cleanup_obligations WHERE kind='copy' "
+                "AND EXISTS (SELECT 1 FROM attachments WHERE attachments.copy_hash = cleanup_obligations.digest)"
+            )
+            settle_completed_cleanups(db)
+            rows = [r["digest"] for r in db.execute("SELECT digest FROM retired_copies").fetchall()]
+        if only_digests is not None:
+            rows = [d for d in rows if d in only_digests]
+        if not rows:
+            return
+        cid_json = json.dumps(sorted(obligation_cleanup_ids)) if obligation_cleanup_ids is not None else None
+        first_err: OSError | None = None
+        for digest in rows:
+            is_strict = bool(strict_digests and digest in strict_digests)
+            backoffs = (0.002, 0.005, 0.01, 0.025, 0.05, 0.08, 0.12, None) if is_strict else (None,)
+            for delay in backoffs:
+                try:
+                    with self.db.transaction(write=True) as db:
+                        if is_strict and cid_json is not None:
+                            still_owed = db.execute(
+                                "SELECT 1 FROM cleanup_obligations "
+                                "WHERE kind='copy' AND digest=? AND cleanup_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+                                (digest, cid_json),
+                            ).fetchone()
+                            if still_owed is None:
+                                break
+                        if not db.execute("SELECT 1 FROM attachments WHERE copy_hash=? LIMIT 1", (digest,)).fetchone():
+                            self.store.unlink(self.store.path(self.store.derived, digest))
+                        db.execute("DELETE FROM retired_copies WHERE digest=?", (digest,))
+                        db.execute("DELETE FROM cleanup_obligations WHERE kind='copy' AND digest=?", (digest,))
+                        settle_completed_cleanups(db)
+                    break
+                except OSError as exc:
+                    transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                    if not transient:
+                        raise
+                    if delay is None:
+                        if is_strict and first_err is None:
+                            first_err = exc
+                        break
+                    time.sleep(delay)
+        if first_err is not None:
+            raise first_err
+
+    def _collect_ocr_staging(
+        self,
+        *,
+        only_digests: set[str] | None = None,
+        strict_digests: set[str] | None = None,
+        obligation_cleanup_ids: set[int] | None = None,
+        retry: bool = False,
+    ):
+        with self.db.transaction() as db:
+            if not db.execute("SELECT 1 FROM retired_ocr_staging LIMIT 1").fetchone():
+                return
+        if not retry:
+            with self.db.transaction(write=True) as db:
+                prune_corrupt_retired_rows(db)
+                db.execute(
+                    "DELETE FROM retired_ocr_staging WHERE EXISTS ("
+                    "SELECT 1 FROM recognition_jobs "
+                    "WHERE recognition_jobs.ocr_copy_hash = retired_ocr_staging.digest "
+                    "AND recognition_jobs.status IN ('queued', 'running'))"
+                )
+                db.execute(
+                    "DELETE FROM cleanup_obligations WHERE kind='ocr' AND EXISTS ("
+                    "SELECT 1 FROM recognition_jobs "
+                    "WHERE recognition_jobs.ocr_copy_hash = cleanup_obligations.digest "
+                    "AND recognition_jobs.status IN ('queued', 'running'))"
+                )
+                rows = [r["digest"] for r in db.execute("SELECT digest FROM retired_ocr_staging").fetchall()]
+                if only_digests is not None:
+                    rows = [d for d in rows if d in only_digests]
+                cleaned: list[tuple[str]] = []
+                for digest in rows:
+                    try:
+                        self.store.unlink(self.store.path(self.store.ocr_staging, digest))
+                        cleaned.append((digest,))
+                    except OSError as exc:
+                        transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                        if not transient:
+                            raise
+                if cleaned:
+                    db.executemany("DELETE FROM retired_ocr_staging WHERE digest=?", cleaned)
+                    db.executemany("DELETE FROM cleanup_obligations WHERE kind='ocr' AND digest=?", cleaned)
+                settle_completed_cleanups(db)
+            return
+
+        with self.db.transaction(write=True) as db:
+            prune_corrupt_retired_rows(db)
+            db.execute(
+                "DELETE FROM retired_ocr_staging WHERE EXISTS ("
+                "SELECT 1 FROM recognition_jobs "
+                "WHERE recognition_jobs.ocr_copy_hash = retired_ocr_staging.digest "
+                "AND recognition_jobs.status IN ('queued', 'running'))"
+            )
+            db.execute(
+                "DELETE FROM cleanup_obligations WHERE kind='ocr' AND EXISTS ("
+                "SELECT 1 FROM recognition_jobs "
+                "WHERE recognition_jobs.ocr_copy_hash = cleanup_obligations.digest "
+                "AND recognition_jobs.status IN ('queued', 'running'))"
+            )
+            settle_completed_cleanups(db)
+            rows = [r["digest"] for r in db.execute("SELECT digest FROM retired_ocr_staging").fetchall()]
+        if only_digests is not None:
+            rows = [d for d in rows if d in only_digests]
+        if not rows:
+            return
+        cid_json = json.dumps(sorted(obligation_cleanup_ids)) if obligation_cleanup_ids is not None else None
+        first_err: OSError | None = None
+        for digest in rows:
+            is_strict = bool(strict_digests and digest in strict_digests)
+            backoffs = (0.002, 0.005, 0.01, 0.025, 0.05, 0.08, 0.12, None) if is_strict else (None,)
+            for delay in backoffs:
+                try:
+                    with self.db.transaction(write=True) as db:
+                        if is_strict and cid_json is not None:
+                            still_owed = db.execute(
+                                "SELECT 1 FROM cleanup_obligations "
+                                "WHERE kind='ocr' AND digest=? AND cleanup_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+                                (digest, cid_json),
+                            ).fetchone()
+                            if still_owed is None:
+                                break
+                        active = db.execute(
+                            "SELECT 1 FROM recognition_jobs WHERE ocr_copy_hash=? AND status IN ('queued', 'running') LIMIT 1",
+                            (digest,),
+                        ).fetchone()
+                        if active is None:
+                            self.store.unlink(self.store.path(self.store.ocr_staging, digest))
+                        db.execute("DELETE FROM retired_ocr_staging WHERE digest=?", (digest,))
+                        db.execute("DELETE FROM cleanup_obligations WHERE kind='ocr' AND digest=?", (digest,))
+                        settle_completed_cleanups(db)
+                    break
+                except OSError as exc:
+                    transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                    if not transient:
+                        raise
+                    if delay is None:
+                        if is_strict and first_err is None:
+                            first_err = exc
+                        break
+                    time.sleep(delay)
+        if first_err is not None:
+            raise first_err
 
     @contextmanager
     def _copy_change(self):
@@ -248,7 +672,11 @@ class Service:
                     (record.format != fmt or corrected_name))
 
         with self.db.transaction(write=True) as db:
-            row = db.execute("SELECT * FROM sources WHERE sha256=?", (digest,)).fetchone()
+            row = db.execute(
+                "SELECT s.role, s.parse_json, e.import_epoch "
+                "FROM sources s LEFT JOIN source_epochs e USING(sha256) WHERE s.sha256=?",
+                (digest,),
+            ).fetchone()
             previous = source_from_row(row) if row else None
             if previous and (not refreshable(previous) or self._material_sealed(db, digest)):
                 self.store.put(self.store.originals, data)
@@ -367,10 +795,19 @@ class Service:
         return source(db, digest)
 
     def file_image(self, digest, expected_version=None):
-        with self.db.transaction(write=True) as db:
+        try:
+            data = self.store.original(digest)
+        except FileNotFoundError:
+            with self.db.transaction() as db:
+                source(db, digest)
+            raise
+        if content_hash(data) != digest:
+            with self.db.transaction() as db:
+                source(db, digest)
+            raise ValueError("原件 SHA-256 校验失败")
+        with self.db.transaction() as db:
             record = source(db, digest)
             self.check_direction(record, expected_version)
-            data = self.store.verified_original(digest)
             locked = self._material_sealed(db, digest)
         info = image_info(data)
         declared = PureWindowsPath(record.original_name).suffix.lower().lstrip(".")
@@ -385,18 +822,208 @@ class Service:
         if expected is not None and expected != record.rotation_version:
             raise StateConflict("材料方向已更新，请刷新后重试")
 
-    def upright_png(self, data, digest, exif, rotation):
+    def _bound_upright_hash(self, digest: str, exif: int, rotation: int) -> str | None:
+        variant = f"upright:v1:{int(exif)}:{int(rotation)}"
+        with self.db.transaction() as db:
+            row = db.execute(
+                "SELECT blob_sha FROM preview_bindings WHERE source_sha=? AND variant=?",
+                (digest, variant),
+            ).fetchone()
+        if not row:
+            return None
+        sha = row[0]
+        try:
+            blobs = self.store.path(self.store.upright, digest) / "blobs"
+            target = self.store.path(blobs, sha)
+            self.store._ensure_safe_dir(target.parent, create=False)
+            return sha if target.is_file() else None
+        except FileNotFoundError:
+            return None
+
+    def _ensure_upright_png_locked(self, data: bytes, digest: str, exif: int, rotation: int, *, verified: bool = False):
+        if not verified and content_hash(data) != digest:
+            raise ValueError("原件 SHA-256 校验失败")
+        variant = f"upright:v1:{int(exif)}:{int(rotation)}"
+        idx_name = f"png-v1-{int(exif)}-{int(rotation)}.sha256"
+        if getattr(self.store.upright_png, "__func__", self.store.upright_png) is not getattr(FileStore.upright_png, "__func__", FileStore.upright_png):
+            with self.db.transaction() as db:
+                source(db, digest)
+            res = self.store.upright_png(data, digest, exif, rotation)
+            if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], str) and res[1]:
+                with self.db.transaction(write=True) as db:
+                    source(db, digest)
+                    db.execute(
+                        "INSERT INTO preview_bindings(source_sha, variant, blob_sha) VALUES (?, ?, ?) "
+                        "ON CONFLICT(source_sha, variant) DO UPDATE SET blob_sha=excluded.blob_sha",
+                        (digest, variant, res[1]),
+                    )
+            return res
+        with self.db.transaction() as db:
+            source(db, digest)
+            row = db.execute(
+                "SELECT blob_sha FROM preview_bindings WHERE source_sha=? AND variant=?",
+                (digest, variant),
+            ).fetchone()
+        if row:
+            png = self.store.read_verified_upright_blob(digest, row[0])
+            if png is not None:
+                return png, row[0]
+        png = LocalOCR.encode_png(data, exif, rotation)
+        sha = self.store.store_upright_blob(digest, png, idx_name)
+        with self.db.transaction(write=True) as db:
+            source(db, digest)
+            db.execute(
+                "INSERT INTO preview_bindings(source_sha, variant, blob_sha) VALUES (?, ?, ?) "
+                "ON CONFLICT(source_sha, variant) DO UPDATE SET blob_sha=excluded.blob_sha",
+                (digest, variant, sha),
+            )
+        return png, sha
+
+    def upright_png(self, data, digest, exif, rotation, *, verified: bool = False):
         # A concurrent preview/export must not recreate a deleted material's cache.
         with self._review_lock(digest):
+            return self._ensure_upright_png_locked(data, digest, exif, rotation, verified=verified)
+
+    @staticmethod
+    def _extract_png_size(png: bytes) -> tuple[int, int] | None:
+        if len(png) < 24 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            return None
+        w, h = struct.unpack_from(">II", png, 16)
+        if 0 < w <= 2400 and 0 < h <= 2400:
+            return int(w), int(h)
+        return None
+
+    def _sync_rendered_pdf_page_size(self, digest: str, page: int, size: tuple[int, int] | None) -> None:
+        if size is None:
+            return
+        w, h = size
+        with self._pdf_meta_lock(digest):
+            with self._meta_lock:
+                cached = self._pdf_meta.get(digest)
+                if cached is not None and 1 <= page <= len(cached["pages"]):
+                    pages = list(cached["pages"])
+                    pages[page - 1] = {"width": w, "height": h}
+                    cached["pages"] = pages
+
+    def _overlay_rendered_pdf_sizes(self, digest: str, pages: list[dict]) -> list[dict]:
+        with self.db.transaction() as db:
+            rows = db.execute(
+                "SELECT variant, blob_sha, width, height FROM preview_bindings "
+                "WHERE source_sha=? AND variant LIKE 'pdf:v1:%'",
+                (digest,),
+            ).fetchall()
+        if not rows:
+            return list(pages)
+        updated = list(pages)
+        backfills: list[tuple[int, int, str, str, str]] = []
+        for variant, blob_sha, w, h in rows:
+            try:
+                pnum = int(str(variant).rsplit(":", 1)[-1])
+                if not (1 <= pnum <= len(updated)):
+                    continue
+                if isinstance(w, int) and isinstance(h, int) and 0 < w <= 2400 and 0 < h <= 2400:
+                    updated[pnum - 1] = {"width": w, "height": h}
+                    continue
+                png = self.store.read_verified_upright_blob(digest, str(blob_sha))
+                if png is None:
+                    continue
+                dims = self._extract_png_size(png)
+                if dims is not None:
+                    updated[pnum - 1] = {"width": dims[0], "height": dims[1]}
+                    backfills.append((dims[0], dims[1], digest, str(variant), str(blob_sha)))
+            except (OSError, ValueError):
+                continue
+        if backfills:
+            with self.db.transaction(write=True) as db:
+                db.executemany(
+                    "UPDATE preview_bindings SET width=?, height=? "
+                    "WHERE source_sha=? AND variant=? AND blob_sha=?",
+                    backfills,
+                )
+        return updated
+
+    def pdf_page_png_with_hash(self, data, digest, page):
+        variant = f"pdf:v1:{int(page)}"
+        idx_name = f"pdf-page-v1-{int(page)}.sha256"
+        dims: tuple[int, int] | None = None
+        with self._review_lock(digest):
+            if getattr(self.store.pdf_page_png_with_hash, "__func__", self.store.pdf_page_png_with_hash) is not getattr(FileStore.pdf_page_png_with_hash, "__func__", FileStore.pdf_page_png_with_hash):
+                with self.db.transaction() as db:
+                    source(db, digest)
+                return self.store.pdf_page_png_with_hash(data, digest, page)
             with self.db.transaction() as db:
                 source(db, digest)
-            return self.store.upright_png(data, digest, exif, rotation)
+                row = db.execute(
+                    "SELECT blob_sha, width, height FROM preview_bindings WHERE source_sha=? AND variant=?",
+                    (digest, variant),
+                ).fetchone()
+            if row:
+                blob_sha, bw, bh = str(row[0]), row[1], row[2]
+                png = self.store.read_verified_upright_blob(digest, blob_sha)
+                if png is not None:
+                    dims = self._extract_png_size(png)
+                    if dims is not None and not (isinstance(bw, int) and isinstance(bh, int) and (bw, bh) == dims):
+                        with self.db.transaction(write=True) as db:
+                            db.execute(
+                                "UPDATE preview_bindings SET width=?, height=? "
+                                "WHERE source_sha=? AND variant=? AND blob_sha=?",
+                                (dims[0], dims[1], digest, variant, blob_sha),
+                            )
+                    result_pair = (png, blob_sha)
+                else:
+                    result_pair = None
+            else:
+                result_pair = None
+            if result_pair is None:
+                png = LocalOCR.pdf_page(data, page)
+                dims = self._extract_png_size(png)
+                sha = self.store.store_upright_blob(digest, png, idx_name)
+                with self.db.transaction(write=True) as db:
+                    source(db, digest)
+                    db.execute(
+                        "INSERT INTO preview_bindings(source_sha, variant, blob_sha, width, height) VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT(source_sha, variant) DO UPDATE SET "
+                        "blob_sha=excluded.blob_sha, width=excluded.width, height=excluded.height",
+                        (digest, variant, sha, dims[0] if dims else None, dims[1] if dims else None),
+                    )
+                result_pair = (png, sha)
+        self._sync_rendered_pdf_page_size(digest, int(page), dims)
+        return result_pair
 
     def pdf_page_png(self, data, digest, page):
-        with self._review_lock(digest):
-            with self.db.transaction() as db:
-                source(db, digest)
-            return self.store.pdf_page_png(data, digest, page)
+        return self.pdf_page_png_with_hash(data, digest, page)[0]
+
+    def _pdf_meta_lock(self, digest: str) -> Lock:
+        with self._meta_lock:
+            return self._pdf_inflight.setdefault(digest, Lock())
+
+    def pdf_pages_info(self, digest: str, data: bytes) -> dict:
+        if os.name != "nt":
+            return {"available": False, "page_count": None, "pages": []}
+        cur_pdf_fn = getattr(LocalOCR.pdf_page, "__func__", LocalOCR.pdf_page)
+        if cur_pdf_fn is not _ORIG_LOCAL_PDF_PAGE or subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            return {**json.loads(LocalOCR.pdf_page(data, 0)), "available": True}
+        with self._meta_lock:
+            cached = self._pdf_meta.get(digest)
+            if cached is not None:
+                self._pdf_meta.move_to_end(digest)
+                return {**cached, "pages": list(cached["pages"])}
+        with self._pdf_meta_lock(digest):
+            with self._meta_lock:
+                cached = self._pdf_meta.get(digest)
+                if cached is not None:
+                    self._pdf_meta.move_to_end(digest)
+                    return {**cached, "pages": list(cached["pages"])}
+            parsed = _fast_pdf_pages_info(data)
+            if parsed is None:
+                parsed = json.loads(LocalOCR.pdf_page(data, 0))
+            synced_pages = self._overlay_rendered_pdf_sizes(digest, parsed["pages"])
+            result = {**parsed, "pages": synced_pages, "available": True}
+            with self._meta_lock:
+                self._pdf_meta[digest] = result
+                while len(self._pdf_meta) > 1024:
+                    self._pdf_meta.popitem(last=False)
+            return {**result, "pages": list(result["pages"])}
 
     def check_upright(self, digest, copy_hash, version):
         record, _, info, mime, locked = self.file_image(digest, version)
@@ -406,7 +1033,7 @@ class Service:
     def _orientation_status(self, record, info, mime, locked):
         supported = mime in RASTER_TYPES.values() and not info.reason
         convert = supported and (info.needs_upright(record.rotation) or mime in ("image/tiff", "image/bmp"))
-        sha = self.store.upright_hash(record.sha256, info.exif, record.rotation) if convert else None
+        sha = self._bound_upright_hash(record.sha256, info.exif, record.rotation) if convert else None
         return {"rotation": record.rotation, "rotation_source": record.rotation_source,
                 "rotation_version": record.rotation_version, "exif_orientation": info.exif,
                 "supports_rotation": supported, "rotation_reason": None if supported else info.reason or "格式与原件不符",
@@ -423,10 +1050,29 @@ class Service:
         record, data, info, mime, locked = self.file_image(digest)
         status = self._orientation_status(record, info, mime, locked)
         if status["supports_rotation"]:
-            try:
-                self._check_image_codec(data)
-            except ValueError as exc:
-                status.update(supports_rotation=False, rotation_reason=str(exc))
+            can_cache = (
+                getattr(self._check_image_codec, "__func__", self._check_image_codec)
+                is getattr(Service._check_image_codec, "__func__", Service._check_image_codec)
+                and getattr(LocalOCR.run_bytes, "__func__", LocalOCR.run_bytes) is _ORIG_RUN_BYTES
+                and subprocess.run is _ORIG_SUBPROCESS_RUN
+            )
+            ok = False
+            if can_cache:
+                with self._meta_lock:
+                    ok = self._codec_ok.get(digest, False)
+                    if ok:
+                        self._codec_ok.move_to_end(digest)
+            if not ok:
+                try:
+                    self._check_image_codec(data)
+                except ValueError as exc:
+                    status.update(supports_rotation=False, rotation_reason=str(exc))
+                else:
+                    if can_cache:
+                        with self._meta_lock:
+                            self._codec_ok[digest] = True
+                            while len(self._codec_ok) > 1024:
+                                self._codec_ok.popitem(last=False)
         return status
 
     def set_orientation(self, digest, change):
@@ -439,9 +1085,9 @@ class Service:
             automatic = record.rotation if record.rotation_source == "auto" else record.auto_rotation
             angle = change.rotation if change.mode == "manual" else automatic
             if info.needs_upright(angle) or mime in ("image/tiff", "image/bmp"):
-                if self.store.upright_hash(digest, info.exif, angle):
+                if self._bound_upright_hash(digest, info.exif, angle):
                     self._check_image_codec(data)
-                self.store.upright_png(data, digest, info.exif, angle)
+                self._ensure_upright_png_locked(data, digest, info.exif, angle, verified=True)
             else:
                 self._check_image_codec(data)
             with self.db.transaction(write=True) as db:
@@ -761,55 +1407,325 @@ class Service:
             self._delete_expenses(db, ids)
         self._collect_copies()
 
-    def delete_file(self, digest: str):
-        with self._review_lock(digest):
-            with self.db.transaction(write=True) as db:
-                record = source(db, digest)
-                if self._material_sealed(db, digest):
-                    raise StateConflict("已封板事项包含此材料，请先解封后再删除")
-                links = db.execute("SELECT expense_id,copy_hash FROM attachments WHERE sha256=?", (digest,)).fetchall()
-                companions = [r[0] for r in db.execute(
-                    "SELECT DISTINCT ocr_copy_hash FROM recognition_jobs WHERE sha256=? AND ocr_copy_hash IS NOT NULL",
-                    (digest,))]
-                original = self.store.path(self.store.originals, digest)
-                self.store.check_cleanup_path(original)
-                for _, copy_hash in links:
-                    if copy_hash:
-                        self.store.check_cleanup_path(self.store.path(self.store.derived, copy_hash))
-                for companion in companions:
-                    self.store.check_cleanup_path(self.store.path(self.store.ocr_staging, companion))
-
-                # Discard dates supplied by the removed evidence. Recalculation
-                # below can pick a surviving receipt's date. A separately
-                # entered date on a draft with undated evidence must survive.
-                if record.event_date:
-                    db.execute("""UPDATE expenses SET expense_date=NULL WHERE auto_created AND expense_date=?
-                               AND id IN (SELECT expense_id FROM attachments WHERE sha256=?)""",
-                               (record.event_date.isoformat(), digest))
-                db.execute("DELETE FROM attachments WHERE sha256=?", (digest,))
-                bundles.prune(db)
-                for item_id, _ in links:
-                    db.execute("""DELETE FROM expenses WHERE id=? AND auto_created AND NOT sealed
-                               AND NOT (title_locked OR category_locked OR reason_locked OR amount_locked)
-                               AND reason='' AND manual_amount_cents IS NULL AND lock_evidence=''
-                               AND expense_date IS NULL
-                               AND NOT EXISTS (SELECT 1 FROM attachments WHERE expense_id=expenses.id)""",
-                               (item_id,))
-                db.execute("DELETE FROM recognition_jobs WHERE sha256=?", (digest,))
-                db.execute("DELETE FROM bundle_rejections WHERE left_sha=? OR right_sha=?", (digest, digest))
-                db.execute("DELETE FROM captures WHERE sha256=?", (digest,))
-                db.execute("DELETE FROM sources WHERE sha256=?", (digest,))
-                self._recalculate_all(db)
-
-            # Backup pins files under this same SQLite writer lock. Another
-            # process may already have reimported the original after our commit.
-            with self.db.transaction(write=True) as db:
-                if not db.execute("SELECT 1 FROM sources WHERE sha256=?", (digest,)).fetchone():
+    def _drain_retired_original(
+        self,
+        digest: str,
+        *,
+        expected_epochs: set[int] | None = None,
+        obligation_cleanup_ids: set[int] | None = None,
+        retry: bool = True,
+    ) -> None:
+        original = self.store.path(self.store.originals, digest)
+        cid_json = json.dumps(sorted(obligation_cleanup_ids)) if obligation_cleanup_ids is not None else None
+        backoffs = (0.002, 0.005, 0.01, 0.025, 0.05, 0.08, 0.12, None) if retry else (None,)
+        for delay in backoffs:
+            try:
+                with self.db.transaction(write=True) as db:
+                    if db.execute("SELECT 1 FROM sources WHERE sha256=?", (digest,)).fetchone():
+                        db.execute("DELETE FROM retired_originals WHERE sha256=?", (digest,))
+                        db.execute("DELETE FROM cleanup_obligations WHERE kind='original' AND digest=?", (digest,))
+                        settle_completed_cleanups(db)
+                        return
+                    if cid_json is not None:
+                        still_owed = db.execute(
+                            "SELECT 1 FROM cleanup_obligations "
+                            "WHERE kind='original' AND digest=? AND cleanup_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+                            (digest, cid_json),
+                        ).fetchone()
+                        if still_owed is None:
+                            return
+                    ret_row = db.execute(
+                        "SELECT import_epoch FROM retired_originals WHERE sha256=?",
+                        (digest,),
+                    ).fetchone()
+                    if ret_row is None:
+                        db.execute("DELETE FROM cleanup_obligations WHERE kind='original' AND digest=?", (digest,))
+                        settle_completed_cleanups(db)
+                        return
+                    ret_epoch = int(ret_row[0])
+                    if expected_epochs is not None and (ret_epoch == 0 or ret_epoch not in expected_epochs):
+                        return
                     self.store.unlink(original)
                     self.store.clear_upright(digest)
-            self._collect_copies()
-            for companion in companions:
-                self._cleanup_ocr_staging(companion)
+                    db.execute("DELETE FROM preview_bindings WHERE source_sha=?", (digest,))
+                    db.execute("DELETE FROM retired_originals WHERE sha256=?", (digest,))
+                    db.execute("DELETE FROM cleanup_obligations WHERE kind='original' AND digest=?", (digest,))
+                    settle_completed_cleanups(db)
+                return
+            except OSError as exc:
+                transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                if delay is None or not transient:
+                    raise
+                time.sleep(delay)
+
+    def _collect_retired_originals_best_effort(self) -> None:
+        with self.db.transaction() as db:
+            pending = [r[0] for r in db.execute("SELECT sha256 FROM retired_originals").fetchall()]
+        if not pending:
+            return
+        valid_pending = sorted({d for d in pending if isinstance(d, str) and _HEX64_RE.fullmatch(d)})
+        with ExitStack() as stack:
+            for digest in valid_pending:
+                stack.enter_context(self._review_lock(digest))
+            with self.db.transaction(write=True) as db:
+                prune_corrupt_retired_rows(db)
+                db.execute("DELETE FROM retired_originals WHERE sha256 IN (SELECT sha256 FROM sources)")
+                db.execute(
+                    "DELETE FROM cleanup_obligations WHERE kind='original' "
+                    "AND digest IN (SELECT sha256 FROM sources)"
+                )
+                rows = [r[0] for r in db.execute("SELECT sha256 FROM retired_originals").fetchall()]
+                cleaned: list[tuple[str]] = []
+                for digest in rows:
+                    try:
+                        self.store.unlink(self.store.path(self.store.originals, digest))
+                        self.store.clear_upright(digest)
+                        cleaned.append((digest,))
+                    except OSError as exc:
+                        transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                        if not transient:
+                            raise
+                if cleaned:
+                    db.executemany("DELETE FROM preview_bindings WHERE source_sha=?", cleaned)
+                    db.executemany("DELETE FROM retired_originals WHERE sha256=?", cleaned)
+                    db.executemany("DELETE FROM cleanup_obligations WHERE kind='original' AND digest=?", cleaned)
+                settle_completed_cleanups(db)
+
+    def delete_file(
+        self,
+        digest: str,
+        *,
+        op_id: str | None = None,
+        expected_import_epoch: int | None = None,
+    ):
+        if op_id is not None and expected_import_epoch is None:
+            raise ValueError("携带删除操作标识时必须同时指定入库代次")
+        target_cleanup_ids: set[int] = set()
+        target_epochs: set[int] = set()
+        deleted_now = False
+        source_still_live = False
+        already_completed = False
+        legacy_untracked_orig = False
+        need_orig = False
+        strict_copies: set[str] = set()
+        strict_ocr: set[str] = set()
+        with self._review_lock(digest):
+            with self.db.transaction(write=True) as db:
+                prior_op = (
+                    db.execute(
+                        "SELECT cleanup_id, sha256, import_epoch, completed "
+                        "FROM source_cleanups WHERE op_id=?",
+                        (op_id,),
+                    ).fetchone()
+                    if op_id is not None else None
+                )
+                try:
+                    record = source(db, digest)
+                except MissingRecord:
+                    record = None
+
+                def collect_active_cleanup(cid: int, ep: int) -> None:
+                    has_obl = db.execute(
+                        "SELECT 1 FROM cleanup_obligations WHERE cleanup_id=? LIMIT 1",
+                        (cid,),
+                    ).fetchone()
+                    if has_obl is None:
+                        db.execute("UPDATE source_cleanups SET completed=1 WHERE cleanup_id=?", (cid,))
+                    else:
+                        target_cleanup_ids.add(cid)
+                        if ep > 0:
+                            target_epochs.add(ep)
+
+                if prior_op is not None:
+                    if prior_op["sha256"] != digest:
+                        raise StateConflict("删除操作标识与目标材料不匹配")
+                    if expected_import_epoch is not None and prior_op["import_epoch"] != expected_import_epoch:
+                        raise StateConflict("删除操作标识与入库版本不匹配")
+                    if prior_op["completed"]:
+                        already_completed = True
+                    else:
+                        collect_active_cleanup(int(prior_op["cleanup_id"]), int(prior_op["import_epoch"]))
+                        if not target_cleanup_ids:
+                            already_completed = True
+                    source_still_live = record is not None
+                elif record is not None:
+                    cur_epoch = int(record.import_epoch or 1)
+                    if expected_import_epoch is not None and expected_import_epoch != cur_epoch:
+                        if expected_import_epoch > cur_epoch:
+                            raise StateConflict("材料入库版本已变更，请刷新后重试")
+                        old_rows = db.execute(
+                            "SELECT cleanup_id, import_epoch, completed FROM source_cleanups "
+                            "WHERE sha256=? AND import_epoch=?",
+                            (digest, expected_import_epoch),
+                        ).fetchall()
+                        for r in old_rows:
+                            if not r["completed"]:
+                                collect_active_cleanup(int(r[0]), int(r[1]))
+                        if not target_cleanup_ids:
+                            already_completed = True
+                        source_still_live = True
+                    else:
+                        if self._material_sealed(db, digest):
+                            raise StateConflict("已封板事项包含此材料，请先解封后再删除")
+                        links = db.execute("SELECT expense_id,copy_hash FROM attachments WHERE sha256=?", (digest,)).fetchall()
+                        copies = sorted({copy_hash for _, copy_hash in links if copy_hash})
+                        companions = [r[0] for r in db.execute(
+                            "SELECT DISTINCT ocr_copy_hash FROM recognition_jobs WHERE sha256=? AND ocr_copy_hash IS NOT NULL",
+                            (digest,))]
+                        original = self.store.path(self.store.originals, digest)
+                        self.store.check_cleanup_path(original)
+                        for copy_hash in copies:
+                            self.store.check_cleanup_path(self.store.path(self.store.derived, copy_hash))
+                        for companion in companions:
+                            self.store.check_cleanup_path(self.store.path(self.store.ocr_staging, companion))
+
+                        if record.event_date:
+                            db.execute("""UPDATE expenses SET expense_date=NULL WHERE auto_created AND expense_date=?
+                                       AND id IN (SELECT expense_id FROM attachments WHERE sha256=?)""",
+                                       (record.event_date.isoformat(), digest))
+                        db.execute("DELETE FROM attachments WHERE sha256=?", (digest,))
+                        bundles.prune(db)
+                        for item_id, _ in links:
+                            db.execute("""DELETE FROM expenses WHERE id=? AND auto_created AND NOT sealed
+                                       AND NOT (title_locked OR category_locked OR reason_locked OR amount_locked)
+                                       AND reason='' AND manual_amount_cents IS NULL AND lock_evidence=''
+                                       AND expense_date IS NULL
+                                       AND NOT EXISTS (SELECT 1 FROM attachments WHERE expense_id=expenses.id)""",
+                                       (item_id,))
+                        db.execute("DELETE FROM recognition_jobs WHERE sha256=?", (digest,))
+                        db.execute("DELETE FROM bundle_rejections WHERE left_sha=? OR right_sha=?", (digest, digest))
+                        db.execute("DELETE FROM captures WHERE sha256=?", (digest,))
+                        db.execute("DELETE FROM preview_bindings WHERE source_sha=?", (digest,))
+                        db.execute("DELETE FROM sources WHERE sha256=?", (digest,))
+                        db.execute(
+                            "INSERT INTO retired_originals(sha256, import_epoch) VALUES (?, ?) "
+                            "ON CONFLICT(sha256) DO UPDATE SET import_epoch=excluded.import_epoch",
+                            (digest, cur_epoch),
+                        )
+                        owned_copies = [
+                            c_sha for c_sha in copies
+                            if not db.execute("SELECT 1 FROM attachments WHERE copy_hash=? LIMIT 1", (c_sha,)).fetchone()
+                        ]
+                        owned_companions = [
+                            o_sha for o_sha in companions
+                            if not db.execute(
+                                "SELECT 1 FROM recognition_jobs WHERE ocr_copy_hash=? AND status IN ('queued', 'running') LIMIT 1",
+                                (o_sha,),
+                            ).fetchone()
+                        ]
+                        cur = db.execute(
+                            "INSERT INTO source_cleanups(sha256, import_epoch, op_id, copies_json, ocr_json, completed) "
+                            "VALUES (?, ?, ?, ?, ?, 0)",
+                            (digest, cur_epoch, op_id, json.dumps(owned_copies), json.dumps(owned_companions)),
+                        )
+                        new_cid = int(cur.lastrowid)
+                        db.execute("DELETE FROM cleanup_obligations WHERE kind='original' AND digest=?", (digest,))
+                        db.execute("INSERT INTO cleanup_obligations VALUES (?, 'original', ?)", (new_cid, digest))
+                        for c_sha in owned_copies:
+                            db.execute("INSERT OR IGNORE INTO retired_copies VALUES (?)", (c_sha,))
+                            db.execute("DELETE FROM cleanup_obligations WHERE kind='copy' AND digest=?", (c_sha,))
+                            db.execute("INSERT INTO cleanup_obligations VALUES (?, 'copy', ?)", (new_cid, c_sha))
+                        for o_sha in owned_companions:
+                            db.execute("INSERT OR IGNORE INTO retired_ocr_staging VALUES (?)", (o_sha,))
+                            db.execute("DELETE FROM cleanup_obligations WHERE kind='ocr' AND digest=?", (o_sha,))
+                            db.execute("INSERT INTO cleanup_obligations VALUES (?, 'ocr', ?)", (new_cid, o_sha))
+                        settle_completed_cleanups(db)
+                        target_cleanup_ids.add(new_cid)
+                        target_epochs.add(cur_epoch)
+                        self._recalculate_all(db)
+                        deleted_now = True
+                else:
+                    if expected_import_epoch is not None:
+                        pending_rows = db.execute(
+                            "SELECT cleanup_id, import_epoch, completed FROM source_cleanups "
+                            "WHERE sha256=? AND import_epoch=?",
+                            (digest, expected_import_epoch),
+                        ).fetchall()
+                        if not pending_rows:
+                            raise MissingRecord("文件不存在")
+                        for r in pending_rows:
+                            if not r["completed"]:
+                                collect_active_cleanup(int(r[0]), int(r[1]))
+                        if not target_cleanup_ids:
+                            already_completed = True
+                    else:
+                        pending_rows = db.execute(
+                            "SELECT cleanup_id, import_epoch FROM source_cleanups WHERE sha256=? AND completed=0",
+                            (digest,),
+                        ).fetchall()
+                        has_retired_orig = db.execute("SELECT 1 FROM retired_originals WHERE sha256=?", (digest,)).fetchone() is not None
+                        if not pending_rows and not has_retired_orig:
+                            raise MissingRecord("文件不存在")
+                        for r in pending_rows:
+                            collect_active_cleanup(int(r[0]), int(r[1]))
+                        if not target_cleanup_ids and has_retired_orig:
+                            legacy_untracked_orig = True
+                        elif not target_cleanup_ids:
+                            already_completed = True
+
+                if target_cleanup_ids:
+                    for kind, target_digest in db.execute(
+                        "SELECT DISTINCT kind, digest FROM cleanup_obligations "
+                        "WHERE cleanup_id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(sorted(target_cleanup_ids)),),
+                    ).fetchall():
+                        if kind == "original":
+                            need_orig = True
+                        elif kind == "copy":
+                            strict_copies.add(target_digest)
+                        elif kind == "ocr":
+                            strict_ocr.add(target_digest)
+                    if not need_orig and not strict_copies and not strict_ocr and not deleted_now:
+                        already_completed = True
+                elif legacy_untracked_orig:
+                    need_orig = True
+
+            if already_completed:
+                return
+
+            if deleted_now or not source_still_live:
+                with self._meta_lock:
+                    self._pdf_meta.pop(digest, None)
+                    self._codec_ok.pop(digest, None)
+
+            first_err: OSError | None = None
+            if need_orig:
+                try:
+                    self._drain_retired_original(
+                        digest,
+                        expected_epochs=target_epochs if not legacy_untracked_orig else None,
+                        obligation_cleanup_ids=target_cleanup_ids if not legacy_untracked_orig else None,
+                        retry=True,
+                    )
+                except OSError as exc:
+                    first_err = exc
+            if strict_copies or deleted_now:
+                try:
+                    self._collect_copies(
+                        only_digests=strict_copies if not deleted_now else None,
+                        strict_digests=strict_copies,
+                        obligation_cleanup_ids=target_cleanup_ids,
+                        retry=True,
+                    )
+                except OSError as exc:
+                    if first_err is None:
+                        first_err = exc
+            if strict_ocr or deleted_now:
+                try:
+                    self._collect_ocr_staging(
+                        only_digests=strict_ocr if not deleted_now else None,
+                        strict_digests=strict_ocr,
+                        obligation_cleanup_ids=target_cleanup_ids,
+                        retry=True,
+                    )
+                except OSError as exc:
+                    if first_err is None:
+                        first_err = exc
+            if first_err is not None:
+                raise first_err
+            if target_cleanup_ids:
+                with self.db.transaction(write=True) as db:
+                    settle_completed_cleanups(db)
 
     def sync_state(self):
         with self.db.transaction() as db:
@@ -892,7 +1808,7 @@ class Service:
             self._recalculate_all(db)
 
     @staticmethod
-    def _graph(db, item_id=None):
+    def _graph_with_conflicts(db, item_id=None):
         all_sources = sources(db)
         by_hash = {s.sha256: s for s in all_sources}
         items = ([expense(db, item_id)] if item_id is not None else
@@ -908,7 +1824,7 @@ class Service:
             copy = Copy(row["copy_hash"], row["copy_mode"]) if row["copy_hash"] else None
             linked[link.expense_id].append(ExportFile(by_hash[link.sha256], link, copy))
         groups = defaultdict(list)
-        transactions = bundles.transactions(db)
+        transactions = bundles.transactions(db, by_hash=by_hash)
         warnings = duplicate_payment_warnings(transactions)
         auto_members = {r[0] for r in db.execute("SELECT sha256 FROM auto_bundle_members")}
         conflicts = {n for n, r in invoice_index(all_sources).items() if r["conflict"]}
@@ -919,15 +1835,20 @@ class Service:
         for item in items:
             if item.auto_created:
                 linked[item.id].sort(key=lambda f: f.source.sha256)
-        return all_sources, [ExportItem(item, linked[item.id], groups[item.id]) for item in items]
+        return all_sources, [ExportItem(item, linked[item.id], groups[item.id]) for item in items], conflicts
 
-    def items(self, item_id=None):
-        with self.db.transaction() as db:
-            all_sources, entries = self._graph(db, item_id)
-            covered = defaultdict(set)
-            for owner, _, digest in bundles.covered_payments(db):
-                covered[owner].add(digest)
-        conflicts = {n for n, record in invoice_index(all_sources).items() if record["conflict"]}
+    @classmethod
+    def _graph(cls, db, item_id=None):
+        all_sources, entries, _ = cls._graph_with_conflicts(db, item_id)
+        return all_sources, entries
+
+    @classmethod
+    def _items_from_db(cls, db, item_id=None):
+        _, entries, conflicts = cls._graph_with_conflicts(db, item_id)
+        covered = defaultdict(set)
+        for owner, _, digest in bundles.covered_payments(db):
+            covered[owner].add(digest)
+        lock_messages = {"关联支付凭证已变更，请重新核对锁定", "锁定金额与支付实付不一致"}
         result = []
         for e in entries:
             files = [f.source for f in e.files]
@@ -936,7 +1857,6 @@ class Service:
                              if bills and not conflicts.intersection(bills)
                              and all(f.invoice and f.status == "parsed" for f in files if f.role == "invoice") else None)
             # A stale manual lock can be corrected if every debit is still supported.
-            lock_messages = {"关联支付凭证已变更，请重新核对锁定", "锁定金额与支付实付不一致"}
             review_total = e.item.confirmed_amount_cents
             if (review_total is None and e.transactions and e.item.amount_locked
                     and set(e.item.payment_warning.split("；")) <= lock_messages
@@ -949,6 +1869,60 @@ class Service:
                                       {f.source.sha256: f.link.transaction_id for f in e.files}),
                                attachments=[dict(**f.link.model_dump(), derived=f.copy) for f in e.files]))
         return result
+
+    def items(self, item_id=None):
+        with self.db.transaction() as db:
+            return self._items_from_db(db, item_id)
+
+    def _read_cached_json(
+        self, kind: str, domain_meta_key: str | None, compute: Callable[[sqlite3.Connection], bytes]
+    ) -> tuple[bytes, int]:
+        with self.db.transaction() as db:
+            row = db.execute("SELECT revision FROM workspace_revision WHERE id=1").fetchone()
+            if row is None:
+                raise sqlite3.IntegrityError("工作区版本元数据缺失")
+            ws_rev = int(row[0])
+            if not self.db.has_revision_triggers:
+                return compute(db), ws_rev
+            if domain_meta_key is not None:
+                drow = db.execute("SELECT int_value FROM runtime_meta WHERE key=?", (domain_meta_key,)).fetchone()
+                domain_rev = int(drow[0]) if drow is not None else ws_rev
+            else:
+                domain_rev = ws_rev
+            key = (id(self.db), self.db.init_epoch, kind, domain_rev)
+            with self._snap_lock:
+                cached = self._snap_cache.get(key)
+                if cached is not None:
+                    self._snap_cache.move_to_end(key)
+                    return cached, ws_rev
+            payload = compute(db)
+            with self._snap_lock:
+                self._snap_cache[key] = payload
+                while len(self._snap_cache) > 12:
+                    self._snap_cache.popitem(last=False)
+            return payload, ws_rev
+
+    def files_json_with_revision(self) -> tuple[bytes, int]:
+        return self._read_cached_json("files", "sources_rev", lambda db: _SOURCE_LIST_ADAPTER.dump_json(sources(db), by_alias=True))
+
+    def items_json_with_revision(self) -> tuple[bytes, int]:
+        return self._read_cached_json("expenses", "expenses_rev", lambda db: _ANY_JSON_ADAPTER.dump_json(self._items_from_db(db, None)))
+
+    def suggestions_json_with_revision(self) -> tuple[bytes, int]:
+        return self._read_cached_json(
+            "suggestions",
+            None,
+            lambda db: _ANY_JSON_ADAPTER.dump_json([proposal.card() for proposal in bundles.proposals(db)]),
+        )
+
+    def files_json(self) -> bytes:
+        return self.files_json_with_revision()[0]
+
+    def items_json(self) -> bytes:
+        return self.items_json_with_revision()[0]
+
+    def suggestions_json(self) -> bytes:
+        return self.suggestions_json_with_revision()[0]
 
     def legacy_detail(self, item_id):
         # The original single-item endpoint exposed the manually reviewed value on a mismatch.
@@ -1252,19 +2226,22 @@ class Service:
         with self.db.transaction() as db:
             if expense(db, item_id).sealed:
                 return []
-            protected = bundles.protected_owners(db)
+            all_sources = sources(db)
+            by_hash = {s.sha256: s for s in all_sources}
+            protected = bundles.protected_owners(db, by_hash=by_hash)
             owners = defaultdict(set)
             for owner, digest in db.execute("SELECT expense_id,sha256 FROM attachments"):
                 owners[digest].add(owner)
+            titles = {r["id"]: r["title"] for r in db.execute("SELECT id, title FROM expenses")}
             free, drafts = [], []
-            for record in sources(db):
+            for record in all_sources:
                 origin = owners[record.sha256]
                 if not origin:
                     free.append({"file": record, "draft_title": None})
                 elif item_id not in origin and not origin & protected:
                     owner = self._singleton_draft(db, record, item_id)
                     if owner:
-                        drafts.append({"file": record, "draft_title": expense(db, owner).title})
+                        drafts.append({"file": record, "draft_title": titles[owner]})
             return free + drafts
 
     def ignore_candidate(self, item_id, digest, ignore):
@@ -1279,8 +2256,15 @@ class Service:
     def ignored_candidates(self, item_id):
         with self.db.transaction() as db:
             expense(db, item_id)
-            return [source_from_row(r) for r in db.execute("""SELECT s.* FROM ignored_candidates
-                    JOIN sources s USING(sha256) WHERE expense_id=? ORDER BY ignored_candidates.rowid""", (item_id,))]
+            return [
+                source_from_row(r)
+                for r in db.execute(
+                    "SELECT s.role, s.parse_json, e.import_epoch FROM ignored_candidates "
+                    "JOIN sources s USING(sha256) LEFT JOIN source_epochs e USING(sha256) "
+                    "WHERE expense_id=? ORDER BY ignored_candidates.rowid",
+                    (item_id,),
+                )
+            ]
 
     def adjust_scope(self, item_id, digest, tx, expected_tx, *, preview):
         with self.db.transaction(write=True) as db:
@@ -1325,13 +2309,22 @@ class Service:
                 return []
             rows = db.execute("""SELECT * FROM expenses WHERE NOT sealed AND id NOT IN
                               (SELECT expense_id FROM attachments WHERE sha256=? UNION
-                               SELECT expense_id FROM ignored_candidates WHERE sha256=?) ORDER BY rowid""", (digest, digest))
+                               SELECT expense_id FROM ignored_candidates WHERE sha256=?) ORDER BY rowid""", (digest, digest)).fetchall()
+            if not rows:
+                return []
             blocked = bundles.rejections(db)
+            cand_ids = [r["id"] for r in rows]
+            attached_by_item = defaultdict(list)
+            for row in db.execute(
+                "SELECT a.expense_id, s.role, s.parse_json FROM attachments a JOIN sources s USING(sha256) "
+                "WHERE a.expense_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(cand_ids),),
+            ):
+                attached_by_item[row["expense_id"]].append(source_from_row(row))
             result = []
             for r in rows:
                 item = ExpenseItem(**dict(r))
-                attached = [source_from_row(row) for row in db.execute("""SELECT s.* FROM attachments
-                            JOIN sources s USING(sha256) WHERE expense_id=?""", (item.id,))]
+                attached = attached_by_item[item.id]
                 if matches(item, record, attached) and not denied({digest}, {f.sha256 for f in attached}, blocked):
                     result.append(item)
             return result
@@ -1568,16 +2561,25 @@ class Service:
         cleaned = token.strip()
         digest = hash_token(cleaned)
         now = _utc_now()
+        query = (
+            "SELECT * FROM devices WHERE revoked_at IS NULL AND (token_hash=? OR device_id="
+            "(SELECT device_id FROM browser_tokens WHERE token_hash=?))"
+        )
+        with self.db.transaction() as db:
+            row = db.execute(query, (digest, digest)).fetchone()
+        if row is None:
+            raise DeviceAuthError("设备配对凭据无效或已吊销")
+        if row["last_seen_at"] == now:
+            return self._device_from_row(row)
         with self.db.transaction(write=True) as db:
-            row = db.execute(
-                "SELECT * FROM devices WHERE revoked_at IS NULL AND (token_hash=? OR device_id="
-                "(SELECT device_id FROM browser_tokens WHERE token_hash=?))",
-                (digest, digest),
-            ).fetchone()
+            row = db.execute(query, (digest, digest)).fetchone()
             if row is None:
                 raise DeviceAuthError("设备配对凭据无效或已吊销")
-            db.execute("UPDATE devices SET last_seen_at=? WHERE device_id=?", (now, row["device_id"]))
-            row = db.execute("SELECT * FROM devices WHERE device_id=?", (row["device_id"],)).fetchone()
+            if row["last_seen_at"] != now:
+                row = db.execute(
+                    "UPDATE devices SET last_seen_at=? WHERE device_id=? RETURNING *",
+                    (now, row["device_id"]),
+                ).fetchone()
         return self._device_from_row(row)
 
     @staticmethod
@@ -1600,11 +2602,14 @@ class Service:
             pass
         return found
 
-    def _capture_receipt(self, db, row, *, file_reused: bool = False) -> CaptureReceipt:
-        job = db.execute(
-            "SELECT status, error FROM recognition_jobs WHERE sha256=? ORDER BY id DESC LIMIT 1",
-            (row["sha256"],),
-        ).fetchone()
+    def _capture_receipt(self, db, row, *, file_reused: bool = False, jobs_by_sha: dict | None = None) -> CaptureReceipt:
+        if jobs_by_sha is not None:
+            job = jobs_by_sha.get(row["sha256"])
+        else:
+            job = db.execute(
+                "SELECT status, error FROM recognition_jobs WHERE sha256=? ORDER BY id DESC LIMIT 1",
+                (row["sha256"],),
+            ).fetchone()
         if job is not None:
             job_status, job_error = job["status"], job["error"]
         else:
@@ -1636,7 +2641,8 @@ class Service:
                 (ocr_copy_hash,),
             ).fetchone()
             if active is None:
-                self.store.unlink(self.store.path(self.store.ocr_staging, ocr_copy_hash))
+                db.execute("INSERT OR IGNORE INTO retired_ocr_staging VALUES (?)", (ocr_copy_hash,))
+        self._collect_ocr_staging(retry=False)
 
     def capture_file(
         self,
@@ -1686,7 +2692,11 @@ class Service:
                 if ocr_image is not None and preview_type(ocr_image) != "image/png":
                     raise ValueError("ocr_image 必须是 PNG 图片")
 
-                existing_src_row = db.execute("SELECT role, parse_json FROM sources WHERE sha256=?", (digest,)).fetchone()
+                existing_src_row = db.execute(
+                    "SELECT s.role, s.parse_json, e.import_epoch "
+                    "FROM sources s LEFT JOIN source_epochs e USING(sha256) WHERE s.sha256=?",
+                    (digest,),
+                ).fetchone()
                 file_reused = existing_src_row is not None
                 needs_job = False
                 if existing_src_row is None:
@@ -1804,7 +2814,18 @@ class Service:
                 f"SELECT * FROM captures{where} ORDER BY received_at DESC, rowid DESC LIMIT ?",
                 (origin, bounded) if origin is not None else (bounded,),
             ).fetchall()
-            return [self._capture_receipt(db, row) for row in rows]
+            if not rows:
+                return []
+            digests = list({row["sha256"] for row in rows})
+            jobs_by_sha = {
+                r["sha256"]: r
+                for r in db.execute(
+                    "SELECT sha256, status, error FROM recognition_jobs WHERE id IN ("
+                    "SELECT MAX(id) FROM recognition_jobs WHERE sha256 IN (SELECT value FROM json_each(?)) GROUP BY sha256)",
+                    (json.dumps(digests),),
+                )
+            }
+            return [self._capture_receipt(db, row, jobs_by_sha=jobs_by_sha) for row in rows]
 
     def _enhance_image(self, local, data, companion):
         digest = local.sha256
@@ -1986,6 +3007,13 @@ class Service:
         return previous.model_copy(update={**updates, "extracted_facts": facts})
 
     def process_next_job(self) -> bool:
+        with self.db.transaction() as db:
+            has_candidate = db.execute(
+                "SELECT 1 FROM recognition_jobs q WHERE status='queued' AND NOT EXISTS "
+                "(SELECT 1 FROM recognition_jobs r WHERE r.sha256=q.sha256 AND r.status='running') LIMIT 1"
+            ).fetchone()
+        if has_candidate is None:
+            return False
         now = _utc_now()
         with self.db.transaction(write=True) as db:
             job = db.execute(
@@ -2021,9 +3049,13 @@ class Service:
                 parsed = (inspect_source(data, src.original_name, digest, self.store, self.ocr, src.format, orientation=src)
                           if job["orientation_version"] == src.rotation_version else None)
             elif job["local_repair"]:
-                ocr_path = self.store.path(self.store.ocr_staging, ocr_copy_hash) if first_capture and ocr_copy_hash else None
-                local = inspect_source(data, src.original_name, digest, self.store, self.ocr, src.format, orientation=src,
-                                       requested_role=src.role if src.manual_role else None, ocr_image_path=ocr_path)
+                with self.store.pinned_ocr_staging(ocr_copy_hash if first_capture else None) as (ocr_path, companion_bytes):
+                    local = inspect_source(
+                        data, src.original_name, digest, self.store, self.ocr, src.format,
+                        orientation=src, requested_role=src.role if src.manual_role else None,
+                        ocr_image_path=ocr_path, ocr_image_bytes=companion_bytes,
+                        _ocr_image_pinned=ocr_path is not None,
+                    )
                 repaired = merge_background_parse(src, local, first_capture=True) if first_capture else self._repair_fields(src, local)
                 parsed = repaired if src.manually_verified else self._with_direction(repaired, local, src)
             elif job["text_only"]:
@@ -2035,14 +3067,18 @@ class Service:
                 changed = result.status == "parsed" and {result.role, src.role} == {"invoice", "detail"}
                 parsed = SourceFile.model_validate(src.model_dump() | result.model_dump()) if changed else None
             else:
-                ocr_path = self.store.path(self.store.ocr_staging, ocr_copy_hash) if ocr_copy_hash else None
                 config = self.settings.load().text_llm
                 ocr_text = []
-                parsed = inspect_source(data, src.original_name, digest, self.store, self.ocr, src.format,
-                                        orientation=src, ocr_image_path=ocr_path, collect_ocr=ocr_text.append if config.enabled else None)
-                parsed = parsed.model_copy(update={"role_version": src.role_version})
-                if not job["title_only"] and src.format not in PARSERS:
-                    parsed = self._enhance_image(parsed, data, ocr_path)
+                with self.store.pinned_ocr_staging(ocr_copy_hash) as (ocr_path, companion_bytes):
+                    parsed = inspect_source(
+                        data, src.original_name, digest, self.store, self.ocr, src.format,
+                        orientation=src, ocr_image_path=ocr_path, ocr_image_bytes=companion_bytes,
+                        _ocr_image_pinned=ocr_path is not None,
+                        collect_ocr=ocr_text.append if config.enabled else None,
+                    )
+                    parsed = parsed.model_copy(update={"role_version": src.role_version})
+                    if not job["title_only"] and src.format not in PARSERS:
+                        parsed = self._enhance_image(parsed, data, companion_bytes)
                 if not job["title_only"] and ocr_text and needs_assist(parsed) and not src.manually_verified:
                     before_text = parsed
                     try:

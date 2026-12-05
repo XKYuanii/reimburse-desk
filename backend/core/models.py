@@ -123,12 +123,14 @@ class SourceFile(ParseResult):
     original_name: str
     format: str
     manual_role: bool = False
+    import_epoch: int | None = None
 
     def source_json(self, *, diagnostics=True) -> str:
         # Keep the v18 field order and nulls for existing fields. Diagnostic codes
         # are optional storage metadata and never part of a transaction fingerprint.
         codes = ("llm_error_code", "text_llm_notice_code")
-        return self.model_dump_json(exclude={key for key in codes if not diagnostics or getattr(self, key) is None})
+        excluded = {"import_epoch", *(key for key in codes if not diagnostics or getattr(self, key) is None)}
+        return self.model_dump_json(exclude=excluded)
 
     @property
     def payment_exceptions(self) -> list[str]:

@@ -3,7 +3,8 @@ import { ComparisonPdf } from './components/ComparisonPdf'
 import { RoleSelect } from './components/RoleSelect'
 import { comparisonPartner, expenseOriginals } from './expenseOriginals'
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ApiError, canPreview, errorText, expenseProgress, get, isReadyForSubmission, mutate, progressNames, request, type Expense, type Orientation, type SourceFile } from './api'
+import { ApiError, canPreview, captureSessionIdentity, errorText, expenseProgress, get, isReadyForSubmission, isSessionIdentityCurrent, mutate, progressNames, readResponseBlob, readResponseJson, request, type Expense, type Orientation, type SessionIdentity, type SourceFile } from './api'
+import { peekCachedBlob, previewCacheKey, recordCachedBlobSize, releaseObjectUrl, revalidateOrFetchBlob } from './previewCache'
 
 import { isDesktop, localWorkspace, openOriginalFile, openUprightFile } from './desktop/bridge'
 
@@ -18,9 +19,7 @@ export function OpenPreviewFile({url, label, open, className = 'text-button'}: {
 }
 
 // Chromium's PDF viewer and newly opened tabs may still be taking a reference to the blob.
-function releasePreview(url: string) {
-  if (url) window.setTimeout(()=>URL.revokeObjectURL(url), 1500)
-}
+const releasePreview = releaseObjectUrl
 
 export function FileOriginal({file, close}: {file: SourceFile; close: (viewed: boolean) => void}) {
   const [viewed,setViewed] = useState(false)
@@ -43,16 +42,17 @@ function OriginalFileContent({file, viewed, downloaded}: {
   useEffect(() => {
     setError('')
     const abort = new AbortController()
+    const mountSid = captureSessionIdentity()
     let objectUrl = ''
     async function load() {
-      const data = await (await request('/files/' + file.sha256 + '/original', {signal: abort.signal})).blob()
+      const data = await readResponseBlob(await request('/files/' + file.sha256 + '/original', {signal: abort.signal}))
       const content = file.format === 'xml' ? await data.text() : ''
-      if (!abort.signal.aborted) {
+      if (!abort.signal.aborted && isSessionIdentityCurrent(mountSid)) {
         objectUrl = URL.createObjectURL(data)
         setUrl(objectUrl); setXml(content); viewed?.(!!content)
       }
     }
-    void load().catch(e => { if (!abort.signal.aborted) setError(errorText(e)) })
+    void load().catch(e => { if (!abort.signal.aborted && isSessionIdentityCurrent(mountSid)) setError(errorText(e)) })
     return () => { abort.abort(); if (objectUrl) window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500) }
   }, [file.sha256, file.format, viewed, retry])
   return <div className="form-body">
@@ -67,7 +67,7 @@ interface PreviewProps {
   file: SourceFile; label: string; refresh: () => Promise<void>; locked?: boolean; thumbnail?: boolean; inline?: boolean
   itemId?: string; candidate?:boolean; defer?: boolean
 }
-interface PreviewAsset { blob: Blob; url: string; pdf: boolean; size?:{width:number; height:number}; hash: string|null; version: number }
+interface PreviewAsset { key: string; path: string; blob: Blob; url: string; pdf: boolean; size?:{width:number; height:number}; hash: string|null; version: number; etag: string|null; sid: SessionIdentity }
 type ComparisonScope = { owner: string; hashes: string[] }
 type SelectedPreview = {scope?: ComparisonScope; digest: string; secondary?: string; itemId?: string; candidate?:boolean; label: string; seed: PreviewAsset|null; locked: boolean}
 const PreviewContext = createContext<((selected: SelectedPreview) => void)|null>(null)
@@ -124,49 +124,115 @@ export function PreviewProvider({ files, items, currentItemId, route, refresh, c
   </PreviewContext.Provider></DismissComparison.Provider>
 }
 
+function sameSession(a: SessionIdentity, b: SessionIdentity) {
+  return a.gen === b.gen && a.scope === b.scope && a.cred === b.cred
+}
+
 function usePreviewAsset(path: string, version: number, load: boolean, retry: number,
                          refresh: PreviewProps['refresh'], seed: PreviewAsset|null = null) {
   const [asset,setAsset] = useState<PreviewAsset|null>(null)
-  const [error,setError] = useState('')
+  const [errState,setErrState] = useState<{key:string; text:string}|null>(null)
+  const activeRef = useRef<{url:string; path:string; sid:SessionIdentity}|null>(null)
+  useEffect(() => () => {
+    if (activeRef.current) {
+      releasePreview(activeRef.current.url)
+      activeRef.current = null
+    }
+  }, [])
+  const sid = captureSessionIdentity()
+  const cacheKey = previewCacheKey(path + '/preview', version, sid)
+  const hasCurrentError = load && errState?.key === cacheKey
+  const validAsset = load && !hasCurrentError && asset && asset.path === path && sameSession(asset.sid, sid) && isSessionIdentityCurrent(asset.sid) ? asset : null
+  const error = hasCurrentError ? errState.text : ''
+  const currentVersionAsset = validAsset?.version === version ? validAsset : null
+  const layoutSize = currentVersionAsset?.size ?? peekCachedBlob(cacheKey, sid)?.size ?? (seed && seed.path === path && seed.version === version && sameSession(seed.sid, sid) && isSessionIdentityCurrent(seed.sid) ? seed.size : undefined)
   useEffect(()=>{
-    if (!load) { setAsset(null); setError(''); return }
+    if (!load) {
+      if (activeRef.current) {
+        releasePreview(activeRef.current.url)
+        activeRef.current = null
+      }
+      setAsset(null)
+      setErrState(null)
+      return
+    }
     const abort = new AbortController()
-    let pendingUrl = ''
-    setError('')
+    const mountSid = captureSessionIdentity()
+    const key = previewCacheKey(path + '/preview', version, mountSid)
+    if (activeRef.current && (activeRef.current.path !== path || !sameSession(activeRef.current.sid, mountSid) || !isSessionIdentityCurrent(activeRef.current.sid))) {
+      releasePreview(activeRef.current.url)
+      activeRef.current = null
+    }
+    setAsset(prev => (prev && prev.path === path && sameSession(prev.sid, mountSid) && isSessionIdentityCurrent(prev.sid) ? prev : null))
+    setErrState(null)
+    let tempUrl = ''
     async function fetchAsset() {
       try {
-        const cached = !retry && seed?.version===version ? seed : null
-        const response = cached ? null : await request(path+'/preview?rotation_version='+version,{signal:abort.signal})
-        const blob = cached?.blob ?? await response!.blob()
-        if (abort.signal.aborted) return
-        pendingUrl = URL.createObjectURL(blob)
-        const pdf = blob.type==='application/pdf'
-        let size
-        if (!pdf) {
+        const verified = await revalidateOrFetchBlob({
+          cacheKey: key,
+          urlPath: path + '/preview?rotation_version=' + version,
+          version,
+          decodeSize: false,
+          bypassCache: retry > 0,
+          signal: abort.signal,
+        })
+        if (abort.signal.aborted || !isSessionIdentityCurrent(mountSid)) return
+        tempUrl = URL.createObjectURL(verified.blob)
+        let size = verified.size
+        if (!verified.pdf) {
           const img = new Image()
-          img.src = pendingUrl
+          img.src = tempUrl
           await img.decode()
-          size={width:img.naturalWidth,height:img.naturalHeight}
+          if (abort.signal.aborted || !isSessionIdentityCurrent(mountSid)) return
+          if (!size) {
+            size = { width: img.naturalWidth, height: img.naturalHeight }
+            recordCachedBlobSize(key, mountSid, size)
+          }
         }
-        if (abort.signal.aborted) return
-        setAsset({blob,url:pendingUrl,pdf,size,hash:cached?.hash ?? response?.headers.get('X-Upright-SHA256') ?? null,version})
-        pendingUrl = ''
+        const promotedUrl = tempUrl
+        tempUrl = ''
+        if (activeRef.current && activeRef.current.url !== promotedUrl) {
+          releasePreview(activeRef.current.url)
+        }
+        activeRef.current = { url: promotedUrl, path, sid: verified.sid }
+        setAsset({
+          key,
+          path,
+          blob: verified.blob,
+          url: promotedUrl,
+          pdf: verified.pdf,
+          size,
+          hash: verified.hash,
+          version: verified.version,
+          etag: verified.etag,
+          sid: verified.sid,
+        })
       } catch(e) {
-        if (!abort.signal.aborted) {
-          setError(errorText(e))
+        if (tempUrl) {
+          releasePreview(tempUrl)
+          tempUrl = ''
+        }
+        if (!abort.signal.aborted && isSessionIdentityCurrent(mountSid)) {
+          if (activeRef.current) {
+            releasePreview(activeRef.current.url)
+            activeRef.current = null
+          }
+          setAsset(null)
+          setErrState({key, text: errorText(e)})
           if (e instanceof ApiError && e.status===409) await refresh()
         }
-      } finally { releasePreview(pendingUrl) }
+      }
     }
     void fetchAsset()
     return ()=>{
       abort.abort()
-      releasePreview(pendingUrl)
-      pendingUrl=''
+      if (tempUrl) {
+        releasePreview(tempUrl)
+        tempUrl = ''
+      }
     }
-  },[path,version,load,retry,refresh,seed])
-  useEffect(()=>()=>releasePreview(asset?.url ?? ''),[asset])
-  return {asset:asset ?? seed,error}
+  },[cacheKey,path,version,load,retry,refresh])
+  return {asset:validAsset,error,layoutSize}
 }
 
 function previewContent(asset: PreviewAsset|null, label: string, expanded: boolean, angle = 0) {
@@ -216,9 +282,9 @@ function ComparisonAsset(props:ComparisonProps) {
 function ComparisonPreview({file, refresh, layout, page=1}: ComparisonProps & {page?:number}) {
   const [retry,setRetry] = useState(0)
   const version = file.rotation_version ?? 0
-  const {asset,error} = usePreviewAsset('/files/'+file.sha256,version,true,retry,refresh)
+  const {asset,error,layoutSize} = usePreviewAsset('/files/'+file.sha256,version,true,retry,refresh)
   if (error) return <PreviewFailure reason={error} retry={()=>setRetry(n=>n+1)}/>
-  if (!asset || asset.version!==version) return <small role="status">正在读取原件…</small>
+  if (!asset || asset.version!==version) return <ComparisonPage layout={layout} size={layoutSize}><small role="status">正在读取原件…</small></ComparisonPage>
   return <ComparisonPage layout={layout} size={asset.size}>{asset.pdf
     ? <iframe title={file.original_name} src={asset.url+'#toolbar=0&navpanes=0&page='+page+'&view='+(layout.mode==='width'?'FitH':'Fit')}/>
     : <img src={asset.url} alt={file.original_name} draggable={false}/>}</ComparisonPage>
@@ -253,10 +319,11 @@ function PreviewDialog({ file, refresh, locked, seed, close, comparisonFiles, se
   useEffect(()=>{
     if (!singlePreview || isDesktop() || localWorkspace()) return
     const controller = new AbortController()
+    const mountSid = captureSessionIdentity()
     let url = ''
-    request(path+'/original',{signal:controller.signal}).then(r=>r.blob()).then(blob=>{
-      if (!controller.signal.aborted) { url=URL.createObjectURL(blob);setRemoteOriginal(url) }
-    }).catch(e=>{if (!controller.signal.aborted)setFailure(errorText(e))})
+    request(path+'/original',{signal:controller.signal}).then(r=>readResponseBlob(r)).then(blob=>{
+      if (!controller.signal.aborted && isSessionIdentityCurrent(mountSid)) { url=URL.createObjectURL(blob);setRemoteOriginal(url) }
+    }).catch(e=>{if (!controller.signal.aborted && isSessionIdentityCurrent(mountSid))setFailure(errorText(e))})
     return ()=>{controller.abort();releasePreview(url);setRemoteOriginal('')}
   },[path,singlePreview,retry])
   function turn(delta:number) {
@@ -271,10 +338,10 @@ function PreviewDialog({ file, refresh, locked, seed, close, comparisonFiles, se
       const body = {...change, expected_rotation_version:version}
       if (action === 'recognize') {
         const response = await mutate(path+'/reprocess-orientation','POST',body)
-        setNotice((await response.json()).notice)
+        setNotice((await readResponseJson<{notice:string}>(response)).notice)
       } else {
         const response = await mutate(path+'/orientation','PUT',body)
-        const saved:Orientation = await response.json()
+        const saved = await readResponseJson<Orientation>(response)
         setDirection(saved)
         if (saved.rotation_version===version) setView({version,angle:0})
       }

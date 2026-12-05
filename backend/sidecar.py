@@ -8,7 +8,6 @@ from threading import Thread
 
 import uvicorn
 
-from desktop.paths import data_directory
 from .main import create_app
 
 
@@ -39,7 +38,7 @@ def main():
     token = os.environ["REIMBURSE_INSTANCE_TOKEN"]
     if not token:
         raise ValueError("缺少桌面服务实例标识")
-    config = uvicorn.Config(create_app(data_directory(), listen_lan=args.listen_lan, instance_token=token), port=args.port,
+    config = uvicorn.Config(create_app(listen_lan=args.listen_lan, instance_token=token), port=args.port,
                             host="0.0.0.0" if args.listen_lan else "127.0.0.1",
                             proxy_headers=False, access_log=False, ws="none",
                             log_config=None, timeout_graceful_shutdown=3)
@@ -47,6 +46,7 @@ def main():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         sock.bind((config.host, config.port))
+        sock.listen(128)
         stop_on_event(server, os.environ["REIMBURSE_STOP_EVENT"])
         server.run(sockets=[sock])
 

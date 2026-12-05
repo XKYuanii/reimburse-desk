@@ -1,16 +1,10 @@
 """Add searchable, subset-embedded TrueType text to a PDF."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-
-from fontTools import subset
-from fontTools.ttLib import TTFont
-from fontTools.varLib.instancer import instantiateVariableFont
-from pypdf import PdfReader, PdfWriter
-from pypdf.errors import PdfReadError
-from pypdf.generic import (ArrayObject, DecodedStreamObject, DictionaryObject,
-                           NameObject, NumberObject, TextStringObject)
 
 from .models import Mode
 
@@ -44,6 +38,11 @@ def check_font_license(font):
 
 
 def _font_objects(writer, font_path: Path, text: str):
+    from fontTools import subset
+    from fontTools.ttLib import TTFont
+    from fontTools.varLib.instancer import instantiateVariableFont
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject, TextStringObject
+
     with TTFont(font_path, recalcTimestamp=False) as font:
         check_font_license(font)
         cmap = font.getBestCmap()
@@ -129,6 +128,8 @@ def _font_objects(writer, font_path: Path, text: str):
 
 
 def _stream(data):
+    from pypdf.generic import DecodedStreamObject
+
     stream = DecodedStreamObject()
     stream.set_data(bytes(data))
     return stream
@@ -210,6 +211,8 @@ def _occupied_bands(page):
 
 
 def _placement(page, text, metrics):
+    from pypdf.errors import PdfReadError
+
     try:
         occupied = _occupied_bands(page)
         rotation = page.rotation % 360
@@ -242,6 +245,8 @@ def _placement(page, text, metrics):
 
 
 def _add_text(writer, page, lines, matrix, font_ref, cid_by_code, metrics):
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject
+
     # Resources (including /Font) may be shared by several pages.
     resources = DictionaryObject(page.get("/Resources", DictionaryObject()).get_object())
     fonts = DictionaryObject(resources.get("/Font", DictionaryObject()).get_object())
@@ -305,6 +310,8 @@ def _result(writer, mode):
 
 
 def standalone_pdf(reason: str, *, title: str, travel_date: str, font_path: Path) -> AnnotatedPDF:
+    from pypdf import PdfWriter
+
     heading = '出行事由说明'
     text = f'事项：{title}\n出行日期：{travel_date or "未填写"}\n\n出行事由：{_reason_text(reason)}'
     writer = PdfWriter()
@@ -319,6 +326,8 @@ def standalone_pdf(reason: str, *, title: str, travel_date: str, font_path: Path
 
 
 def annotate_pdf(data: bytes, reason: str, *, font_path: Path, mode: Mode = 'overlay') -> AnnotatedPDF:
+    from pypdf import PdfReader, PdfWriter
+
     if mode not in ('overlay', 'appendix'):
         raise ValueError('请选择有效的行程单副本模式')
     text = '出行事由：' + _reason_text(reason)

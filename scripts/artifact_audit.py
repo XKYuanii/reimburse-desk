@@ -1,14 +1,16 @@
 """Verify every release file against the build receipt kept outside the package."""
 from collections import Counter
-from importlib import metadata
+from importlib import metadata, util as importlib_util
 from io import BytesIO
 import json
+import marshal
 import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
 import struct
 import subprocess
+import sys
 from zipfile import BadZipFile, ZipFile
 
 from scripts.audit_licenses import Audit, COPYLEFT, FONT, GRANT, ROOT, SPDX, select_license
@@ -91,13 +93,79 @@ def layers(rel):
         yield "bundled binaries"
 
 
+def compile_checked_pyc(source_bytes: bytes, dfile: str) -> bytes:
+    return compile_checked_pyc_batch({"_": (dfile, source_bytes)})["_"]
+
+
+def compile_checked_pyc_batch(items: dict[str, tuple[str, bytes]]) -> dict[str, bytes]:
+    if not items:
+        return {}
+    worker = (
+        "import marshal, struct, sys\n"
+        "from importlib import util\n"
+        "buf = sys.stdin.buffer\n"
+        "out = sys.stdout.buffer\n"
+        "n = struct.unpack('<I', buf.read(4))[0]\n"
+        "for _ in range(n):\n"
+        "    dlen, slen = struct.unpack('<II', buf.read(8))\n"
+        "    dfile = sys.intern(buf.read(dlen).decode('utf-8'))\n"
+        "    src = buf.read(slen)\n"
+        "    norm = src.replace(b'\\r\\n', b'\\n').replace(b'\\r', b'\\n')\n"
+        "    code = compile(norm, dfile, 'exec', dont_inherit=True, optimize=0)\n"
+        "    pyc = util.MAGIC_NUMBER + b'\\x03\\x00\\x00\\x00' + util.source_hash(src) + marshal.dumps(code)\n"
+        "    out.write(struct.pack('<I', len(pyc)))\n"
+        "    out.write(pyc)\n"
+    )
+    keys = sorted(items)
+    payload = bytearray(struct.pack("<I", len(keys)))
+    for key in keys:
+        dfile, src = items[key]
+        db = dfile.encode("utf-8")
+        payload.extend(struct.pack("<II", len(db), len(src)))
+        payload.extend(db)
+        payload.extend(src)
+    env = {
+        "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+    }
+    res = subprocess.run(
+        [sys.executable, "-B", "-I", "-c", worker],
+        input=bytes(payload),
+        capture_output=True,
+        env=env,
+        check=True,
+    ).stdout
+    pos = 0
+    out_map: dict[str, bytes] = {}
+    for key in keys:
+        plen = struct.unpack_from("<I", res, pos)[0]
+        pos += 4
+        out_map[key] = res[pos:pos + plen]
+        pos += plen
+    return out_map
+
+
+def _is_approved_pyc_rel(rel: str) -> bool:
+    path = PurePosixPath(rel)
+    return (
+        rel.startswith(("app/", "runtime/site-packages/"))
+        and len(path.parts) >= 3
+        and path.parent.name == "__pycache__"
+        and path.parts.count("__pycache__") == 1
+        and bool(re.fullmatch(r"[A-Za-z0-9_]+\.cpython-312\.pyc", path.name))
+    )
+
+
 def inspect_content(rel, data):
     path = PurePosixPath(rel)
     suffix = path.suffix.lower()
-    if PRIVATE.fullmatch(path.name) or any(s.lower() in {
-            "data", "backups", "originals", "secrets", ".git", ".venv", "__pycache__",
-            "tests", "node_modules"} for s in path.parts) or PRIVATE_KEY.search(data):
+    is_pyc = _is_approved_pyc_rel(rel)
+    forbidden_dirs = {"data", "backups", "originals", "secrets", ".git", ".venv", "tests", "node_modules"}
+    if not is_pyc:
+        forbidden_dirs.add("__pycache__")
+    if PRIVATE.fullmatch(path.name) or any(s.lower() in forbidden_dirs for s in path.parts) or PRIVATE_KEY.search(data):
         return "私有数据、密钥或开发文件"
+    if is_pyc and (len(data) < 16 or data[:4] != importlib_util.MAGIC_NUMBER or data[4:8] != b"\x03\x00\x00\x00"):
+        return "未授权或非确定性字节码文件"
     if data.startswith((b"SQLite format 3\x00", b"Rar!\x1a\x07")):
         return "私有数据库或压缩包"
     if (data.startswith((b"OTTO", b"wOFF", b"wOF2", b"ttcf")) or
@@ -183,6 +251,7 @@ def audit_artifact(folder, *, expected=None, allow_cpython_runtime_exceptions=Fa
     pins = json.loads((ROOT / "scripts/exe-wheels.json").read_bytes())
     audit = Audit()
     cargo = None
+    pyc_to_verify: dict[str, tuple[str, bytes, bytes]] = {}
 
     def fail(rel, why):
         errors.append(f"{rel}: {why}")
@@ -237,6 +306,22 @@ def audit_artifact(folder, *, expected=None, allow_cpython_runtime_exceptions=Fa
                         fail(rel, why)
                 except (ValueError, struct.error):
                     fail(rel, "无效文件格式")
+                if path.suffix.lower() == ".pyc":
+                    if not _is_approved_pyc_rel(rel):
+                        fail(rel, "禁止分发未归档到标准缓存目录的字节码文件")
+                    else:
+                        stem = path.name.removesuffix(".cpython-312.pyc")
+                        sibling_rel = (PurePosixPath(rel).parent.parent / (stem + ".py")).as_posix()
+                        sibling_path = folder / sibling_rel
+                        dfile = (
+                            sibling_rel.removeprefix("app/")
+                            if sibling_rel.startswith("app/")
+                            else sibling_rel.removeprefix("runtime/site-packages/")
+                        )
+                        if sibling_rel not in expected or not sibling_path.is_file():
+                            fail(rel, "字节码缺少已审同源 .py")
+                        else:
+                            pyc_to_verify[rel] = (dfile, sibling_path.read_bytes(), data)
                 if path.suffix.lower() in PE:
                     binary = dict(path=rel, sha256=digest, source=info.get("source"), license=info.get("license"))
                     binaries.append(binary)
@@ -291,6 +376,13 @@ def audit_artifact(folder, *, expected=None, allow_cpython_runtime_exceptions=Fa
                                     fail(rel + "!" + item.filename, why)
                 elif data.startswith(b"PK\x03\x04") and rel != GUI:
                     fail(rel, "未批准的嵌套存档")
+        if pyc_to_verify:
+            expected_pycs = compile_checked_pyc_batch({
+                rel: (dfile, src_bytes) for rel, (dfile, src_bytes, _) in pyc_to_verify.items()
+            })
+            for rel, (_, _, actual_pyc) in pyc_to_verify.items():
+                if actual_pyc != expected_pycs.get(rel):
+                    fail(rel, "字节码正文与已审同源 .py 确定性重编结果不一致")
         required = REQUIRED | ({"fonts/NotoSansSC.ttf", "fonts/OFL.txt", "app/backend/sidecar.py",
                                 "app/frontend/dist/appearance.js"} if desktop else set())
         for missing in sorted((set(expected) | required) - seen):

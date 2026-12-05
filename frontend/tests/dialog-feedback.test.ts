@@ -58,8 +58,8 @@ async function run() {
   const failure = (detail:string,status:number)=>Response.json({detail},{status})
   window.fetch = async (url,init)=>{
     const path = String(url).split('/api')[1]
-    if (path==='/files') return Response.json([xml,invoice,candidate,payVoucher,billVoucher])
-    if (path==='/expenses') return Response.json(items)
+    if (path==='/files') return Response.json([xml,invoice,candidate,payVoucher,billVoucher], {headers:{'X-Workspace-Revision':'1'}})
+    if (path==='/expenses') return Response.json(items, {headers:{'X-Workspace-Revision':'1'}})
     if (path==='/sync-state') return Response.json({revision:1,listen_lan:false,active_jobs:[]})
     if (path==='/theme') return Response.json({preset:'warm-craft',mode:'light',preset_backgrounds:{'warm-craft':{source:'none'}},recent_presets:[],saved_profiles:[]})
     if (path==='/bundle/suggestions/assist-state') return Response.json({available:false,suggestions:[]})
@@ -102,7 +102,7 @@ async function run() {
     }
     if (path==='/reconcile/payout/preview') return Response.json(payout[JSON.parse(String(init!.body)).received_amount_cents])
     if (path==='/reconcile/payout/confirm') { confirmCount++;return failure('候选事项已变更',409) }
-    return Response.json([])
+    return Response.json([], {headers:{'X-Workspace-Revision':'1'}})
   }
   await import('../src/main')
   await until(()=>document.querySelectorAll('.expense-table tbody tr').length===2,'加载工作台')

@@ -153,11 +153,11 @@ window.fetch = async (input, init) => {
   if (path==='/devices') return Response.json({devices:[],lan_ips:[]})
   if (path.startsWith('/captures?origin=device')) return Response.json(files.map(f=>({capture_id:f.sha256,sha256:f.sha256,
     original_name:f.original_name,received_at:'2026-11-25T09:00:00Z',job_status:'done'})))
-  if (path==='/expenses') return Response.json(items)
-  if (path==='/files') return Response.json(files)
+  if (path==='/expenses') return Response.json(items, {headers:{'X-Workspace-Revision':String(revision)}})
+  if (path==='/files') return Response.json(files, {headers:{'X-Workspace-Revision':String(revision)}})
   if (path==='/sync-state') return Response.json({revision,listen_lan:false,active_jobs:[]})
   if (path==='/theme') return Response.json({preset:'warm-craft',mode:'light',preset_backgrounds:{'warm-craft':{source:'none'}},recent_presets:[],saved_profiles:[]})
-  if (path==='/bundle/suggestions') return Response.json(suggestions)
+  if (path==='/bundle/suggestions') return Response.json(suggestions, {headers:{'X-Workspace-Revision':String(revision)}})
   if (path==='/bundle/suggestions/assist-state') return Response.json({available:designView && items.length>0,suggestions:[]})
   if (path==='/export' && view==='export-saved-toast') {
     native.isTauri=true

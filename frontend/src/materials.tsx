@@ -3,14 +3,54 @@ import { RoleSelect } from './components/RoleSelect'
 import { isVirtualMaterialError, VirtualEndpointNotice } from './VirtualEndpointNotice'
 import { BundleSuggestions, suggestionMembers } from './components/BundleSuggestions'
 import type { BundleSuggestion } from './api'
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
-import { canPreview, progressNames, deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
+import { canPreview, currentSessionGuard, progressNames, deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
 import { useFormProblem, CompareOriginals, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
 import { isDesktop, pickImportFiles, readSelectedFile } from './desktop/bridge'
 import { archiveSummary, droppedFiles, folderFiles, folderLimit, materialAccept, rarHint, uploadMaterial } from './materialFiles'
 
 type Refresh = () => Promise<void>
 interface Receipt { rowId: number; id?: string; jobStatus?: CaptureReceipt['job_status']; jobError?: string; name: string; record?: SourceFile; digest?: string; duplicate?: boolean; error?: string; note?: string }
+
+export async function executeBatchDelete(opts: {
+  pending: SourceFile[]
+  alive: () => boolean
+  signal?: AbortSignal
+  deleteOps: Map<string, string>
+  runDelete: typeof deleteFile
+}) {
+  const { pending, alive, signal, deleteOps, runDelete } = opts
+  const deleted = new Set<string>()
+  const errors: string[] = []
+  for (const file of pending) {
+    if (!alive() || signal?.aborted) return null
+    const hasEpoch = file.import_epoch != null
+    const key = `${file.sha256}:${file.import_epoch ?? 0}`
+    let opId = hasEpoch ? deleteOps.get(key) : undefined
+    if (hasEpoch && !opId) {
+      opId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `del-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      deleteOps.set(key, opId)
+    }
+    const delOpts = hasEpoch || signal
+      ? {
+          ...(hasEpoch ? { opId, expectedImportEpoch: file.import_epoch } : {}),
+          ...(signal ? { signal } : {}),
+        }
+      : undefined
+    try {
+      await runDelete(file.sha256, delOpts)
+      if (hasEpoch) deleteOps.delete(key)
+      if (!alive() || signal?.aborted) return null
+      deleted.add(file.sha256)
+    } catch (e) {
+      if (!alive() || signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) return null
+      errors.push(file.original_name + ' · ' + errorText(e))
+    }
+  }
+  return alive() && !signal?.aborted ? { deleted, errors } : null
+}
 
 export async function uploadClipboardFiles(files: File[], upload: (files: File[], auto: boolean) => Promise<Notice>):Promise<Notice> {
   if (files.length > 20) return {message:'一次最多粘贴 20 份材料，请分批粘贴',kind:'error'}
@@ -418,7 +458,7 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
   const [search, setSearch] = useState('')
   const [role,setRole] = useState<Role|''>('')
   const [format,setFormat] = useState('')
-  const formats = [...new Set(files.map(f=>f.format))].sort()
+  const formats = useMemo(() => [...new Set(files.map(f=>f.format))].sort(), [files])
   const [focused,setFocused] = useState(focusFile)
   const [selected, setSelected] = useState(new Set<string>())
   const previousFocus = useRef(focusFile)
@@ -430,13 +470,41 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
   const [pending, setPending] = useState<SourceFile[]>([])
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState('')
-  const list = files.filter(f => (!focused || f.sha256===focused) && (!role || f.role===role) && (!format || f.format===format) && [f.item_title, f.merchant, roleNames[f.role], f.original_name, f.invoice?.invoice_no].join(' ').toLowerCase().includes(search.trim().toLowerCase())).reverse()
-  const checked = list.filter(file => selected.has(file.sha256))
-  const sealed = new Set(items.filter(item => item.sealed).flatMap(item => item.attachments.map(link => link.sha256)))
+  const normalizedSearch = search.trim().toLowerCase()
+  const list = useMemo(() => files.filter(f => (!focused || f.sha256===focused) && (!role || f.role===role) && (!format || f.format===format) && (!normalizedSearch || [f.item_title, f.merchant, roleNames[f.role], f.original_name, f.invoice?.invoice_no].join(' ').toLowerCase().includes(normalizedSearch))).reverse(), [files, focused, role, format, normalizedSearch])
+  const checked = useMemo(() => list.filter(file => selected.has(file.sha256)), [list, selected])
+  const { sealed, ownersByHash } = useMemo(() => {
+    const sealedSet = new Set<string>()
+    const owners = new Map<string, Expense[]>()
+    for (const item of items) {
+      for (const link of item.attachments) {
+        if (item.sealed) sealedSet.add(link.sha256)
+        let bucket = owners.get(link.sha256)
+        if (!bucket) {
+          bucket = []
+          owners.set(link.sha256, bucket)
+        }
+        bucket.push(item)
+      }
+    }
+    return { sealed: sealedSet, ownersByHash: owners }
+  }, [items])
   const allChecked = list.length > 0 && checked.length === list.length
   const protectedCount = checked.filter(file => sealed.has(file.sha256)).length
   const protectionId = useId()
-  const latestReceipt = new Map(receipts.map(row => [row.digest || row.record?.sha256, row]))
+  const latestReceipt = useMemo(() => new Map(receipts.map(row => [row.digest || row.record?.sha256, row])), [receipts])
+  const deleteOps = useRef(new Map<string, string>())
+  const mounted = useRef(true)
+  const unmountAbort = useRef<AbortController>(new AbortController())
+  useLayoutEffect(() => {
+    mounted.current = true
+    const controller = new AbortController()
+    unmountAbort.current = controller
+    return () => {
+      mounted.current = false
+      controller.abort()
+    }
+  }, [])
   const targets = new Set(pending.map(file => file.sha256))
   const affected = items.filter(item => item.attachments.some(a => targets.has(a.sha256)))
 
@@ -449,23 +517,29 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
     })
   }
   async function remove() {
+    const current = currentSessionGuard()
+    const signal = unmountAbort.current?.signal
+    const alive = () => mounted.current && !signal?.aborted && current()
+    if (!alive()) return
     setBusy(true)
-    const deleted = new Set<string>()
-    const errors: string[] = []
     try {
-      for (const file of pending) {
-        try {
-          await deleteFile(file.sha256)
-          deleted.add(file.sha256)
-        } catch (e) { errors.push(file.original_name + ' · ' + errorText(e)) }
-      }
-      onDeleted(deleted)
-      setSelected(previous => new Set([...previous].filter(digest => !deleted.has(digest))))
-      setResult(['已删除 ' + deleted.size + ' 份材料', ...errors].join('\n'))
+      const outcome = await executeBatchDelete({
+        pending,
+        alive,
+        signal,
+        deleteOps: deleteOps.current,
+        runDelete: deleteFile,
+      })
+      if (!outcome || !alive()) return
+      onDeleted(outcome.deleted)
+      setSelected(previous => new Set([...previous].filter(digest => !outcome.deleted.has(digest))))
+      setResult(['已删除 ' + outcome.deleted.size + ' 份材料', ...outcome.errors].join('\n'))
       await refresh()
     } finally {
-      setBusy(false)
-      setPending([])
+      if (alive()) {
+        setBusy(false)
+        setPending([])
+      }
     }
   }
   function clearFilters() {
@@ -497,7 +571,7 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
       const processing = recognizing?.has(file.sha256) || receipt?.jobStatus === 'queued' || receipt?.jobStatus === 'running'
       return <div className="material-row library-row" key={file.sha256}>
       <ListCheck name={'选择 ' + file.original_name} checked={selected.has(file.sha256)} onChange={() => toggle(file.sha256)} />
-      <FileInfo file={file} recognizing={processing} owners={items.filter(i=>i.attachments.some(a=>a.sha256===file.sha256))}
+      <FileInfo file={file} recognizing={processing} owners={ownersByHash.get(file.sha256) ?? []}
         notes={processing ? null : <RecognitionNotes compact file={file} receipt={receipt}
           retry={file.manually_verified || sealed.has(file.sha256) ? undefined : retry}/>}/>
       <div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>

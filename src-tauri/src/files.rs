@@ -68,15 +68,64 @@ fn is_zip(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
 }
 
+static NEXT_EXPORT_TICKET: AtomicU64 = AtomicU64::new(1);
+const EXPORT_TICKET_PREFIX: &str = "__reimburse_export_ticket__:";
+const EXPORT_REPICK_SENTINEL: &str = "__reimburse_export_repick__";
+const EXPORT_TICKET_TTL_SECS: u64 = 300;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportTarget {
+    AutoDir(PathBuf),
+    ChosenFile(PathBuf),
+}
+
 #[derive(Default)]
 pub struct Selection {
     readable: Mutex<HashSet<PathBuf>>,
     last_export: Mutex<Option<PathBuf>>,
+    pending_exports: Mutex<Vec<(String, ExportTarget, std::time::Instant)>>,
 }
 
 impl Selection {
     pub fn can_reveal(&self, path: &Path) -> bool {
         self.last_export.lock().unwrap().as_deref() == Some(path)
+    }
+
+    pub fn mint_export(&self, target: ExportTarget) -> String {
+        let now = std::time::Instant::now();
+        let seq = NEXT_EXPORT_TICKET.fetch_add(1, Ordering::Relaxed);
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut hasher = Sha256::new();
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update(seq.to_le_bytes());
+        hasher.update(wall.to_le_bytes());
+        hasher.update(((&now as *const std::time::Instant) as usize).to_le_bytes());
+        let token = format!("{:x}", hasher.finalize());
+        let mut guard = self.pending_exports.lock().unwrap();
+        guard.retain(|(_, _, ts)| now.duration_since(*ts).as_secs() < EXPORT_TICKET_TTL_SECS);
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push((token.clone(), target, now));
+        token
+    }
+
+    pub fn discard_export(&self, token: &str) -> bool {
+        let mut guard = self.pending_exports.lock().unwrap();
+        let before = guard.len();
+        guard.retain(|(t, _, _)| t != token);
+        guard.len() < before
+    }
+
+    pub fn take_export(&self, token: &str) -> Option<ExportTarget> {
+        let now = std::time::Instant::now();
+        let mut guard = self.pending_exports.lock().unwrap();
+        guard.retain(|(_, _, ts)| now.duration_since(*ts).as_secs() < EXPORT_TICKET_TTL_SECS);
+        let pos = guard.iter().position(|(t, _, _)| t == token)?;
+        Some(guard.remove(pos).1)
     }
 
     pub fn grant(&self, paths: Vec<PathBuf>, extensions: &[&str]) -> Vec<PathBuf> {
@@ -652,9 +701,20 @@ pub fn save_export_file(
     grants: State<'_, Selection>,
     state: State<'_, Desktop>,
 ) -> Result<Option<PathBuf>, String> {
-    let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("缺少导出的 ZIP 数据".into());
-    };
+    let phase = request
+        .headers()
+        .get("X-Export-Phase")
+        .and_then(|v| v.to_str().ok());
+    let ticket_hdr = request
+        .headers()
+        .get("X-Export-Ticket")
+        .and_then(|v| v.to_str().ok());
+    if phase == Some("discard") {
+        if let Some(tok) = ticket_hdr {
+            grants.discard_export(tok);
+        }
+        return Ok(None);
+    }
     let filename = request
         .headers()
         .get("X-Export-Filename")
@@ -675,6 +735,66 @@ pub fn save_export_file(
         } else {
             "报销材料.zip"
         });
+    let force_dialog = request
+        .headers()
+        .get("X-Export-Force-Dialog")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    if phase == Some("pick") {
+        if !backup && !force_dialog {
+            if let Ok(Some(dir)) = export_preference(&state) {
+                if check_export_dir(
+                    &dir,
+                    &[&state.program_dir, &state.app_dir, &state.info.data_dir],
+                )
+                .is_ok()
+                {
+                    let tok = grants.mint_export(ExportTarget::AutoDir(dir));
+                    return Ok(Some(PathBuf::from(format!("{EXPORT_TICKET_PREFIX}{tok}"))));
+                }
+            }
+        }
+        let Some(path) = dialog(&window, &["zip"], false, Some(suggested))?.pop() else {
+            return Ok(None);
+        };
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        {
+            return Err("请选择 .zip 文件".into());
+        }
+        let tok = grants.mint_export(ExportTarget::ChosenFile(path));
+        return Ok(Some(PathBuf::from(format!("{EXPORT_TICKET_PREFIX}{tok}"))));
+    }
+
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("缺少导出的 ZIP 数据".into());
+    };
+    if phase == Some("commit") {
+        let tok = ticket_hdr.ok_or("缺少导出保存凭据")?;
+        let target = grants
+            .take_export(tok)
+            .ok_or("导出保存授权已失效，请重新导出")?;
+        return match target {
+            ExportTarget::AutoDir(dir) => match export_from_preference(
+                &dir,
+                &[&state.program_dir, &state.app_dir, &state.info.data_dir],
+                bytes,
+            ) {
+                Ok(path) => {
+                    *grants.last_export.lock().unwrap() = Some(path.clone());
+                    Ok(Some(path))
+                }
+                Err(_) => Ok(Some(PathBuf::from(EXPORT_REPICK_SENTINEL))),
+            },
+            ExportTarget::ChosenFile(path) => {
+                save_atomic(&path, bytes).map_err(|e| format!("保存导出文件失败：{e}"))?;
+                let saved = canonical(&path)?;
+                *grants.last_export.lock().unwrap() = Some(saved.clone());
+                Ok(Some(saved))
+            }
+        };
+    }
     if !backup {
         if let Ok(Some(dir)) = export_preference(&state) {
             if let Ok(path) = export_from_preference(
@@ -841,5 +961,22 @@ mod tests {
         assert!(last.limited && last.materials.is_empty() && count == 1000);
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_tickets_are_single_use_and_discardable_before_disk_write() {
+        let selection = Selection::default();
+        let chosen = PathBuf::from(r"C:\Temp\backup-20261205.zip");
+        let t1 = selection.mint_export(ExportTarget::ChosenFile(chosen.clone()));
+        assert!(selection.discard_export(&t1));
+        assert!(selection.take_export(&t1).is_none());
+        assert!(selection.last_export.lock().unwrap().is_none());
+
+        let t2 = selection.mint_export(ExportTarget::ChosenFile(chosen.clone()));
+        assert_eq!(
+            selection.take_export(&t2),
+            Some(ExportTarget::ChosenFile(chosen))
+        );
+        assert!(selection.take_export(&t2).is_none());
     }
 }

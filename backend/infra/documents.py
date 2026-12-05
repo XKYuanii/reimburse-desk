@@ -82,22 +82,75 @@ def _apply_filename_role_hint(result: ParseResult, name: str) -> ParseResult:
     return result
 
 
+def _is_unpatched_local_ocr(ocr) -> bool:
+    if type(ocr) is not LocalOCR:
+        return False
+    inst = getattr(ocr, "__dict__", {})
+    return not any(
+        k in inst
+        for k in (
+            "recognize", "recognize_layout", "oriented_layout",
+            "probe_orientations", "probe_upside_down", "payment_rereads",
+            "recognize_bytes", "oriented_layout_bytes",
+        )
+    )
+
+
 def _with_image(data, suffix, store, read):
-    store.ocr_staging.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=store.ocr_staging) as folder:
-        image = Path(folder) / ("input" + suffix)
+    with store.acquire_ocr_tempdir() as folder_path:
+        image = folder_path / ("input" + suffix)
+        if os.name == "nt":
+            import _winapi
+            from .filestore import _final_path_by_handle, _verify_handle_attrs, _write_all_handle
+            from backend.core.matcher import content_hash
+
+            expected_sha = content_hash(data)
+            # Open write handle with FILE_SHARE_READ (1), then bridge to a read-only handle BEFORE closing
+            # the write handle so there is NEVER an unpinned gap between write close and read open!
+            wh = _winapi.CreateFile(str(image), 0x40000000, 1, 0, 1, 0x00200080, 0)
+            rh_bridge = None
+            rh = None
+            try:
+                w_id = _verify_handle_attrs(wh, expect_dir=False)[:3]
+                if _final_path_by_handle(wh) != image or image.parent != folder_path:
+                    raise ValueError("材料存储路径已重定向，已停止访问")
+                _write_all_handle(wh, data, flush=False)
+                rh_bridge = _winapi.CreateFile(str(image), 0x80000000, 3, 0, 3, 0x00200000, 0)
+                if _verify_handle_attrs(rh_bridge, expect_dir=False)[:3] != w_id:
+                    raise ValueError("材料存储路径已重定向，已停止访问")
+                _winapi.CloseHandle(wh)
+                wh = None
+                rh = _winapi.CreateFile(str(image), 0x80000000, 1, 0, 3, 0x00200000, 0)
+                _winapi.CloseHandle(rh_bridge)
+                rh_bridge = None
+                if _verify_handle_attrs(rh, expect_dir=False)[:3] != w_id or _final_path_by_handle(rh) != image:
+                    raise ValueError("材料存储路径已重定向，已停止访问")
+                if content_hash(store._read_bytes_safe(image)) != expected_sha:
+                    raise ValueError("识别暂存副本校验失败")
+                return read(image)
+            finally:
+                for h_val in (wh, rh_bridge, rh):
+                    if h_val is not None:
+                        _winapi.CloseHandle(h_val)
         image.write_bytes(data)
         return read(image)
 
 
-def _ocr_pdf_pages(reader, indices, store, ocr, companion):
+def _ocr_pdf_pages(reader, indices, store, ocr, companion_bytes: bytes | None, pinned_companion_path: Path | None = None):
     # Only a single-page original establishes which page a companion represents.
-    if companion is not None and len(reader.pages) == 1:
+    if companion_bytes is not None and len(reader.pages) == 1:
+        if _is_unpatched_local_ocr(ocr):
+            return {0: ocr.recognize_bytes(companion_bytes)}
         recognize = getattr(ocr, "recognize_layout", ocr.recognize)
-        return {0: recognize(companion)}
+        if pinned_companion_path is not None:
+            return {0: recognize(pinned_companion_path)}
+        return {0: _with_image(companion_bytes, ".png", store, recognize)}
     parts: dict[int, list[str]] = {}
     for page, suffix, image in page_images(reader, indices):
-        parts.setdefault(page, []).append(_with_image(image, suffix, store, getattr(ocr, "recognize_layout", ocr.recognize)))
+        if _is_unpatched_local_ocr(ocr):
+            parts.setdefault(page, []).append(ocr.recognize_bytes(image))
+        else:
+            parts.setdefault(page, []).append(_with_image(image, suffix, store, getattr(ocr, "recognize_layout", ocr.recognize)))
     if not parts:
         raise ValueError("PDF 页无文字层，也没有可识别的内嵌图片")
     # A blank OCR result for one painted image leaves its page unverified.
@@ -152,20 +205,13 @@ def _payment_layout(text):
     return 0
 
 
-def _inspect_raster(ocr, path, info, state, collect, requested_role=None):
-    oriented = getattr(ocr, "oriented_layout", None)
-    read = getattr(ocr, "recognize_layout", ocr.recognize)
-    def full(angle):
-        return oriented(path, info.exif, angle) if oriented else read(path)
-
+def _inspect_raster_core(full, probe, half_turn, reread, info, state, collect, requested_role=None, *, has_oriented: bool = True):
     rotation = state.rotation
     text = full(rotation)
     result = _image_parse(text)
     baseline = _direction_score(text, result)
-    probe = getattr(ocr, "probe_orientations", None)
     clear_payment = result.role == "payment" and result.status == "parsed" and result.paid_amount_cents is not None
-    half_turn = getattr(ocr, "probe_upside_down", None)
-    if (half_turn and oriented and clear_payment and result.event_date and (result.order_no or result.payment_no)
+    if (half_turn and has_oriented and clear_payment and result.event_date and (result.order_no or result.payment_no)
             and not any(f.get("field") == "payment_exception" for f in result.extracted_facts)
             and state.rotation_source == "auto" and not rotation
             and not info.reason and _payment_layout(text) == -1):
@@ -176,7 +222,7 @@ def _inspect_raster(ocr, path, info, state, collect, requested_role=None):
                 return parsed
             return None
         try:
-            thumbnail_result = confirmed_upright(half_turn(path, info.exif), result)
+            thumbnail_result = confirmed_upright(half_turn(), result)
             if thumbnail_result is not None:
                 candidate = full(180)
                 final_result = confirmed_upright(candidate, thumbnail_result)
@@ -184,12 +230,12 @@ def _inspect_raster(ocr, path, info, state, collect, requested_role=None):
                     text, result, rotation = candidate, final_result, 180
         except RuntimeError:
             pass
-    if (probe and oriented and state.rotation_source == "auto" and not rotation and not info.reason
+    if (probe and has_oriented and state.rotation_source == "auto" and not rotation and not info.reason
             and baseline < 7 and not clear_payment
             and not any(f.get("field") == "payment_exception" for f in result.extracted_facts)):
         try:
             scores = sorted(((_direction_score(t, _image_parse(t), candidate=True), a)
-                             for a, t in probe(path, info.exif).items()), reverse=True)
+                             for a, t in probe().items()), reverse=True)
             if len(scores) == 3 and scores[0][0] >= max(7, baseline + 2, scores[1][0] + 2):
                 angle = scores[0][1]
                 candidate = full(angle)
@@ -202,14 +248,38 @@ def _inspect_raster(ocr, path, info, state, collect, requested_role=None):
         collect(text)
     if requested_role and result.role != requested_role:
         result = _image_parse(text, requested_role)
-    reread = getattr(ocr, "payment_rereads", None)
     if reread and missing_debit(result):
         try:
-            reads = reread(path, info.exif, rotation) if oriented else reread(path)
+            reads = reread(rotation)
             result = reconcile_debit_reads(result, (parse_screenshot(t) for t in reads))
         except RuntimeError:
             pass
     return result.model_copy(update={"rotation": rotation})
+
+
+def _inspect_raster(ocr, path, info, state, collect, requested_role=None):
+    oriented = getattr(ocr, "oriented_layout", None)
+    read = getattr(ocr, "recognize_layout", ocr.recognize)
+    probe = getattr(ocr, "probe_orientations", None)
+    half_turn = getattr(ocr, "probe_upside_down", None)
+    reread = getattr(ocr, "payment_rereads", None)
+    return _inspect_raster_core(
+        lambda angle: oriented(path, info.exif, angle) if oriented else read(path),
+        (lambda: probe(path, info.exif)) if probe else None,
+        (lambda: half_turn(path, info.exif)) if half_turn else None,
+        (lambda rot: reread(path, info.exif, rot) if oriented else reread(path)) if reread else None,
+        info, state, collect, requested_role, has_oriented=bool(oriented),
+    )
+
+
+def _inspect_raster_bytes(ocr: LocalOCR, image_bytes: bytes, info, state, collect, requested_role=None):
+    return _inspect_raster_core(
+        lambda angle: ocr.oriented_layout_bytes(image_bytes, info.exif, angle),
+        lambda: ocr.probe_orientations_bytes(image_bytes, info.exif),
+        lambda: ocr.probe_upside_down_bytes(image_bytes, info.exif),
+        lambda rot: ocr.payment_rereads_bytes(image_bytes, info.exif, rot),
+        info, state, collect, requested_role, has_oriented=True,
+    )
 
 
 def inspect_source(
@@ -221,44 +291,58 @@ def inspect_source(
     fmt: str,
     *,
     ocr_image_path: Path | None = None,
+    ocr_image_bytes: bytes | None = None,
+    _ocr_image_pinned: bool = False,
     collect_ocr=None,
     orientation=None,
     requested_role=None,
 ) -> SourceFile:
     name = PureWindowsPath(name).name or "未命名"
+    companion_bytes = ocr_image_bytes
+    if companion_bytes is None and ocr_image_path is not None:
+        companion_bytes = (
+            store._read_bytes_safe(ocr_image_path)
+            if ocr_image_path.is_relative_to(store.root)
+            else ocr_image_path.read_bytes()
+        )
+    pinned_companion = ocr_image_path if (_ocr_image_pinned and ocr_image_path is not None and companion_bytes is not None) else None
+    has_companion = companion_bytes is not None
     if fmt == "pdf":
         def read_pages(reader, indices):
-            recovered = _ocr_pdf_pages(reader, indices, store, ocr, ocr_image_path)
+            recovered = _ocr_pdf_pages(reader, indices, store, ocr, companion_bytes, pinned_companion)
             # Only offer text when every page came from OCR. A mixed document's
             # other pages may contain conflicting transaction evidence.
             if collect_ocr and len(recovered) == len(reader.pages):
                 collect_ocr("\n".join(recovered[i] for i in sorted(recovered)))
             return recovered
-        result = parse_pdf(data, ocr_pages=read_pages, ocr_unrecognized=ocr_image_path is not None,
+        result = parse_pdf(data, ocr_pages=read_pages, ocr_unrecognized=has_companion,
                            requested_role=requested_role)
     elif fmt in PARSERS:
         result = PARSERS[fmt](data)
-    elif ocr_image_path is not None or fmt in OCR_FORMATS:
+    elif has_companion or fmt in OCR_FORMATS:
         state = orientation or ParseResult()
         info = image_info(data)
-        def inspect_image(path):
-            if info.needs_upright(state.rotation) and not hasattr(ocr, "oriented_layout"):
-                png = LocalOCR.encode_png(data, info.exif, state.rotation)
-                return _with_image(png, ".png", store, lambda p: _inspect_raster(ocr, p, info, state, collect_ocr, requested_role))
-            return _inspect_raster(ocr, path, info, state, collect_ocr, requested_role)
+        def inspect_image_bytes(raw_bytes: bytes, suffix: str, img_info, img_state, *, pinned_path: Path | None = None):
+            if _is_unpatched_local_ocr(ocr):
+                return _inspect_raster_bytes(ocr, raw_bytes, img_info, img_state, collect_ocr, requested_role)
+            if img_info.needs_upright(img_state.rotation) and not hasattr(ocr, "oriented_layout"):
+                png = LocalOCR.encode_png(raw_bytes, img_info.exif, img_state.rotation)
+                return _with_image(png, ".png", store, lambda p: _inspect_raster(ocr, p, img_info, img_state, collect_ocr, requested_role))
+            if pinned_path is not None:
+                return _inspect_raster(ocr, pinned_path, img_info, img_state, collect_ocr, requested_role)
+            return _with_image(raw_bytes, suffix, store, lambda p: _inspect_raster(ocr, p, img_info, img_state, collect_ocr, requested_role))
         try:
             if info.reason == MULTIFRAME:
                 raise RuntimeError(info.reason)
-            if ocr_image_path is not None and (fmt not in RASTER_TYPES or not info.mime):
+            if companion_bytes is not None and (fmt not in RASTER_TYPES or not info.mime):
                 # A companion may supply text for a HEIF; it cannot establish the original's orientation.
-                companion_info = image_info(ocr_image_path.read_bytes())
+                companion_info = image_info(companion_bytes)
                 if companion_info.reason == MULTIFRAME:
                     raise RuntimeError(companion_info.reason)
                 fixed = state.model_copy(update={"rotation_source": "manual"})
-                result = _inspect_raster(ocr, ocr_image_path, companion_info, fixed, collect_ocr, requested_role)
+                result = inspect_image_bytes(companion_bytes, ".png", companion_info, fixed, pinned_path=pinned_companion)
             else:
-                target = store.path(store.originals, digest)
-                result = (inspect_image(target) if target.exists() else _with_image(data, "." + fmt, store, inspect_image))
+                result = inspect_image_bytes(data, "." + fmt, info, state)
         except (RuntimeError, ValueError) as exc:
             result = ParseResult(ocr_error=str(exc), rotation=state.rotation)
         result = result.model_copy(update={"rotation_source": state.rotation_source,
@@ -316,8 +400,8 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
             return local.model_copy(update={"llm_error": str(exc)})
     else:
         image = data
-        if companion and is_heif_container(data):
-            image = companion.read_bytes()
+        if companion is not None and is_heif_container(data):
+            image = companion if isinstance(companion, (bytes, bytearray)) else companion.read_bytes()
             companion_info = image_info(image)
             if companion_info.reason:
                 return local

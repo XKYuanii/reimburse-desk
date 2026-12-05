@@ -1,9 +1,13 @@
+from __future__ import annotations
+
 import re
 from collections.abc import Callable, Iterable
 from datetime import date
 from io import BytesIO
+from typing import TYPE_CHECKING
 
-from pypdf import PdfReader
+if TYPE_CHECKING:
+    from pypdf import PdfReader
 
 from .screenshot_parser import parse_screenshot
 from ..bundler import labeled_order, labeled_orders
@@ -369,6 +373,8 @@ def parse_pdf_pages(page_texts: Iterable[str], *, layout_text: Callable[[int], s
 def parse_pdf(data: bytes, *, image_only: Callable[[PdfReader], ParseResult] | None = None,
               ocr_pages: Callable[[PdfReader, set[int]], dict[int, str]] | None = None,
               ocr_unrecognized: bool = False, requested_role=None) -> ParseResult:
+    from pypdf import PdfReader
+
     try:
         reader = PdfReader(BytesIO(data))
         if reader.is_encrypted:

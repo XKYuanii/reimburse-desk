@@ -92,14 +92,52 @@ export function onFileDrop(handler: (drop: DroppedFiles) => void): Promise<Unlis
     : Promise.resolve(() => {})
 }
 
+const EXPORT_TICKET_PREFIX = '__reimburse_export_ticket__:'
+const EXPORT_REPICK_SENTINEL = '__reimburse_export_repick__'
+
 export async function saveExportFile(response: Response, filename = '报销材料.zip', current = () => true): Promise<{path:string|null} | null> {
+  if (!current()) return null
   if (isDesktop()) {
     const bytes = await response.arrayBuffer()
     if (!current()) return null
-    const path = await invoke<string | null>('save_export_file', bytes, {
-      headers: { 'X-Export-Filename': encodeURIComponent(filename) },
-    })
-    return path ? {path} : null
+    const encodedName = encodeURIComponent(filename)
+    const runAttempt = async (forceDialog: boolean): Promise<{ path: string | null } | 'repick' | null> => {
+      const picked = await invoke<string | null>('save_export_file', new Uint8Array(0), {
+        headers: {
+          'X-Export-Filename': encodedName,
+          'X-Export-Phase': 'pick',
+          ...(forceDialog ? { 'X-Export-Force-Dialog': '1' } : {}),
+        },
+      })
+      if (!picked) return null
+      if (!picked.startsWith(EXPORT_TICKET_PREFIX)) {
+        return current() ? { path: picked } : null
+      }
+      const ticket = picked.slice(EXPORT_TICKET_PREFIX.length)
+      if (!current()) {
+        void invoke<string | null>('save_export_file', new Uint8Array(0), {
+          headers: { 'X-Export-Phase': 'discard', 'X-Export-Ticket': ticket },
+        }).catch(() => {})
+        return null
+      }
+      const saved = await invoke<string | null>('save_export_file', bytes, {
+        headers: {
+          'X-Export-Filename': encodedName,
+          'X-Export-Phase': 'commit',
+          'X-Export-Ticket': ticket,
+        },
+      })
+      if (saved === EXPORT_REPICK_SENTINEL) return current() ? 'repick' : null
+      if (!current()) return null
+      return saved ? { path: saved } : null
+    }
+    const first = await runAttempt(false)
+    if (first === 'repick') {
+      if (!current()) return null
+      const retry = await runAttempt(true)
+      return retry === 'repick' ? null : retry
+    }
+    return first
   }
   const blob = await response.blob()
   if (!current()) return null

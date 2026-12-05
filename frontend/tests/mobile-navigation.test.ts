@@ -43,7 +43,7 @@ async function run() {
         return new Promise(resolve => { finishRead = resolve })
       }
     }
-    return Response.json([])
+    return Response.json([], {headers: {'X-Workspace-Revision': '1'}})
   }
   await import('../src/main')
   await until(() => !firstRead && current('#capture'), '已存凭据直达 /capture 时应保留导航')

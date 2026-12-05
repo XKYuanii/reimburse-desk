@@ -1,5 +1,5 @@
 import { ExpenseConfirmation } from './components/ExpenseConfirmation'
-import { useLayoutEffect, useState, type ReactNode, type RefObject } from 'react'
+import { useLayoutEffect, useMemo, useState, type ReactNode, type RefObject } from 'react'
 import { PayoutReconcileModal } from './components/PayoutReconcileModal'
 import { ExportRange } from './components/ExportDialogs'
 import { BundleSuggestions } from './components/BundleSuggestions'
@@ -59,7 +59,8 @@ export function Board({ exportButton, children, review, items, files, ids, setSe
   current?: string; inspect?: (id:string)=>void; onExport:(ids:string[],reviewed?:Expense[])=>Promise<void>
   suggestions: BundleSuggestion[]; refresh: () => Promise<void>; items: Expense[]; files: SourceFile[]; notify: Notify }) {
   const contextMenu = useExpenseContextMenu()
-  const selectedItems = items.filter(i=>ids.includes(i.id))
+  const idSet = useMemo(() => new Set(ids), [ids])
+  const selectedItems = useMemo(() => items.filter(i => idSet.has(i.id)), [items, idSet])
   const [payout,setPayout] = useState(false)
   const [acting, setActing] = useState(false)
   const [suggestionsOpen, setSuggestionsOpen] = useState(false)
@@ -77,26 +78,27 @@ export function Board({ exportButton, children, review, items, files, ids, setSe
   const [error, setError] = useState('')
   const [progress,setProgress] = useState('all')
   const query = search.trim().toLowerCase()
-  const pool = byProgress(items,progress).filter(item => item.title.toLowerCase().includes(query))
-  const shown = pool.filter(item => filter === 'all' || item.status.light === filter).reverse()
-  const hiddenCount = selectedItems.filter(i=>!shown.some(row=>row.id===i.id)).length
+  const pool = useMemo(() => byProgress(items,progress).filter(item => item.title.toLowerCase().includes(query)), [items, progress, query])
+  const shown = useMemo(() => pool.filter(item => filter === 'all' || item.status.light === filter).reverse(), [pool, filter])
+  const shownSet = useMemo(() => new Set(shown.map(row => row.id)), [shown])
+  const hiddenCount = useMemo(() => selectedItems.filter(i => !shownSet.has(i.id)).length, [selectedItems, shownSet])
   const [crossExport,setCrossExport] = useState<Expense[]|null>(null)
-  const checked = !inspect && ids.filter(id => shown.some(item => item.id === id)).at(-1)
-  const visibleCurrent = checked || shown.find(item => item.id === current)?.id || shown[0]?.id || ''
+  const checked = !inspect && ids.filter(id => shownSet.has(id)).at(-1)
+  const visibleCurrent = checked || (current && shownSet.has(current) ? current : '') || shown[0]?.id || ''
   useLayoutEffect(() => {
     onCurrent(visibleCurrent)
   }, [onCurrent, visibleCurrent])
-  const byHash = new Map(files.map(file => [file.sha256, file]))
+  const byHash = useMemo(() => new Map(files.map(file => [file.sha256, file])), [files])
   function description(item: Expense) {
     const first = byHash.get(item.attachments[0]?.sha256)
     return first && [first.item_title, first.merchant].filter(value => value && value !== item.title).join(' · ')
   }
-  const ready = readyForSubmission(shown)
-  const green = pool.filter(i=>i.status.light==='green').length
-  const allShown = shown.length > 0 && shown.every(item => ids.includes(item.id))
-  const partlyShown = !allShown && shown.some(item => ids.includes(item.id))
+  const ready = useMemo(() => readyForSubmission(shown), [shown])
+  const green = useMemo(() => pool.filter(i=>i.status.light==='green').length, [pool])
+  const allShown = shown.length > 0 && shown.every(item => idSet.has(item.id))
+  const partlyShown = !allShown && shown.some(item => idSet.has(item.id))
   function selectShown() {
-    const others = ids.filter(id => !shown.some(item => item.id === id))
+    const others = ids.filter(id => !shownSet.has(id))
     setSelected(allShown ? others : [...others, ...shown.map(item => item.id)])
   }
   async function change(path: string, message: string, body?: object) {

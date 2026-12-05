@@ -3,8 +3,6 @@
 import struct
 import zlib
 
-from pypdf.generic import ContentStream, NameObject, StreamObject
-
 
 MAX_IMAGES = 12
 MAX_PIXELS = 32_000_000
@@ -12,6 +10,8 @@ MAX_SIDE = 32768
 
 
 def _painted_images(contents, resources, reader, visits, depth=0):
+    from pypdf.generic import ContentStream, NameObject, StreamObject
+
     if depth > 8 or visits[0] > 128:
         raise ValueError("PDF 表单层级或数量超限")
     if contents is None:
