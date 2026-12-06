@@ -364,7 +364,7 @@ def proposals(db, *, automatic=False):
                 and all(f.status == "parsed" and not f.role_review_required for f in t.files)]
     refused = {r[0] for r in db.execute("SELECT group_key FROM bundle_group_rejections")}
     standalone = {t.id for t in eligible if items[t.expense_id]["auto_created"] and not any(
-        items[t.expense_id][f] for f in ("title_locked", "amount_locked", "category_locked", "reason_locked"))}
+        items[t.expense_id][f] for f in ("title_locked", "amount_locked", "category_locked", "reason_locked", "expense_date_locked"))}
     def include_order_group(parts):
         return allowed(parts) and Proposal("multi_order", parts).group_key() not in refused
 
@@ -425,7 +425,7 @@ def confirm_group(db, plan):
     payments = [t for t in plan.parts if by_role(t, "payment")]
     owners = [editable(db, owner) for owner in dict.fromkeys(t.expense_id for t in plan.parts)]
     # Prefer the existing user-edited item when only one participant carries manual fields.
-    owners.sort(key=lambda i: (i.auto_created, not (i.title_locked or i.amount_locked or i.category_locked or i.reason_locked)))
+    owners.sort(key=lambda i: (i.auto_created, not (i.title_locked or i.amount_locked or i.category_locked or i.reason_locked or i.expense_date_locked)))
     target = merge_items(db, [item.id for item in owners])
     invoices = [f for t in plan.parts for f in by_role(t, "invoice")]
     db.executemany("INSERT OR IGNORE INTO bundle_coverage VALUES (?,?)",
@@ -497,7 +497,7 @@ def bind(db, a, b, *, automatic=False):
     # Keep the established multi-transaction item; an incoming singleton may fold into it.
     counts = {i.id: db.execute("SELECT count(*) FROM transactions WHERE expense_id=?", (i.id,)).fetchone()[0]
               for i in items}
-    fields = ("title", "category", "reason", "amount")
+    fields = ("title", "category", "reason", "amount", "expense_date")
     def locked(item):
         return {field for field in fields if getattr(item, field + "_locked")}
     items.sort(key=lambda i: (i.auto_created, -counts[i.id], -len(locked(i)), i.id))

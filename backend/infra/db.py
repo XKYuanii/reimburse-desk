@@ -165,7 +165,7 @@ _EXPECTED_TRIGGER_SQL = {
 _SCHEMA_FP_INT = int.from_bytes(
     sha256(
         (
-            "schema_rev:r11\n"
+            "schema_rev:r12\n"
             + "tables:" + ",".join(sorted(_REQUIRED_TABLES)) + "\n"
             + "indexes:" + ",".join(sorted(_REQUIRED_INDEXES)) + "\n"
             + "\n".join(f"{k}:{v}" for k, v in sorted(_EXPECTED_TRIGGER_SQL.items()))
@@ -533,6 +533,7 @@ class Database:
                 for column, definition in (
                     ("title_locked", "INTEGER NOT NULL DEFAULT 0"), ("category_locked", "INTEGER NOT NULL DEFAULT 0"),
                     ("reason_locked", "INTEGER NOT NULL DEFAULT 0"), ("legacy_sealed", "INTEGER NOT NULL DEFAULT 0"),
+                    ("expense_date_locked", "INTEGER NOT NULL DEFAULT 0"),
                     ("progress", "TEXT NOT NULL DEFAULT 'unsubmitted' CHECK(progress IN ('unsubmitted','submitted','reimbursed'))"),
                     ("submitted_amount_cents", "INTEGER CHECK(submitted_amount_cents BETWEEN 0 AND 999999999999)"),
                     ("submitted_at", "TEXT"), ("reimbursed_at", "TEXT"),
@@ -546,6 +547,14 @@ class Database:
                         db.execute(f"ALTER TABLE expenses ADD COLUMN {column} {definition}")
                 if "manual_amount_cents" not in expense_columns:
                     db.execute("UPDATE expenses SET manual_amount_cents=claim_amount_cents WHERE auto_created=0 OR amount_source='manual'")
+                if "expense_date_locked" not in expense_columns:
+                    db.execute("UPDATE expenses SET expense_date_locked=1 WHERE NOT auto_created AND expense_date IS NOT NULL")
+                    for item_id, exp_date in db.execute("SELECT id, expense_date FROM expenses WHERE auto_created").fetchall():
+                        originals = [SourceFile.model_validate_json(r[0]) for r in db.execute(
+                            "SELECT parse_json FROM sources JOIN attachments USING(sha256) WHERE expense_id=?", (item_id,))]
+                        derived = min((s.event_date.isoformat() for s in originals if s.event_date), default=None)
+                        if exp_date != derived:
+                            db.execute("UPDATE expenses SET expense_date_locked=1 WHERE id=?", (item_id,))
                 if "transaction_id" not in {r[1] for r in db.execute("PRAGMA table_info(attachments)")}:
                     db.execute("ALTER TABLE attachments ADD COLUMN transaction_id TEXT REFERENCES transactions(id)")
                     db.execute("""INSERT INTO transactions(id,expense_id,legacy)

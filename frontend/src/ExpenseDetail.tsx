@@ -4,13 +4,65 @@ import { RoleSelect } from './components/RoleSelect'
 import { useEffect, useState } from 'react'
 import { ProgressControl } from './components/ProgressControl'
 import { canPreview, displayClaim, amountLabel, attachmentPath, categoryNames, errorText, expensePath, get, issues, money, mutate, roleNames, type Expense, type SourceFile } from './api'
-import { FileInfo, InvoiceReview, RecognitionNotes, needsProductName, ProductNameAction, type ProductNameJobs } from './materials'
+import { FileInfo, InvoiceReview, MaterialRecognitionBanner, MaterialRecognitionControls, needsProductName, ProductNameAction, RecognitionNotes, requiresProductNamePng, useHasRecognitionStrip, type ProductNameJobs } from './materials'
 import { Icon, Modal, OriginalPreview, Status } from './ui'
 import { ReasonPreviewButton } from './ItineraryEditor'
 
 function Thumbnail({ file, refresh, locked, itemId, candidate }: { file: SourceFile; refresh: () => Promise<void>; locked: boolean; itemId?: string; candidate?:boolean }) {
   return canPreview(file) && file.format!=='pdf'
     ? <OriginalPreview file={file} refresh={refresh} locked={locked} itemId={itemId} candidate={candidate} label={'查看原图：' + file.original_name} thumbnail /> : null
+}
+
+function LinkedAttachmentRow({
+  item,
+  link,
+  file,
+  locked,
+  busy,
+  recognizing,
+  titleJobs,
+  refresh,
+  onAdjust,
+  onDetach,
+  onSplit,
+}: {
+  item: Expense
+  link: Expense['attachments'][number]
+  file: SourceFile
+  locked: boolean
+  busy: boolean
+  recognizing: boolean
+  titleJobs: ProductNameJobs
+  refresh: () => Promise<void>
+  onAdjust: () => void
+  onDetach: () => void
+  onSplit: () => void
+}) {
+  const hasStrip = useHasRecognitionStrip(file, recognizing)
+  return <div className="material-row detail-attachment-row">
+    <FileInfo file={file} recognizing={false} refresh={refresh} locked={locked || item.sealed}
+      notes={hasStrip ? null : undefined} />
+    <Thumbnail file={file} refresh={refresh} locked={locked} itemId={item.id} />
+    <div className="file-meta"><b>{money(file.amount_cents)}</b>
+      <small>{link.transaction_id === null ? '本事项共用' : '第' + (item.transactions.findIndex(t => t.id === link.transaction_id) + 1) + '笔交易'}</small>
+      <small>{roleNames[file.role]} · {file.event_date || '日期未知'}</small>
+    </div>
+    <div className="actions attachment-actions">
+      <fieldset className="material-controls" disabled={busy || locked}>
+        <RoleSelect file={file} refresh={refresh} />
+        <InvoiceReview file={file} refresh={refresh} />
+        <MaterialRecognitionControls file={file} locked={busy || locked || recognizing} refresh={refresh} />
+        {needsProductName(file) && requiresProductNamePng(file) && <ProductNameAction file={file} jobs={titleJobs} locked={locked} />}
+      </fieldset>
+      {file.format === 'pdf' && <OriginalPreview file={file} refresh={refresh} locked={locked} itemId={item.id} label="查看原件" />}
+      {file.role === 'itinerary' && link.derived && <ReasonPreviewButton link={link} />}
+      {(item.transactions.length > 1 || ['invoice', 'detail', 'itinerary'].includes(file.role)) &&
+        <button className="text-button" disabled={busy || item.sealed} onClick={onAdjust}>调整材料归属</button>}
+      <button className="text-button muted" disabled={busy || item.sealed} onClick={onDetach}>解除关联</button>
+      {item.attachments.length > 1 && <button className="text-button" disabled={busy || item.sealed} onClick={onSplit}>拆出原件</button>}
+    </div>
+    <MaterialRecognitionBanner file={file} refresh={refresh} locked={locked || item.sealed} recognizing={recognizing} />
+  </div>
 }
 
 export function ExpenseDetail({ item, items, recognizing, onDelete, files, refresh, edit, editReason, notify, onExport, reviewAmount, titleJobs }: {
@@ -58,10 +110,16 @@ export function ExpenseDetail({ item, items, recognizing, onDelete, files, refre
     setBusy(true); setError('')
     try {
       const role = files.find(file=>file.sha256===digest)?.role
-      await mutate(attachmentPath(item.id, digest), attach ? 'PUT' : 'DELETE',
+      const response = await mutate(attachmentPath(item.id, digest), attach ? 'PUT' : 'DELETE',
         attach && role && role !== 'other' ? {expected_role: role} : undefined)
+      const removed = !attach && response.headers.get('X-Expense-Removed') === '1'
       await refresh()
-      notify(attach ? '已确认关联材料' : '已解除材料关联')
+      if (removed && typeof location !== 'undefined') {
+        location.hash = 'board'
+        notify('已解除关联，空自动事项已自动移除')
+      } else {
+        notify(attach ? '已确认关联材料' : '已解除材料关联')
+      }
     } catch (e) { setError(errorText(e)) } finally { setBusy(false) }
   }
   const mergeable = items.filter(other=>other.id !== item.id && !other.sealed)
@@ -106,24 +164,27 @@ export function ExpenseDetail({ item, items, recognizing, onDelete, files, refre
       {item.attachments.map(link => {
         const file = files.find(f => f.sha256 === link.sha256)
         const locked = items.some(i=>i.sealed && i.attachments.some(a=>a.sha256===link.sha256))
-        return file && <div key={link.sha256} className="material-row"><FileInfo file={file} recognizing={recognizing.has(file.sha256)} />
-          <Thumbnail file={file} refresh={refresh} locked={locked} itemId={item.id}/>
-          <div className="file-meta"><b>{money(file.amount_cents)}</b>
-            <small>{link.transaction_id === null ? '本事项共用' : '第' + (item.transactions.findIndex(t => t.id === link.transaction_id) + 1) + '笔交易'}</small><small>{roleNames[file.role]} · {file.event_date || '日期未知'}</small></div>
-          <div className="actions attachment-actions"><fieldset disabled={busy || locked}>
-            <RoleSelect file={file} refresh={refresh}/><InvoiceReview file={file} refresh={refresh}/>{needsProductName(file) && <ProductNameAction file={file} jobs={titleJobs} locked={locked}/>}</fieldset>{file.format === 'pdf' && <OriginalPreview file={file} refresh={refresh} locked={locked} itemId={item.id} label="查看原件" />}
-            {file.role === 'itinerary' && link.derived && <ReasonPreviewButton link={link} />}
-            {(item.transactions.length > 1 || ['invoice','detail','itinerary'].includes(file.role)) &&
-              <button className="text-button" disabled={busy || item.sealed} onClick={() => setAdjust(file.sha256)}>调整材料归属</button>}
-            <button className="text-button muted" disabled={busy || item.sealed} onClick={() => void changeLink(file.sha256, false)}>解除关联</button>{item.attachments.length > 1 && <button className="text-button" disabled={busy || item.sealed} onClick={() => void run(async () => { await mutate(attachmentPath(item.id, file.sha256) + '/split', 'POST'); notify('已拆出原件') })}>拆出原件</button>}</div>
-        </div>
+        return file && <LinkedAttachmentRow
+          key={link.sha256}
+          item={item}
+          link={link}
+          file={file}
+          locked={locked}
+          busy={busy}
+          recognizing={recognizing.has(file.sha256)}
+          titleJobs={titleJobs}
+          refresh={refresh}
+          onAdjust={() => setAdjust(file.sha256)}
+          onDetach={() => void changeLink(file.sha256, false)}
+          onSplit={() => void run(async () => { await mutate(attachmentPath(item.id, file.sha256) + '/split', 'POST'); notify('已拆出原件') })}
+        />
       })}
       {!item.attachments.length && <p className="empty-text">尚未关联材料，请核对下方候选或从材料库选择。</p>}
       <button className="btn secondary" disabled={busy || item.sealed} onClick={() => setPicker(
         (item.category === 'transport' ? ['invoice','itinerary','payment'] as const : ['payment','detail','invoice'] as const)
           .find(role => !files.some(f => f.role === role && item.attachments.some(a => a.sha256 === f.sha256))) ?? 'detail'
       )}><Icon name="link" size={15} />从材料库关联</button>
-      {picker && <MaterialPicker itemId={item.id} initialRole={picker} refresh={refresh} close={() => setPicker(null)} />}
+      {picker && <MaterialPicker itemId={item.id} initialRole={picker} refresh={refresh} notify={notify} close={() => setPicker(null)} />}
       {adjustedLink && adjustedFile && <AttachmentScope item={item} link={adjustedLink} file={adjustedFile}
         refresh={refresh} close={() => setAdjust('')} />}
     </section>

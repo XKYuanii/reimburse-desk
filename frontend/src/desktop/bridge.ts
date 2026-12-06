@@ -39,7 +39,7 @@ export async function onWindowVisible(handler: (visible: boolean) => void): Prom
 let runtime: Promise<DesktopRuntimeInfo> | undefined
 export function getDesktopRuntimeInfo(): Promise<DesktopRuntimeInfo> {
   if (!isDesktop()) return Promise.resolve({
-    backend_url: location.origin, app_version: '1.0.0', data_dir: null,
+    backend_url: location.origin, app_version: '1.1.0', data_dir: null,
     is_portable: false, is_tauri: false, workspace_id: null, instance_token: null,
   })
   return runtime ??= invoke<DesktopRuntimeInfo>('get_desktop_runtime_info').catch(error => {

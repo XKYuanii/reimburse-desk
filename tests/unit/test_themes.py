@@ -279,7 +279,7 @@ def test_health_identity_cors_and_remote_privacy(tmp_path, request_api):
                    "http://localhost:5173", "http://127.0.0.1:5173"):
         status, headers, body = request_api("/api/health", origin)
         assert status == 200 and headers[b"access-control-allow-origin"].decode() == origin
-        assert json.loads(body).items() >= {"app": "reimburse-desk", "version": "1.0.0",
+        assert json.loads(body).items() >= {"app": "reimburse-desk", "version": "1.1.0",
                                            "workspace_id": workspace_tag(tmp_path)}.items()
         assert request_api("/api/theme", origin, method="OPTIONS")[0] == 200
     assert request_api("/api/theme", "https://foreign.example")[0] == 403

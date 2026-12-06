@@ -80,7 +80,7 @@ jobs:
         run: |
           .\.venv\Scripts\python.exe scripts/build_desktop.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\.venv\Scripts\python.exe scripts/audit_licenses.py --artifact release/reimburse-desk-1.0.0-win-x64-portable --allow-desktop-runtime-exceptions
+          .\.venv\Scripts\python.exe scripts/audit_licenses.py --artifact release/reimburse-desk-1.1.0-win-x64-portable --allow-desktop-runtime-exceptions
 
       - name: Verify desktop release payloads and cold starts
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'

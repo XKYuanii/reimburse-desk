@@ -80,6 +80,39 @@ export interface Orientation {
   copy_hash: string | null
 }
 export const canPreview = (file: SourceFile) => /^(pdf|png|jpe?g|gif|webp|bmp|tiff?)$/i.test(file.format)
+export const isImageMaterial = (file: SourceFile) => /^(png|jpe?g|gif|webp|bmp|tiff?|heic|heif)$/i.test(file.format)
+export type RecognitionChannel = 'local' | 'vision' | 'text'
+export interface RecognitionDiffItem {
+  field: string
+  label: string
+  before: string
+  after: string
+}
+export interface ManualRecognitionProposal {
+  id: string
+  source_sha: string
+  channel: RecognitionChannel
+  role: Role
+  amount_cents: number | null
+  paid_amount_cents: number | null
+  invalidate_paid: boolean
+  event_date: string | null
+  invoice: { invoice_no: string; amount_cents: number; issue_date: string | null } | null
+  item_title: string | null
+  merchant: string | null
+  remarks?: string | null
+  order_no: string | null
+  payment_no: string | null
+  diffs: RecognitionDiffItem[]
+}
+export interface ManualRecognitionFeedback {
+  channel: RecognitionChannel
+  outcome?: 'pending' | 'unchanged' | 'empty'
+  summary: string
+  updated_at: string
+  proposal?: ManualRecognitionProposal | null
+  error?: boolean
+}
 export interface SourceFile extends Pick<Orientation, 'rotation' | 'rotation_version' | 'rotation_source'> {
   sha256: string
   original_name: string
@@ -96,7 +129,8 @@ export interface SourceFile extends Pick<Orientation, 'rotation' | 'rotation_ver
   role_review_required: boolean
   role_version?: number
   import_epoch?: number | null
-  vision_candidate?: {role: Role; amount_cents: number|null; event_date: string|null; conflicts: string[]} | null
+  vision_candidate?: {role: Role; amount_cents: number|null; event_date: string|null; invoice?: {invoice_no: string; amount_cents: number; issue_date: string | null} | null; conflicts: string[]} | null
+  last_recognition?: ManualRecognitionFeedback | null
   role_source?: 'filename' | 'llm' | null
   ocr_error: string | null
   llm_error?: string | null

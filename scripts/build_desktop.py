@@ -21,9 +21,9 @@ from scripts.cargo_licenses import TAURI, cargo_audit, cargo_env
 from scripts.release_inputs import sha
 
 RELEASE = ROOT / "release"
-PORTABLE = RELEASE / "reimburse-desk-1.0.0-win-x64-portable"
+PORTABLE = RELEASE / "reimburse-desk-1.1.0-win-x64-portable"
 ZIP = RELEASE / (PORTABLE.name + ".zip")
-SETUP = RELEASE / "报销台_1.0.0_x64-setup.exe"
+SETUP = RELEASE / "报销台_1.1.0_x64-setup.exe"
 REPORT = ROOT / "build/desktop-artifact-audit.json"
 LOCK = TAURI / "Cargo.lock"
 CLI = ROOT / "frontend/node_modules/@tauri-apps/cli/tauri.js"

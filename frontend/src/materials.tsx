@@ -3,8 +3,8 @@ import { RoleSelect } from './components/RoleSelect'
 import { isVirtualMaterialError, VirtualEndpointNotice } from './VirtualEndpointNotice'
 import { BundleSuggestions, suggestionMembers } from './components/BundleSuggestions'
 import type { BundleSuggestion } from './api'
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
-import { canPreview, currentSessionGuard, progressNames, deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type Role, type SourceFile } from './api'
+import { ApiError, canPreview, currentSessionGuard, isImageMaterial, progressNames, deleteFile, findCapture, type CaptureReceipt, errorText, friendlyMessage, inputCents, money, mutate, parseNames, request, roleNames, type Expense, type RecognitionChannel, type Role, type SourceFile } from './api'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from 'react'
 import { useFormProblem, CompareOriginals, Icon, ListCheck, Modal, OriginalPreview, WorkspaceEmpty } from './ui'
 import { isDesktop, pickImportFiles, readSelectedFile } from './desktop/bridge'
 import { archiveSummary, droppedFiles, folderFiles, folderLimit, materialAccept, rarHint, uploadMaterial } from './materialFiles'
@@ -277,6 +277,328 @@ export function RecognitionNotes({ file, receipt, compact, retry }: {
   return <details className="recognition-notes material-diagnostic"><summary>{summary} <span>详情</span></summary>{reasons}</details>
 }
 
+interface LiveFeedback {
+  requestNumber?: number
+  busy?: RecognitionChannel | 'adopt' | 'dismiss'
+  error?: string
+  errorCode?: string
+  errorChannel?: RecognitionChannel
+  dismissedStamp?: string
+}
+
+const feedbackMap = new Map<string, LiveFeedback>()
+const feedbackListeners = new Set<() => void>()
+
+function updateLiveFeedback(sha256: string, patch: Partial<LiveFeedback> | null) {
+  if (patch === null) {
+    feedbackMap.delete(sha256)
+  } else {
+    const prev = feedbackMap.get(sha256) ?? {}
+    feedbackMap.set(sha256, { ...prev, ...patch })
+  }
+  for (const fn of feedbackListeners) fn()
+}
+
+function subscribeLiveFeedback(listener: () => void) {
+  feedbackListeners.add(listener)
+  return () => { feedbackListeners.delete(listener) }
+}
+
+function useLiveFeedback(sha256: string): LiveFeedback | undefined {
+  return useSyncExternalStore(
+    subscribeLiveFeedback,
+    () => feedbackMap.get(sha256),
+    () => undefined,
+  )
+}
+
+export function clearLiveFeedback() {
+  feedbackMap.clear()
+  for (const fn of feedbackListeners) fn()
+}
+
+const channelNames: Record<RecognitionChannel, string> = {
+  local: '本地识别',
+  vision: '大模型识图',
+  text: '文本整理',
+}
+
+function isChannelBusy(busy?: LiveFeedback['busy']): busy is RecognitionChannel {
+  return busy === 'local' || busy === 'vision' || busy === 'text'
+}
+
+export function useHasRecognitionStrip(file: SourceFile, recognizing = false): boolean {
+  const live = useLiveFeedback(file.sha256)
+  if (isChannelBusy(live?.busy) || recognizing || live?.error) return true
+  if (file.last_recognition && live?.dismissedStamp !== file.last_recognition.updated_at) return true
+  if (file.vision_candidate) return true
+  return false
+}
+
+export function MaterialRecognitionControls({ file, refresh, locked = false }: {
+  file: SourceFile; refresh: Refresh; locked?: boolean
+}) {
+  const live = useLiveFeedback(file.sha256)
+  const [open, setOpen] = useState(false)
+  const [flipUp, setFlipUp] = useState(false)
+  const wrapRef = useRef<HTMLSpanElement>(null)
+  const latestFile = useRef<SourceFile | null>(null)
+  useLayoutEffect(() => {
+    latestFile.current = file
+    return () => { latestFile.current = null }
+  }, [file])
+  const busy = live?.busy
+  const runningChannel = isChannelBusy(busy) ? busy : null
+  const disabled = locked || Boolean(busy) || file.manually_verified
+  const showVision = isImageMaterial(file) && file.role !== 'itinerary'
+
+  useEffect(() => {
+    if (!open) return
+    function onPointer(e: PointerEvent) {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    function onNav() { setOpen(false) }
+    window.addEventListener('pointerdown', onPointer)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('hashchange', onNav)
+    return () => {
+      window.removeEventListener('pointerdown', onPointer)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('hashchange', onNav)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (disabled && open) setOpen(false)
+  }, [disabled, open])
+
+  function toggleMenu() {
+    if (disabled) return
+    if (!open && wrapRef.current && typeof window !== 'undefined') {
+      const rect = wrapRef.current.getBoundingClientRect()
+      setFlipUp(rect.bottom + 190 > window.innerHeight && rect.top > 200)
+    }
+    setOpen(v => !v)
+  }
+
+  async function runChannel(channel: RecognitionChannel) {
+    setOpen(false)
+    const alive = currentSessionGuard()
+    const requestNumber = (feedbackMap.get(file.sha256)?.requestNumber ?? 0) + 1
+    const isLatest = () => alive() && feedbackMap.get(file.sha256)?.requestNumber === requestNumber
+    updateLiveFeedback(file.sha256, { requestNumber, busy: channel, error: undefined, errorCode: undefined, errorChannel: channel })
+    try {
+      const res = await mutate('/files/' + file.sha256 + '/recognize', 'POST', { channel })
+      const next: SourceFile | null = await res.clone().json().catch(() => null)
+      if (!isLatest()) return
+      updateLiveFeedback(file.sha256, { busy: undefined, error: undefined, errorCode: undefined, dismissedStamp: undefined })
+      await refresh()
+      if (next?.last_recognition?.outcome === 'unchanged') {
+        const stamp = next.last_recognition.updated_at
+        window.setTimeout(() => {
+          const cur = feedbackMap.get(file.sha256)
+          const displayed = latestFile.current
+          if (!isLatest() || cur?.busy || cur?.error || cur?.dismissedStamp === stamp ||
+              displayed?.sha256 !== file.sha256 || displayed.last_recognition?.outcome !== 'unchanged' ||
+              displayed.last_recognition.updated_at !== stamp) return
+          updateLiveFeedback(file.sha256, { dismissedStamp: stamp })
+          void mutate('/files/' + file.sha256 + '/recognition-proposal', 'POST', {
+            decision: 'dismiss', proposal_id: '', expected_updated_at: stamp,
+          }).catch(() => {})
+        }, 4200)
+      }
+    } catch (e) {
+      if (!isLatest()) return
+      const code = e instanceof ApiError ? e.code : undefined
+      updateLiveFeedback(file.sha256, {
+        busy: undefined,
+        error: errorText(e),
+        errorCode: code,
+        errorChannel: channel,
+      })
+    }
+  }
+
+  const triggerLabel = runningChannel === 'local' ? '识别中…'
+    : runningChannel === 'vision' ? '识图中…'
+    : runningChannel === 'text' ? '整理中…'
+    : '识别'
+
+  return <span ref={wrapRef} className="recognition-menu-wrap">
+    <button type="button"
+      className={'recognition-menu-btn' + (open ? ' open' : '')}
+      aria-haspopup="menu"
+      aria-expanded={open}
+      disabled={disabled}
+      title={file.manually_verified ? '此材料已人工核定' : '选择手动识别方式'}
+      onClick={toggleMenu}>
+      {triggerLabel}{!runningChannel && <span className="caret" aria-hidden="true">▾</span>}
+    </button>
+    {open && <div className={'recognition-menu-popover' + (flipUp ? ' flip-up' : '')} role="menu" aria-label="手动识别方式">
+      <button type="button" className="recognition-menu-item" role="menuitem" onClick={() => void runChannel('local')}>
+        <b>本地识别</b><span>离线重跑本机解析与 OCR</span>
+      </button>
+      {showVision && <button type="button" className="recognition-menu-item" role="menuitem" onClick={() => void runChannel('vision')}>
+        <b>大模型识图</b><span>按设置页外发权限识图</span>
+      </button>}
+      <button type="button" className="recognition-menu-item" role="menuitem" onClick={() => void runChannel('text')}>
+        <b>文本整理</b><span>仅发本机脱敏文本提炼字段</span>
+      </button>
+    </div>}
+  </span>
+}
+
+export function MaterialRecognitionBanner({ file, refresh, locked = false, recognizing = false }: {
+  file: SourceFile; refresh?: Refresh; locked?: boolean; recognizing?: boolean
+}) {
+  const live = useLiveFeedback(file.sha256)
+  const runningChannel = isChannelBusy(live?.busy) ? live.busy : null
+  const isRunning = Boolean(runningChannel || recognizing)
+  const cand = file.vision_candidate
+  const rec = file.last_recognition
+  const showRec = Boolean(rec && live?.dismissedStamp !== rec.updated_at)
+
+  async function decideProposal(decision: 'adopt' | 'dismiss', proposalId: string) {
+    if (!refresh) return
+    const alive = currentSessionGuard()
+    updateLiveFeedback(file.sha256, { busy: decision, error: undefined, errorCode: undefined })
+    try {
+      await mutate('/files/' + file.sha256 + '/recognition-proposal', 'POST', {
+        decision,
+        proposal_id: proposalId,
+      })
+      if (!alive()) return
+      updateLiveFeedback(file.sha256, { busy: undefined, error: undefined, dismissedStamp: undefined })
+      await refresh()
+    } catch (e) {
+      if (!alive()) return
+      updateLiveFeedback(file.sha256, { busy: undefined, error: errorText(e) })
+    }
+  }
+
+  async function dismissNeutral(stamp: string) {
+    updateLiveFeedback(file.sha256, { dismissedStamp: stamp })
+    const alive = currentSessionGuard()
+    try {
+      await mutate('/files/' + file.sha256 + '/recognition-proposal', 'POST', {
+        decision: 'dismiss', proposal_id: '', expected_updated_at: stamp,
+      })
+      if (alive() && refresh) await refresh()
+    } catch { /* Optimistic close remains in effect */ }
+  }
+
+  async function decideLegacyCandidate(decision: 'adopt' | 'dismiss') {
+    if (!cand || !refresh) return
+    const alive = currentSessionGuard()
+    updateLiveFeedback(file.sha256, { busy: decision, error: undefined, errorCode: undefined })
+    try {
+      await mutate('/files/' + file.sha256 + '/vision-candidate', 'POST', {
+        decision,
+        expected_role: cand.role,
+        expected_amount_cents: cand.amount_cents ?? null,
+        expected_event_date: cand.event_date ?? null,
+        expected_invoice: cand.invoice ?? null,
+      })
+      if (!alive()) return
+      updateLiveFeedback(file.sha256, { busy: undefined, error: undefined, dismissedStamp: undefined })
+      await refresh()
+    } catch (e) {
+      if (!alive()) return
+      updateLiveFeedback(file.sha256, { busy: undefined, error: errorText(e) })
+    }
+  }
+
+  if (isRunning) {
+    const label = runningChannel === 'local' ? '正在本地识别…'
+      : runningChannel === 'vision' ? '正在大模型识图…'
+      : runningChannel === 'text' ? '正在文本整理…'
+      : '正在识别中…'
+    return <div className="recognition-strip running" role="status">
+      <div className="strip-body">
+        <span className="strip-dot" aria-hidden="true" />
+        <span><b>{label}</b> 完成后若有新增或变更字段，将在此展示对比供确认</span>
+      </div>
+      <div className="strip-actions" />
+    </div>
+  }
+
+  if (live?.error) {
+    const isVirtual = isVirtualMaterialError(live.errorCode, live.error)
+    const mentionsSettings = live.error.includes('设置')
+    return <div className="recognition-strip error" role="alert">
+      <div className="strip-body">
+        {isVirtual ? (
+          <VirtualEndpointNotice model={live.errorChannel === 'text' ? 'text' : 'vision'} detail={friendlyMessage(live.error, '请核对模型地址')} />
+        ) : (
+          <span>{live.error}</span>
+        )}
+      </div>
+      <div className="strip-actions">
+        {!isVirtual && mentionsSettings && <a className="btn secondary sm" href="#settings">去设置开启</a>}
+        <button type="button" className="strip-close" aria-label="关闭提示"
+          onClick={() => updateLiveFeedback(file.sha256, { error: undefined, errorCode: undefined })}>×</button>
+      </div>
+    </div>
+  }
+
+  const proposal = showRec && rec?.outcome === 'pending' ? rec.proposal : null
+  if (proposal) {
+    return <div className="recognition-strip candidate" role="status">
+      <div className="strip-body">
+        <span className="strip-pill">{channelNames[proposal.channel]} · 待确认变更</span>
+        {proposal.diffs.map(d => (
+          <span className="diff-chip" key={d.field}>
+            <span>{d.label}</span> <s>{d.before}</s> <span className="arrow" aria-hidden="true">→</span> <b>{d.after}</b>
+          </span>
+        ))}
+      </div>
+      {refresh && !locked && !file.manually_verified ? <div className="strip-actions">
+        <button type="button" className="btn secondary sm" disabled={Boolean(live?.busy)}
+          onClick={() => void decideProposal('dismiss', proposal.id)}>保留原值</button>
+        <button type="button" className="btn primary sm" disabled={Boolean(live?.busy)}
+          onClick={() => void decideProposal('adopt', proposal.id)}>
+          {live?.busy === 'adopt' ? '采用中…' : '采用结果'}
+        </button>
+      </div> : <div className="strip-actions" />}
+    </div>
+  }
+
+  if (showRec && rec) {
+    return <div className="recognition-strip neutral" role="status">
+      <div className="strip-body">
+        <span className="strip-pill">{channelNames[rec.channel]}</span>
+        <span className="strip-summary">{rec.summary}</span>
+      </div>
+      <div className="strip-actions">
+        <button type="button" className="strip-close" aria-label="关闭识别结果" onClick={() => void dismissNeutral(rec.updated_at)}>×</button>
+      </div>
+    </div>
+  }
+
+  if (cand) {
+    return <div className="recognition-strip candidate" role="status">
+      <div className="strip-body">
+        <span className="strip-pill">大模型识图 · 待确认建议</span>
+        {cand.role !== file.role && <span className="diff-chip"><span>类型</span> <s>{roleNames[file.role]}</s> <span className="arrow" aria-hidden="true">→</span> <b>{roleNames[cand.role]}</b></span>}
+        {cand.amount_cents != null && cand.amount_cents !== file.amount_cents && <span className="diff-chip"><span>金额</span> <s>{file.amount_cents != null ? money(file.amount_cents) : '未识别'}</s> <span className="arrow" aria-hidden="true">→</span> <b>{money(cand.amount_cents)}</b></span>}
+        {cand.event_date && cand.event_date !== file.event_date && <span className="diff-chip"><span>日期</span> <s>{file.event_date || '未识别'}</s> <span className="arrow" aria-hidden="true">→</span> <b>{cand.event_date}</b></span>}
+        {cand.invoice && cand.invoice.invoice_no !== file.invoice?.invoice_no && <span className="diff-chip"><span>票号</span> <s>{file.invoice?.invoice_no || '未识别'}</s> <span className="arrow" aria-hidden="true">→</span> <b>{cand.invoice.invoice_no}</b></span>}
+      </div>
+      {refresh && !locked && !file.manually_verified ? <div className="strip-actions">
+        <button type="button" className="btn secondary sm" disabled={Boolean(live?.busy)} onClick={() => void decideLegacyCandidate('dismiss')}>保留原值</button>
+        <button type="button" className="btn primary sm" disabled={Boolean(live?.busy)} onClick={() => void decideLegacyCandidate('adopt')}>
+          {live?.busy === 'adopt' ? '采用中…' : '采用结果'}
+        </button>
+      </div> : <div className="strip-actions" />}
+    </div>
+  }
+
+  return null
+}
+
 export function needsProductName(file: SourceFile) {
   const title = (file.item_title || '').normalize('NFKC').trim()
   return file.status === 'parsed' && !file.manually_verified &&
@@ -308,7 +630,9 @@ function LinkedProgress({owners}: {owners:Expense[]}) {
   return <details className="linked-progress"><summary>关联 {owners.length} 项</summary>
     {owners.map(i=><small key={i.id}>{i.title} · {label(i)}</small>)}</details>
 }
-export function FileInfo({ file, recognizing = false, owners, notes }: { file: SourceFile; recognizing?: boolean; owners?:Expense[]; notes?: ReactNode }) {
+export function FileInfo({ file, recognizing = false, owners, notes }: {
+  file: SourceFile; recognizing?: boolean; owners?: Expense[]; notes?: ReactNode; refresh?: Refresh; locked?: boolean
+}) {
   return <div className="file-info"><span className="file-tile"><Icon name="file" /></span>
     <div><strong>{file.item_title?.trim() || (recognizing ? file.original_name : roleNames[file.role])}</strong><small>{recognizing ? '正在识别中…' : <>{roleNames[file.role]} · {file.format.toUpperCase()} · {file.manually_verified && file.role === 'invoice' ? '已人工核定' : parseNames[file.status]}
       {file.role_review_required && (file.vision_candidate ? ' · 材料角色待核对' : file.role_source === 'llm' ? ' · 角色由 AI 识别建议，请核对'
@@ -450,6 +774,56 @@ export function ImportPanel({ batch, files, refresh, pick, items=[], cards=[], n
     </div></div>}
   </section>
 }
+function LibraryMaterialRow({
+  file,
+  receipt,
+  recognizing,
+  checked,
+  onToggle,
+  owners,
+  isSealed,
+  refresh,
+  retry,
+  titleJobs,
+  onAskDelete,
+}: {
+  file: SourceFile
+  receipt?: Receipt
+  recognizing: boolean
+  checked: boolean
+  onToggle: () => void
+  owners: Expense[]
+  isSealed: boolean
+  refresh: Refresh
+  retry?: (digest: string, textOnly?: boolean) => Promise<void>
+  titleJobs: ProductNameJobs
+  onAskDelete: () => void
+}) {
+  const processing = recognizing || receipt?.jobStatus === 'queued' || receipt?.jobStatus === 'running'
+  const live = useLiveFeedback(file.sha256)
+  const manualBusy = isChannelBusy(live?.busy)
+  const hasStrip = useHasRecognitionStrip(file, processing)
+  return <div className="material-row library-row">
+    <ListCheck name={'选择 ' + file.original_name} checked={checked} onChange={onToggle} />
+    <FileInfo file={file} recognizing={false} owners={owners} refresh={refresh} locked={isSealed}
+      notes={hasStrip ? null : <RecognitionNotes compact file={file} receipt={receipt}
+        retry={file.manually_verified || isSealed ? undefined : retry} />} />
+    <div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
+    <div className="actions library-actions">
+      <OriginalPreview file={file} refresh={refresh} locked={isSealed} label="查看原件" />
+      <fieldset className="material-controls" disabled={isSealed || manualBusy}>
+        <RoleSelect file={file} refresh={refresh} />
+        <InvoiceReview file={file} refresh={refresh} />
+        <MaterialRecognitionControls file={file} locked={Boolean(processing) || isSealed} refresh={refresh} />
+        {needsProductName(file) && requiresProductNamePng(file) && <ProductNameAction file={file} locked={isSealed} jobs={titleJobs} />}
+        <span className="action-divider" aria-hidden="true" />
+        <button type="button" className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={onAskDelete}>删除</button>
+      </fieldset>
+    </div>
+    <MaterialRecognitionBanner file={file} refresh={refresh} locked={isSealed} recognizing={processing} />
+  </div>
+}
+
 export function Library({ files, items, refresh, onDeleted, focusFile, recognizing, titleJobs, receipts=[], retry }: {
   receipts?: Receipt[]; retry?: (digest: string, textOnly?:boolean) => Promise<void>
   titleJobs: ProductNameJobs
@@ -566,19 +940,22 @@ export function Library({ files, items, refresh, onDeleted, focusFile, recognizi
     </div>
     {result && <div className="library-result" role="status">{result}
       <button className="icon-button" aria-label="关闭删除结果" onClick={() => setResult('')}><Icon name="close" size={16} /></button></div>}
-    <div className="panel-scroll">{list.map(file => {
-      const receipt = latestReceipt.get(file.sha256)
-      const processing = recognizing?.has(file.sha256) || receipt?.jobStatus === 'queued' || receipt?.jobStatus === 'running'
-      return <div className="material-row library-row" key={file.sha256}>
-      <ListCheck name={'选择 ' + file.original_name} checked={selected.has(file.sha256)} onChange={() => toggle(file.sha256)} />
-      <FileInfo file={file} recognizing={processing} owners={ownersByHash.get(file.sha256) ?? []}
-        notes={processing ? null : <RecognitionNotes compact file={file} receipt={receipt}
-          retry={file.manually_verified || sealed.has(file.sha256) ? undefined : retry}/>}/>
-      <div className="file-meta"><b>{money(file.amount_cents)}</b><small>{file.event_date || '日期未识别'}</small></div>
-      <div className="actions"><OriginalPreview file={file} refresh={refresh} locked={sealed.has(file.sha256)} label="查看原件"/><fieldset className="material-controls" disabled={sealed.has(file.sha256)}><RoleSelect file={file} refresh={refresh} /><InvoiceReview file={file} refresh={refresh} />
-        {needsProductName(file) && <ProductNameAction file={file} locked={sealed.has(file.sha256)} jobs={titleJobs} />}
-      <button className="text-button danger" aria-label={'删除 ' + file.original_name} onClick={() => setPending([file])}>删除</button></fieldset></div>
-    </div>})}
+    <div className="panel-scroll">{list.map(file => (
+      <LibraryMaterialRow
+        key={file.sha256}
+        file={file}
+        receipt={latestReceipt.get(file.sha256)}
+        recognizing={Boolean(recognizing?.has(file.sha256))}
+        checked={selected.has(file.sha256)}
+        onToggle={() => toggle(file.sha256)}
+        owners={ownersByHash.get(file.sha256) ?? []}
+        isSealed={sealed.has(file.sha256)}
+        refresh={refresh}
+        retry={retry}
+        titleJobs={titleJobs}
+        onAskDelete={() => setPending([file])}
+      />
+    ))}
     {!list.length && (files.length > 0 ? <div className="library-empty empty-state"><Icon name="folder" size={28}/>
       <strong>没有匹配的材料</strong><button className="text-button" onClick={clearFilters}>清除筛选</button></div> :
       <WorkspaceEmpty className="library-empty empty-state" icon="folder" title="暂无材料"

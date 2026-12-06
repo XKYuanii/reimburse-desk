@@ -13,7 +13,7 @@ import { CaptureView, PairingCard } from './CaptureView'
 import { ExpenseDetail } from './ExpenseDetail'
 import { ItineraryEditor } from './ItineraryEditor'
 import { AmountReview, ExpenseForm } from './ExpenseForm'
-import { ImportPanel, Library, partitionSuggestions, uploadClipboardFiles, useImport } from './materials'
+import { clearLiveFeedback, ImportPanel, Library, partitionSuggestions, uploadClipboardFiles, useImport } from './materials'
 
 const SettingsView = lazy(() => import('./SettingsView').then(m => ({ default: m.SettingsView })))
 import { Icon, Modal, PreviewProvider } from './ui'
@@ -301,6 +301,7 @@ function App() {
     setToast(null); setSavedPath(null)
     setDeletion(null); setExported(null); setCommand(false); setLoadError(''); setSyncDegraded(false)
     pendingTitles.current.clear(); setRecognizing(new Set()); setTitleDigests(new Set())
+    clearLiveFeedback()
   }, [])
   const connect = useCallback(async (code = readRoute().code) => {
     if (isWorkspaceExpired()) return
@@ -498,7 +499,7 @@ function App() {
     return ()=>{window.removeEventListener('keydown',shortcut);window.removeEventListener('contextmenu',context)}
   })
   const reviewing = items.find(i => i.id === amountReviewId)
-  const review = <ReviewPane items={items} editReason={editReason} titleJobs={titleJobs} onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setAmountReviewId(item.id)} manage={()=>{
+  const review = <ReviewPane items={items} recognizing={recognizing} editReason={editReason} titleJobs={titleJobs} onDelete={askDelete} key={item?.id} detail={detail} item={item} files={files} refresh={refresh} edit={()=>item && setAmountReviewId(item.id)} manage={()=>{
     if (!item) return
     location.hash='expense/'+item.id
   }}/>

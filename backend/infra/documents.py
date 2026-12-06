@@ -4,7 +4,17 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 
 from backend.core.capture import is_heif_container
-from backend.core.models import PAYMENT_BLOCKERS, ParseResult, SourceFile, VisionCandidate
+from backend.core.bundler import labeled_orders
+from backend.core.models import (
+    PAYMENT_BLOCKERS,
+    ManualRecognitionFeedback,
+    ManualRecognitionProposal,
+    ParseResult,
+    RecognitionDiffItem,
+    SourceFile,
+    VisionCandidate,
+    yuan,
+)
 from backend.core.ocr_text import _lines
 from backend.core.orientation import MULTIFRAME, image_info
 from backend.core.parsers.ofd_parser import parse_ofd
@@ -415,10 +425,12 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
         return local
     try:
         result = llm_vision.recognize(config, image, mime, send)
+        if result.role == "other" and result.amount_cents is None and result.event_date is None and result.invoice is None:
+            return local.model_copy(update={"llm_error": None, "llm_error_code": None})
         conflicts = []
         authoritative = previous.manual_role or previous.valid_paid_amount is not None or previous.invoice is not None
         role = previous.role if authoritative else local.role
-        if role not in ("other", result.role) or (previous.manual_role and role != result.role):
+        if result.role != "other" and (role not in ("other", result.role) or (previous.manual_role and role != result.role)):
             conflicts.append("role")
         known_amount = previous.valid_paid_amount if previous.valid_paid_amount is not None else local.amount_cents
         if known_amount is not None and result.amount_cents is not None and known_amount != result.amount_cents:
@@ -465,3 +477,489 @@ def enhance_image(local, previous, data, companion, config, send, read_upright=N
         return local
     except llm_vision.VisionError as exc:
         return local.model_copy(update={"llm_error": str(exc), "llm_error_code": exc.code})
+
+
+ROLE_LABELS = {
+    "payment": "支付记录",
+    "detail": "订单详情",
+    "invoice": "发票",
+    "itinerary": "行程单",
+    "other": "其他材料",
+}
+
+VISION_SWITCH_LABELS = {
+    "payment": ("send_payment_images", "支付截图"),
+    "detail": ("send_detail_images", "商品详情截图"),
+    "invoice": ("send_invoice_images", "图片发票"),
+}
+
+
+def manual_vision_denial(record: SourceFile, config) -> str | None:
+    if record.role == "itinerary":
+        return "行程单不支持外发视觉识图，请使用本地识别或文本整理"
+    fmt = record.format.lower()
+    if fmt in HEIF_FORMATS:
+        return "HEIC/HEIF 原件需在手机快传页补传识别 PNG 后再识别"
+    if fmt not in OCR_FORMATS:
+        return "当前文件格式不支持视觉识图，请使用本地识别或文本整理"
+    if not config.enabled:
+        return "尚未开启「视觉识图」，请先在设置与关于中打开"
+    if not config.base_url.strip() or not config.model.strip():
+        return "视觉识图尚未填写服务地址或模型名称，请先在设置与关于中完善"
+    all_open = config.send_payment_images and config.send_detail_images and config.send_invoice_images
+    if record.role == "other" or (record.role_review_required and not record.manual_role):
+        if not all_open:
+            return "当前材料尚未选定类型；请先在左侧选定类型（如订单详情、支付记录或发票），或在设置中开启全部图片外发权限"
+        return None
+    attr, switch_label = VISION_SWITCH_LABELS[record.role]
+    if not getattr(config, attr):
+        return f"设置中未开启「{switch_label}」外发权限，请先在设置与关于中打开"
+    return None
+
+
+def format_recognition_summary(label: str, record: ParseResult, *, candidate: VisionCandidate | None = None) -> str:
+    if candidate is not None:
+        parts = [f"建议类型：{ROLE_LABELS.get(candidate.role, candidate.role)}"]
+        if candidate.amount_cents is not None:
+            parts.append(f"¥{yuan(candidate.amount_cents)}")
+        if candidate.event_date is not None:
+            parts.append(candidate.event_date.isoformat())
+        if candidate.invoice is not None:
+            parts.append(f"票号 {candidate.invoice.invoice_no}")
+        return f"{label}结果待确认（{' · '.join(parts)}），可点击采用或保留原值"
+
+    parts: list[str] = []
+    if record.role != "other":
+        parts.append(ROLE_LABELS.get(record.role, record.role))
+    shown_cents = getattr(record, "valid_paid_amount", None)
+    if shown_cents is None:
+        shown_cents = record.amount_cents
+    if shown_cents is not None:
+        parts.append(f"¥{yuan(shown_cents)}")
+    if record.event_date is not None:
+        parts.append(record.event_date.isoformat())
+    title = record.item_title or record.merchant
+    if title:
+        parts.append(title)
+    if record.invoice is not None:
+        parts.append(f"票号 {record.invoice.invoice_no}")
+    if shown_cents is None and not record.order_no and not record.payment_no and record.invoice is None and not title:
+        return f"{label}完成：未检测到金额或订单字段，可作为补充材料保留"
+    if record.order_no and not title:
+        parts.append(f"单号 {record.order_no}")
+    return f"{label}结果：{' · '.join(parts)}"
+
+
+def extract_source_text(
+    data: bytes,
+    record: SourceFile,
+    store: FileStore,
+    ocr: OCRProvider,
+    companion_bytes: bytes | None = None,
+) -> str:
+    fmt = record.format.lower()
+    if fmt == "pdf":
+        from io import BytesIO
+        from pypdf import PdfReader
+
+        try:
+            reader = PdfReader(BytesIO(data))
+            if reader.is_encrypted:
+                raise ValueError("PDF 文件已加密，无法提取文本")
+            pages = reader.pages
+            if len(pages) > 100:
+                raise ValueError("PDF 页数超过 100 页解析上限，无法进行文本整理")
+            chunks: list[str] = []
+            missing_indices: list[int] = []
+            page_texts: dict[int, str] = {}
+            for idx, page in enumerate(pages):
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    page_texts[idx] = txt
+                else:
+                    missing_indices.append(idx)
+            if missing_indices:
+                recovered = _ocr_pdf_pages(reader, missing_indices, store, ocr, companion_bytes)
+                for idx, rtxt in recovered.items():
+                    if rtxt and rtxt.strip():
+                        page_texts[idx] = rtxt.strip()
+            for idx in sorted(page_texts):
+                chunks.append(page_texts[idx])
+            return "\n".join(chunks).strip()
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("PDF 文件格式异常，无法提取文本") from None
+    if fmt == "xml":
+        raw_txt = data.decode("utf-8", errors="ignore")
+        lines = [seg.strip() for seg in re.sub(r"<[^>]+>", "\n", raw_txt).splitlines() if seg.strip()]
+        return "\n".join(lines).strip()
+    if fmt == "ofd":
+        parsed = parse_ofd(data)
+        segs = [s for s in (parsed.merchant, parsed.item_title, parsed.remarks) if s]
+        if parsed.invoice:
+            segs.append(f"发票号码 {parsed.invoice.invoice_no}")
+            segs.append(f"价税合计 {yuan(parsed.invoice.amount_cents)}")
+            if parsed.invoice.issue_date:
+                segs.append(parsed.invoice.issue_date.isoformat())
+        return "\n".join(segs).strip()
+    if fmt in OCR_FORMATS or (fmt in HEIF_FORMATS and companion_bytes is not None):
+        collected: list[str] = []
+        inspect_source(
+            data,
+            record.original_name,
+            record.sha256,
+            store,
+            ocr,
+            record.format,
+            ocr_image_bytes=companion_bytes,
+            collect_ocr=collected.append,
+            orientation=record,
+            requested_role=record.role if record.manual_role and record.role != "other" else None,
+        )
+        return (collected[0] if collected else "").strip()
+    return ""
+
+
+def recognize_vision_observation(
+    current: SourceFile,
+    data: bytes,
+    companion_bytes: bytes | None,
+    config,
+    send,
+    read_upright=None,
+) -> ParseResult:
+    denial = manual_vision_denial(current, config)
+    if denial:
+        raise ValueError(denial)
+    info = image_info(data)
+    if info.reason == MULTIFRAME:
+        raise ValueError(info.reason)
+    if current.rotation or info.needs_upright(0) or info.mime in ("image/bmp", "image/tiff"):
+        if info.reason or read_upright is None:
+            raise ValueError(info.reason or "当前图片格式暂不支持方向校正识图")
+        image, _ = read_upright(data, current.sha256, info.exif, current.rotation)
+    else:
+        image = data
+        if companion_bytes is not None and is_heif_container(data):
+            image = companion_bytes
+            companion_info = image_info(image)
+            if companion_info.reason:
+                raise ValueError(companion_info.reason)
+            if companion_info.needs_upright(0):
+                image = LocalOCR.encode_png(image, companion_info.exif, 0)
+    mime = preview_type(image)
+    if not mime or not mime.startswith("image/"):
+        raise ValueError("无法读取有效图片内容用于视觉识图")
+    return llm_vision.recognize(config, image, mime, send)
+
+
+def verified_recognition_paid(channel, current, target_role, confirm_role, observation) -> int | None:
+    facts = observation.extracted_facts
+    detected = next((f.get("value") for f in facts if f.get("field") == "role"), None)
+    if (channel not in ("local", "text") or target_role != "payment" or observation.role != detected
+            or detected != "payment" or (current.role_review_required and not confirm_role)
+            or any(f.get("field") == "payment_exception" for f in facts)
+            or PAYMENT_BLOCKERS.intersection(current.payment_exceptions)
+            or (channel == "text" and current.payment_exceptions)):
+        return None
+    amount = observation.paid_amount_cents
+    if amount is not None and any(f.get("field") == "paid_amount_cents" and f.get("value") == amount for f in facts):
+        return amount
+    return None
+
+
+_DETAIL_LABELS = {
+    "statement_row": "对账明细", "trip_row": "行程明细",
+    "trip_rows_verified": "行程明细核实状态", "category": "费用类别",
+}
+_ROW_FIELDS = ("statement_row", "trip_row")
+
+
+def recognition_details(facts):
+    details = {}
+    for fact in facts:
+        field, value = fact.get("field"), fact.get("value")
+        if field in _ROW_FIELDS and isinstance(value, dict) and type(value.get("amount_cents")) is int:
+            parts = [f"第 {fact['page']} 页" if fact.get("page") else "", f"第 {fact['row']} 行" if fact.get("row") else "",
+                     value.get("date"), value.get("provider"), f"¥{yuan(value['amount_cents'])}"]
+            display = " · ".join(part for part in parts if part)
+        elif field == "trip_rows_verified" and type(value) is bool:
+            display = "已核实" if value else "未核实"
+        elif field == "category" and value in ("general", "transport"):
+            display = "交通费" if value == "transport" else "一般报销"
+        else:
+            continue
+        details.setdefault(field, []).append(display)
+    # A newly read table replaces the previous rows and their verification together.
+    if any(field in details for field in _ROW_FIELDS):
+        for field in (*_ROW_FIELDS, "trip_rows_verified"):
+            details.setdefault(field, [])
+    return details
+
+
+def _detail_diffs(current, observed):
+    diffs = []
+    for field, after in observed.items():
+        before = current.get(field, [])
+        if before == after:
+            continue
+        if field in _ROW_FIELDS:
+            if len(before) != len(after):
+                old, new = f"{len(before)} 笔", f"{len(after)} 笔"
+            else:
+                pos = next(i for i, pair in enumerate(zip(before, after)) if pair[0] != pair[1])
+                old, new = (f"第 {pos + 1} 笔 · {rows[pos]}" for rows in (before, after))
+        else:
+            old, new = ("、".join(values) or "未识别" for values in (before, after))
+        diffs.append(RecognitionDiffItem(field=field, label=_DETAIL_LABELS[field], before=old, after=new))
+    return diffs
+
+
+def build_manual_feedback(
+    channel: str,
+    current: SourceFile,
+    src_fp: str,
+    observed: ParseResult,
+    updated_at: str,
+) -> ManualRecognitionFeedback:
+    from hashlib import sha256
+    from uuid import uuid4
+
+    current_exceptions = set(current.payment_exceptions)
+    observed_exceptions = set(observed.payment_exceptions)
+    new_exceptions = observed_exceptions - current_exceptions
+    has_blockers = bool(PAYMENT_BLOCKERS.intersection(current_exceptions | observed_exceptions))
+
+    if channel == "vision":
+        det_role = observed.role if observed.role != "other" else None
+    elif channel == "local":
+        if observed.role == "other" or (current.role != "other" and observed.role_source == "filename"):
+            det_role = None
+        else:
+            det_role = observed.role
+    else:
+        det_role = observed.role if (observed.role != "other" and observed.role_source == "llm"
+                                     and observed.role_review_required) else None
+
+    target_role = det_role if det_role is not None else current.role
+    confirm_role = target_role != current.role or (current.role_review_required and det_role == current.role)
+    det_invoice = observed.invoice
+    valid_obs_paid = verified_recognition_paid(channel, current, target_role, confirm_role, observed)
+    det_amount = valid_obs_paid if valid_obs_paid is not None else observed.amount_cents
+    det_date = observed.event_date
+    det_title = (observed.item_title or "").strip() or None
+    det_merchant = (observed.merchant or "").strip() or None
+    det_order = (observed.order_no or "").strip() or None
+    det_pay_no = (observed.payment_no or "").strip() or None
+    det_remarks = (observed.remarks or "").strip() or None
+    details = recognition_details(observed.extracted_facts)
+
+    has_any_obs = any(
+        val is not None
+        for val in (det_role, det_amount, det_invoice, det_date, det_title, det_merchant, det_order, det_pay_no, det_remarks)
+    )
+    if not has_any_obs and not new_exceptions and not details:
+        return ManualRecognitionFeedback(
+            channel=channel,  # type: ignore[arg-type]
+            outcome="empty",
+            summary="未检出金额、日期或单号字段，当前材料可作为补充附件保留",
+            updated_at=updated_at,
+        )
+
+    diffs: list[RecognitionDiffItem] = []
+
+    if confirm_role:
+        before_role = ROLE_LABELS.get(current.role, current.role)
+        diffs.append(
+            RecognitionDiffItem(
+                field="role",
+                label="类型",
+                before=before_role + ("（待核对）" if current.role_review_required else ""),
+                after=ROLE_LABELS.get(target_role, target_role),
+            )
+        )
+
+    if target_role == "invoice":
+        target_invoice = det_invoice if det_invoice is not None else current.invoice
+    else:
+        target_invoice = None
+
+    if det_invoice is not None and target_role == "invoice" and (
+        current.invoice is None or det_invoice.invoice_no != current.invoice.invoice_no
+    ):
+        diffs.append(
+            RecognitionDiffItem(
+                field="invoice_no",
+                label="票号",
+                before=current.invoice.invoice_no if current.invoice else "未识别",
+                after=det_invoice.invoice_no,
+            )
+        )
+
+    cur_shown = current.valid_paid_amount if current.valid_paid_amount is not None else current.amount_cents
+    target_amount = det_amount if det_amount is not None else current.amount_cents
+
+    if target_role == "payment" and valid_obs_paid is not None:
+        target_paid = valid_obs_paid
+        invalidate_paid = False
+    elif current.paid_amount_cents is not None and (
+        target_role != "payment"
+        or has_blockers
+        or (det_amount is not None and det_amount != current.paid_amount_cents)
+    ):
+        target_paid = None
+        invalidate_paid = current.valid_paid_amount is not None
+    else:
+        target_paid = current.valid_paid_amount if target_role == "payment" else current.paid_amount_cents
+        invalidate_paid = False
+
+    if det_amount is not None and det_amount != cur_shown:
+        diffs.append(
+            RecognitionDiffItem(
+                field="amount_cents",
+                label="金额",
+                before=f"¥{yuan(cur_shown)}" if cur_shown is not None else "未识别",
+                after=f"¥{yuan(det_amount)}",
+            )
+        )
+    elif valid_obs_paid is not None and target_role == "payment" and current.valid_paid_amount != valid_obs_paid:
+        diffs.append(
+            RecognitionDiffItem(
+                field="amount_cents",
+                label="实付金额",
+                before=f"¥{yuan(cur_shown)}（待核对）" if cur_shown is not None else "未识别",
+                after=f"¥{yuan(valid_obs_paid)}（已核实）",
+            )
+        )
+
+    if invalidate_paid:
+        diffs.append(
+            RecognitionDiffItem(
+                field="paid_invalidate",
+                label="实付状态",
+                before=f"已核实 ¥{yuan(current.valid_paid_amount)}",
+                after="采用后转为待核对",
+            )
+        )
+
+    target_date = det_date if det_date is not None else current.event_date
+    if det_date is not None and det_date != current.event_date:
+        diffs.append(
+            RecognitionDiffItem(
+                field="event_date",
+                label="日期",
+                before=current.event_date.isoformat() if current.event_date else "未识别",
+                after=det_date.isoformat(),
+            )
+        )
+
+    if target_role == "invoice" and det_invoice is not None and current.invoice is not None:
+        old = current.invoice
+        if old.amount_cents != det_invoice.amount_cents and (
+            old.amount_cents, det_invoice.amount_cents
+        ) != (cur_shown, det_amount):
+            diffs.append(RecognitionDiffItem(
+                field="invoice_amount_cents", label="票面金额",
+                before=f"¥{yuan(old.amount_cents)}", after=f"¥{yuan(det_invoice.amount_cents)}",
+            ))
+        if old.issue_date != det_invoice.issue_date and (
+            old.issue_date, det_invoice.issue_date
+        ) != (current.event_date, target_date):
+            diffs.append(RecognitionDiffItem(
+                field="invoice_issue_date", label="开票日期",
+                before=old.issue_date.isoformat() if old.issue_date else "未识别",
+                after=det_invoice.issue_date.isoformat() if det_invoice.issue_date else "未识别",
+            ))
+
+    cur_title = (current.item_title or "").strip()
+    target_title = det_title if det_title is not None else current.item_title
+    if det_title is not None and det_title != cur_title:
+        diffs.append(
+            RecognitionDiffItem(
+                field="item_title",
+                label="商品名",
+                before=cur_title or "未填写",
+                after=det_title,
+            )
+        )
+
+    cur_merchant = (current.merchant or "").strip()
+    target_merchant = det_merchant if det_merchant is not None else current.merchant
+    if det_merchant is not None and det_merchant != cur_merchant:
+        diffs.append(
+            RecognitionDiffItem(
+                field="merchant",
+                label="商户",
+                before=cur_merchant or "未填写",
+                after=det_merchant,
+            )
+        )
+
+    full_invoice = channel == "local" and det_invoice is not None and target_role == "invoice"
+    target_remarks = det_remarks if full_invoice or det_remarks is not None else current.remarks
+    if det_order and not det_remarks and labeled_orders(current.remarks) - {det_order}:
+        target_remarks = None
+    if target_remarks != current.remarks:
+        diffs.append(RecognitionDiffItem(
+            field="remarks", label="备注", before=current.remarks or "未填写", after=target_remarks or "未填写",
+        ))
+    target_order = det_order if full_invoice or det_order is not None else current.order_no
+    if target_order != current.order_no:
+        diffs.append(
+            RecognitionDiffItem(
+                field="order_no",
+                label="订单号",
+                before=current.order_no or "未填写",
+                after=target_order or "未填写",
+            )
+        )
+
+    target_pay_no = det_pay_no if det_pay_no is not None else current.payment_no
+    if det_pay_no is not None and det_pay_no != (current.payment_no or "").strip():
+        diffs.append(RecognitionDiffItem(
+            field="payment_no", label="交易单号", before=current.payment_no or "未填写", after=det_pay_no,
+        ))
+
+    if new_exceptions:
+        diffs.append(RecognitionDiffItem(
+            field="payment_exceptions", label="支付状态",
+            before="、".join(sorted(current_exceptions)) or "未检出异常",
+            after="、".join(sorted(current_exceptions | new_exceptions)),
+        ))
+
+    diffs.extend(_detail_diffs(recognition_details(current.extracted_facts), details))
+    if not diffs:
+        return ManualRecognitionFeedback(
+            channel=channel,  # type: ignore[arg-type]
+            outcome="unchanged",
+            summary="识别结果与当前记录一致，无需更新字段",
+            updated_at=updated_at,
+        )
+
+    facts = [f for f in observed.extracted_facts if f.get("field") != "paid_amount_cents" or valid_obs_paid is not None]
+    proposal = ManualRecognitionProposal(
+        id=uuid4().hex,
+        source_sha=sha256(src_fp.encode()).hexdigest(),
+        channel=channel,  # type: ignore[arg-type]
+        role=target_role,
+        amount_cents=target_amount,
+        paid_amount_cents=target_paid,
+        invalidate_paid=invalidate_paid,
+        event_date=target_date,
+        invoice=target_invoice,
+        item_title=target_title,
+        merchant=target_merchant,
+        remarks=target_remarks,
+        order_no=target_order,
+        payment_no=target_pay_no,
+        extracted_facts=facts,
+        diffs=diffs,
+    )
+    return ManualRecognitionFeedback(
+        channel=channel,  # type: ignore[arg-type]
+        outcome="pending",
+        summary=f"检出 {len(diffs)} 项字段变更，请确认是否采用",
+        updated_at=updated_at,
+        proposal=proposal,
+    )

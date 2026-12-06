@@ -179,9 +179,13 @@ async function run() {
     !document.querySelector('.review-pane :is(.review-heading,.review-roles,.review-actions,.evidence-missing)'),'详情材料管理入口')
   button('从材料库关联').click()
   await until(()=>modal()?.querySelector('[role=alert]'),'材料选择器读取失败')
-  check(!modal().textContent?.includes('没有符合条件的材料') && !modal().querySelector('.picker-row'),'加载失败与空态互斥')
+  check(!modal().textContent?.includes('没有可关联的材料') && !modal().querySelector('.picker-row'),'加载失败与空态互斥')
   button('重试',modal()).click()
-  await until(()=>options===2 && !modal().querySelector('[role=alert]') && modal().textContent?.includes('没有符合条件的材料'),'重新读取后显示成功空态')
+  await until(()=>options===2 && !modal().querySelector('[role=alert]') && modal().querySelectorAll('.picker-row').length===2,'重新读取后直接显示全部可关联材料')
+  const pickerSearch=modal().querySelector<HTMLInputElement>('input[placeholder*="搜文件名"]')!
+  input(pickerSearch,'不存在的材料名');await tick()
+  check(modal().textContent?.includes('没有可关联的材料') && !modal().querySelector('.picker-row'),'搜索无匹配时显示空态')
+  input(pickerSearch,'');await tick()
   const role=modal().querySelector('select')!
   role.value='invoice';role.dispatchEvent(new Event('change',{bubbles:true}));await tick()
   const trigger=button('查看原件',modal());trigger.focus();trigger.click()

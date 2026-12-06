@@ -178,9 +178,9 @@ def parse_response(value):
         if not isinstance(value, dict) or value.keys() != {"role", "amount", "invoice_no", "date"}:
             raise ValueError()
         role = TypeAdapter(Role).validate_python(value["role"], strict=True)
-        if role == "detail" and value["amount"] is None:
+        if role in {"detail", "other"} and value["amount"] is None:
             amount = None
-        elif role in {"invoice", "payment", "detail"} and isinstance(value["amount"], str):
+        elif role in {"invoice", "payment", "detail", "other"} and isinstance(value["amount"], str):
             amount = parse_cents(value["amount"])
         else:
             raise ValueError()
@@ -194,6 +194,9 @@ def parse_response(value):
             invoice = InvoiceRecord(invoice_no=number, amount_cents=amount, issue_date=dt)
         elif value["invoice_no"] is not None:
             raise ValueError()
+        if role == "other":
+            status = "parsed" if (amount is not None or dt is not None) else "unrecognized"
+            return ParseResult(role="other", status=status, amount_cents=amount, event_date=dt)
         return ParseResult(role=role, status="parsed", amount_cents=amount, event_date=dt,
                            invoice=invoice, role_review_required=True, role_source="llm")
     except (TypeError, ValueError):

@@ -538,6 +538,7 @@ def reconcile_expense(item: ExpenseItem, groups, conflicts, payment_warnings=Non
             transport = any(f.role == "itinerary" or any(fact.get("field") == "category"
                             and fact.get("value") == "transport" for fact in f.extracted_facts) for f in files)
             fields["category"] = "transport" if transport else "general"
-        fields["expense_date"] = min((f.event_date for f in files if f.event_date), default=item.expense_date)
+    if item.auto_created and not item.sealed and not item.expense_date_locked:
+        fields["expense_date"] = min((f.event_date for f in files if f.event_date), default=None)
     return item.model_copy(update=fields)
 

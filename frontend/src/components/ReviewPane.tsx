@@ -3,7 +3,7 @@ import { RoleSelect } from './RoleSelect'
 import { useMemo, useState } from 'react'
 import { ProgressBadge } from './ExpenseMenu'
 import { confirmedClaim, displayClaim, money, roleNames, type Expense, type Role, type SourceFile } from '../api'
-import { needsProductName, ProductNameAction, type ProductNameJobs } from '../materials'
+import { MaterialRecognitionBanner, MaterialRecognitionControls, needsProductName, ProductNameAction, requiresProductNamePng, type ProductNameJobs } from '../materials'
 import { CompareOriginals, Icon, OriginalPreview, WorkspaceEmpty } from '../ui'
 import { ReasonPreviewButton } from '../ItineraryEditor'
 import { expenseOriginals, firstOriginals, type LinkedOriginal } from '../expenseOriginals'
@@ -53,7 +53,7 @@ function EvidenceGroups({item, originals, refresh, editReason, pick, detail}: {
       onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开其余 ' + hidden + ' 份'}</button>}
   </div>
 }
-export function ReviewPane({ item, items, detail, files, edit, editReason, manage, refresh, onDelete, titleJobs }: { editReason: (item: Expense) => void; items: Expense[]; titleJobs: ProductNameJobs; onDelete: (item: Expense) => void; item?: Expense; detail: boolean; files: SourceFile[]; edit: () => void; manage: () => void; refresh: () => Promise<void> }) {
+export function ReviewPane({ item, items, recognizing, detail, files, edit, editReason, manage, refresh, onDelete, titleJobs }: { editReason: (item: Expense) => void; items: Expense[]; recognizing?: ReadonlySet<string>; titleJobs: ProductNameJobs; onDelete: (item: Expense) => void; item?: Expense; detail: boolean; files: SourceFile[]; edit: () => void; manage: () => void; refresh: () => Promise<void> }) {
   const [picker, setPicker] = useState<{id: string; role: SlotRole} | null>(null)
   const protectedFiles = useMemo(() => new Set(items.filter(i=>i.sealed).flatMap(i=>i.attachments.map(a=>a.sha256))), [items])
   const claim = item && confirmedClaim(item)
@@ -72,9 +72,13 @@ export function ReviewPane({ item, items, detail, files, edit, editReason, manag
       </div>}
       <EvidenceGroups detail={detail} key={item.id} item={item} originals={originals} refresh={refresh} editReason={editReason}
         pick={role => setPicker({id: item.id, role})}/>
-      {!detail && !!linked.length && <details className="review-roles"><summary>材料角色与商品名 · {linked.length} 份</summary>
-        {linked.map(f => <div key={f.sha256}><strong>{f.original_name}</strong><fieldset disabled={protectedFiles.has(f.sha256)}><RoleSelect file={f} refresh={refresh} />
-          {needsProductName(f) && <ProductNameAction file={f} locked={protectedFiles.has(f.sha256)} jobs={titleJobs} />}</fieldset></div>)}</details>}
+      {!detail && !!linked.length && <details className="review-roles"><summary>材料角色与识别 · {linked.length} 份</summary>
+        {linked.map(f => <div key={f.sha256} className="review-role-item">
+          <div className="review-role-row"><strong>{f.original_name}</strong><fieldset disabled={protectedFiles.has(f.sha256)}><RoleSelect file={f} refresh={refresh} />
+            <MaterialRecognitionControls file={f} locked={protectedFiles.has(f.sha256) || Boolean(recognizing?.has(f.sha256))} refresh={refresh} />
+            {needsProductName(f) && requiresProductNamePng(f) && <ProductNameAction file={f} locked={protectedFiles.has(f.sha256)} jobs={titleJobs} />}</fieldset></div>
+          <MaterialRecognitionBanner file={f} refresh={refresh} locked={protectedFiles.has(f.sha256)} recognizing={Boolean(recognizing?.has(f.sha256))} />
+        </div>)}</details>}
       <div className="excel-preview"><h3><Icon name="list" size={16} />本事项清单预览</h3><table><thead><tr><th>项目</th><th>申报金额</th></tr></thead>
         <tbody><tr><td>{item.excel_project || item.title}{claim == null ? '（待核对）' : ''}</td><td className="amount">{previewAmount}</td></tr></tbody>
       </table></div>

@@ -60,6 +60,59 @@ class VisionCandidate(Model):
     weak_role: bool = False
 
 
+class RecognitionDiffItem(Model):
+    field: Literal[
+        "role",
+        "amount_cents",
+        "paid_invalidate",
+        "event_date",
+        "invoice_no",
+        "invoice_amount_cents",
+        "invoice_issue_date",
+        "item_title",
+        "merchant",
+        "order_no",
+        "payment_no",
+        "remarks",
+        "payment_exceptions",
+        "statement_row",
+        "trip_row",
+        "trip_rows_verified",
+        "category",
+    ]
+    label: str
+    before: str
+    after: str
+
+
+class ManualRecognitionProposal(Model):
+    id: str
+    source_sha: str
+    channel: Literal["local", "vision", "text"]
+    role: Role
+    amount_cents: Cents | None = None
+    paid_amount_cents: Cents | None = None
+    invalidate_paid: bool = False
+    event_date: date | None = None
+    invoice: InvoiceRecord | None = None
+    item_title: str | None = None
+    merchant: str | None = None
+    remarks: str | None = None
+    order_no: str | None = None
+    payment_no: str | None = None
+    extracted_facts: list[dict] = Field(default_factory=list)
+    diffs: list[RecognitionDiffItem]
+
+
+class ManualRecognitionFeedback(Model):
+    channel: Literal["local", "vision", "text"]
+    outcome: Literal["pending", "unchanged", "empty"] = "empty"
+    summary: str
+    updated_at: str
+    proposal: ManualRecognitionProposal | None = None
+    error: bool = False
+
+
 class ParseResult(Model):
     rotation: Rotation = 0
     rotation_source: Literal["auto", "manual"] = "auto"
@@ -75,6 +128,7 @@ class ParseResult(Model):
     vision_candidate: VisionCandidate | None = None
     text_llm_notice: str | None = None
     text_llm_notice_code: str | None = None
+    last_recognition: ManualRecognitionFeedback | None = None
     invoice: InvoiceRecord | None = None
     amount_cents: Cents | None = None
     event_date: date | None = None
@@ -92,6 +146,11 @@ class ParseResult(Model):
     list_amount_cents: Cents | None = None
     discount_amount_cents: Cents | None = None
     extracted_facts: list[dict] = Field(default_factory=list)
+
+    @property
+    def payment_exceptions(self) -> list[str]:
+        return sorted({str(f.get("value") or "支付证据异常") for f in self.extracted_facts
+                       if f.get("field") == "payment_exception"})
 
     def preserves_evidence(self, previous: "ParseResult") -> bool:
         """Require an independent read to substantiate the existing financial evidence."""
@@ -128,14 +187,9 @@ class SourceFile(ParseResult):
     def source_json(self, *, diagnostics=True) -> str:
         # Keep the v18 field order and nulls for existing fields. Diagnostic codes
         # are optional storage metadata and never part of a transaction fingerprint.
-        codes = ("llm_error_code", "text_llm_notice_code")
+        codes = ("llm_error_code", "text_llm_notice_code", "last_recognition")
         excluded = {"import_epoch", *(key for key in codes if not diagnostics or getattr(self, key) is None)}
         return self.model_dump_json(exclude=excluded)
-
-    @property
-    def payment_exceptions(self) -> list[str]:
-        return sorted({str(f.get("value") or "支付证据异常") for f in self.extracted_facts
-                       if f.get("field") == "payment_exception"})
 
     @property
     def valid_paid_amount(self) -> int | None:
@@ -161,6 +215,7 @@ class ExpenseItem(ExpenseFields):
     title_locked: bool = False
     category_locked: bool = False
     reason_locked: bool = False
+    expense_date_locked: bool = False
     sealed: bool = False
     legacy_sealed: bool = False
     progress: Progress = "unsubmitted"

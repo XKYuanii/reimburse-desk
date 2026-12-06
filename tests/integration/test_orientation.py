@@ -55,11 +55,18 @@ def test_role_change_repairs_locally_and_reconciles_pending_capture(tmp_path, mo
         service.set_role(receipt.sha256, "detail", intake.role_version)
     r = service.set_role(receipt.sha256, "detail", recognized.role_version)
     assert r.role_version == recognized.role_version + 1
-    assert r.manual_role and r.paid_amount_cents is None
+    assert r.manual_role and r.paid_amount_cents is None and r.amount_cents == 1235
     assert service.items()[0]["confirmed_amount_cents"] is None
+    assert service.items()[0]["claim_amount_cents"] == 1235
     with pytest.raises(StateConflict):
         service.set_role(r.sha256, "payment", recognized.role_version)
-    assert service.process_next_job()
+    assert not service.process_next_job()
+    manual_local = service.recognize_material(r.sha256, "local")
+    feedback = manual_local.last_recognition
+    assert feedback and feedback.channel == "local" and feedback.outcome == "pending"
+    assert feedback.proposal and feedback.proposal.amount_cents == 1600
+    assert manual_local.amount_cents == 1235 and service.items()[0]["claim_amount_cents"] == 1235
+    service.resolve_recognition_proposal(r.sha256, "adopt", proposal_id=feedback.proposal.id)
     with service.db.transaction() as db:
         saved = source(db,r.sha256)
         assert saved.amount_cents == 1600 and saved.role == "detail" and saved.valid_paid_amount is None
@@ -87,11 +94,13 @@ def test_vision_keeps_weak_role_candidate_and_honors_negative_payment(monkeypatc
 
 
 def test_role_reread_discards_stale_writeback(tmp_path, monkeypatch):
-    ocr = AngleOCR({0:"订单详情\n实付款 ¥16 明细"})
+    ocr = AngleOCR({0: ""})
     service = Service(tmp_path, ocr, None)
     service.initialize()
     record, _ = service.import_file(png(), "sample.png")
+    ocr.texts[0] = "订单详情\n实付款 ¥16 明细"
     service.set_role(record.sha256, "detail")
+    assert not service.process_next_job()
     started, resume = Event(), Event()
     original = ocr.oriented_layout
     def delayed(*args):
@@ -100,14 +109,15 @@ def test_role_reread_discards_stale_writeback(tmp_path, monkeypatch):
         return original(*args)
     monkeypatch.setattr(ocr, "oriented_layout", delayed)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        job = pool.submit(service.process_next_job)
+        job = pool.submit(service.recognize_material, record.sha256, "local")
         try:
             assert started.wait(4)
             service.set_role(record.sha256, "other")
         finally:
             resume.set()
-        assert job.result()
-    assert service.process_next_job()
+        with pytest.raises(StateConflict):
+            job.result()
+    assert not service.process_next_job()
     with service.db.transaction() as db:
         current = source(db, record.sha256)
         assert current.role == "other" and current.role_version == 2 and current.amount_cents is None
@@ -120,7 +130,9 @@ def test_local_role_read_preserves_verified_invoice(tmp_path, number):
     invoice = InvoiceRecord(invoice_no=number, amount_cents=1200)
     service.verify_invoice(record.sha256, invoice)
     service.set_role(record.sha256, "invoice")
-    assert service.process_next_job()
+    assert not service.process_next_job()
+    with pytest.raises(StateConflict):
+        service.recognize_material(record.sha256, "local")
     with service.db.transaction() as db:
         saved = source(db,record.sha256)
         assert saved.invoice == invoice and saved.manually_verified and saved.amount_cents == 1200

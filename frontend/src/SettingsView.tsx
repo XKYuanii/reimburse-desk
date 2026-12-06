@@ -573,7 +573,7 @@ function AboutCard({autostart, onSaved}: {autostart:boolean; onSaved:(value:bool
   }
   return <section className="card setting-card about-card"><CardTitle icon="receipt" title="关于报销台"/>
     <dl className="about-info">
-      <div><dt>版本</dt><dd>1.0.0</dd></div>
+      <div><dt>版本</dt><dd>1.1.0</dd></div>
       <div><dt>数据目录</dt><dd><span className="data-path">{dir || (feedback?.ok === false ? '无法读取' : '正在读取…')}</span>
         {isDesktop() && <button className="btn secondary" onClick={()=>void openDataDir().catch(e=>setFeedback({ok:false,message:errorText(e)}))}><Icon name="folder" size={15}/>打开目录</button>}</dd></div>
     </dl>

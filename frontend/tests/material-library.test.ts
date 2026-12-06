@@ -29,7 +29,10 @@ async function run() {
   const order = file(2,'detail','xml','办公用品订单',1890)
   const itinerary = file(3,'itinerary','pdf','出行行程单',1890)
   const payment = file(4,'payment','png','出行支付记录',1890)
-  const files = [invoice, order]
+  const pdf = file(5,'detail','pdf','订单',1600)
+  const image = file(6,'detail','png','订单截图',1600)
+  const tripImage = file(7,'itinerary','png','行程截图',1600)
+  const files = [invoice, order, pdf, image, tripImage]
   const items = [{id:'protected', title:'已归档的办公用品', progress:'submitted', sealed:true,
     attachments:[{sha256:invoice.sha256}], transactions:[]}] as Expense[]
   const member = (f: SourceFile) => ({id:f.sha256,expense_id:'draft', source_hashes:[f.sha256], roles:[f.role],
@@ -41,11 +44,27 @@ async function run() {
   const receipts = new Map<string,CaptureReceipt>()
   const uploads: string[] = []
   const writes: string[] = []
+  let recognitionCount = 0
+  const dismissals: {decision:string; expected_updated_at:string}[] = []
   const reason = '端点解析到虚拟地址，请在高级连接设置开启虚拟地址兼容，或改用真实 DNS 解析后直连或使用本机代理'
   let revision = 1
   window.fetch = async (input, init) => {
     const path = String(input).split('/api')[1]
     if (init?.method && init.method !== 'GET') writes.push(init.method + ' ' + path)
+    if (path === '/files/' + image.sha256 + '/recognize') {
+      recognitionCount++
+      const outcome = recognitionCount === 2 ? 'empty' : 'unchanged'
+      image.last_recognition = {channel:'local', outcome, summary:outcome === 'empty' ? '未检出字段' : '识别结果与当前记录一致',
+        updated_at:'2026-12-06T00:00:0' + recognitionCount + 'Z'}
+      revision++
+      return Response.json(image)
+    }
+    if (path === '/files/' + image.sha256 + '/recognition-proposal') {
+      dismissals.push(JSON.parse(String(init?.body)))
+      image.last_recognition = null
+      revision++
+      return Response.json(image)
+    }
     if (path?.startsWith('/files') && init?.body instanceof FormData) {
       const name = (init.body.get('file') as File).name
       const record = [invoice,order,itinerary,payment].find(f => f.original_name === name)!
@@ -69,6 +88,60 @@ async function run() {
     return Response.json({})
   }
   await import('../src/main')
+  await until(() => document.querySelectorAll('.library-row').length === files.length, '加载识别菜单')
+  function rowFor(f: SourceFile) {
+    const row = [...document.querySelectorAll('.library-row')].find(row =>
+      row.querySelector('input[type=checkbox]')?.getAttribute('aria-label')?.includes(f.original_name))
+    check(row, '缺少材料行 ' + f.original_name)
+    return row
+  }
+  async function openMenu(f: SourceFile) {
+    const row = rowFor(f)
+    const trigger = row.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"].recognition-menu-btn')!
+    check(trigger.getAttribute('aria-expanded') === 'false', '识别菜单默认收起')
+    trigger.click()
+    await until(() => trigger.getAttribute('aria-expanded') === 'true', '展开识别菜单')
+    return [...row.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')]
+  }
+  for (const f of [pdf, image, tripImage]) {
+    const choices = await openMenu(f)
+    const labels = choices.map(b => b.querySelector('b')?.textContent)
+    check(labels.join('/') === (f === image ? '本地识别/大模型识图/文本整理' : '本地识别/文本整理'), '识别方式 ' + f.original_name)
+    window.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}))
+    await tick()
+    check(!rowFor(f).querySelector('[role="menu"]'), '退出识别菜单')
+  }
+
+  const autoClose: (() => void)[] = []
+  const originalTimeout = window.setTimeout
+  window.setTimeout = (handler, delay, ...args) => {
+    if (delay === 4200 && typeof handler === 'function') {
+      autoClose.push(() => handler(...args))
+      return 0
+    }
+    return originalTimeout(handler, delay, ...args)
+  }
+  try {
+    const strip = () => rowFor(image).querySelector('.recognition-strip')
+    ;(await openMenu(image))[0].click()
+    await until(() => autoClose.length === 1 && strip()?.textContent?.includes('当前记录一致'), '首次识别一致')
+    ;(await openMenu(image))[0].click()
+    await until(() => strip()?.textContent?.includes('未检出字段'), '再次识别为空')
+    autoClose[0]()
+    await tick()
+    check(!dismissals.length && strip()?.textContent?.includes('未检出字段'), '旧定时器须保留后续结果')
+    ;(await openMenu(image))[0].click()
+    await until(() => autoClose.length === 2 && strip()?.textContent?.includes('当前记录一致'), '再次识别一致')
+    const stamp = image.last_recognition!.updated_at
+    autoClose[1]()
+    await until(() => !strip() && dismissals.length === 1, '自动关闭当前一致结果')
+    check(dismissals[0].decision === 'dismiss' && dismissals[0].expected_updated_at === stamp, '仅关闭匹配时间戳的结果')
+  } finally {
+    window.setTimeout = originalTimeout
+  }
+  files.splice(files.indexOf(pdf), 3)
+  revision++
+  window.dispatchEvent(new Event('workspace-sync'))
   await until(() => document.querySelectorAll('.library-row').length === 2, '加载材料库')
   const all = document.querySelector<HTMLInputElement>('.library-selection input')!
   const checks = () => [...document.querySelectorAll<HTMLInputElement>('.library-row input[type=checkbox]')]

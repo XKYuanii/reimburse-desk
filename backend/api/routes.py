@@ -47,7 +47,7 @@ AppService = Annotated[Service, Depends(service)]
 def health(request: Request):
     state = request.app.state
     result = {"status": "ok", "app": "reimburse-desk", "service": "reimburse-desk",
-              "workspace_id": state.workspace_id, "version": "1.0.0",
+              "workspace_id": state.workspace_id, "version": "1.1.0",
               "instance": os.environ.get("REIMBURSE_STOP_EVENT")}
     # Only the native loopback handshake needs the token. WorkspaceAccess has
     # already checked every supplied identity header before reaching this route.
@@ -296,6 +296,7 @@ class ExpensePatch(Model):
     title_locked: bool | None = None
     category_locked: bool | None = None
     reason_locked: bool | None = None
+    expense_date_locked: bool | None = None
     amount_locked: bool | None = None
     expected_reason: Reason | None = None
     title: Title | None = None
@@ -343,6 +344,26 @@ class Allocation(Model):
     expected_role_version: Version | None = None
     allocation_cents: Cents | None = None
     expected_role: Role | None = None
+    move_from_others: bool = False
+    expected_owner_ids: list[str] | None = None
+
+
+class RecognizeRequest(Model):
+    channel: Literal["local", "vision", "text"]
+
+
+class RecognitionProposalDecision(Model):
+    decision: Literal["adopt", "dismiss"]
+    proposal_id: str = Field(default="", max_length=128)
+    expected_updated_at: str | None = Field(default=None, max_length=64)
+
+
+class VisionCandidateDecision(Model):
+    decision: Literal["adopt", "dismiss"]
+    expected_role: Role
+    expected_amount_cents: Cents | None = None
+    expected_event_date: date | None = None
+    expected_invoice: InvoiceRecord | None = None
 
 
 class Annotation(Model):
@@ -614,15 +635,22 @@ def batch_delete(body: BatchDelete, app: AppService):
 
 @router.put("/expenses/{item_id}/attachments/{digest}")
 def attach(item_id: str, digest: Digest, app: AppService, body: Allocation = Allocation()):
-    return app.attach(ExpenseAttachment(expense_id=item_id, sha256=digest, allocation_cents=body.allocation_cents),
-                      expected_role=body.expected_role, target_role=body.target_role,
-                      expected_role_version=body.expected_role_version, replace_allocation="allocation_cents" in body.model_fields_set)
+    return app.attach(
+        ExpenseAttachment(expense_id=item_id, sha256=digest, allocation_cents=body.allocation_cents),
+        expected_role=body.expected_role,
+        target_role=body.target_role,
+        expected_role_version=body.expected_role_version,
+        replace_allocation="allocation_cents" in body.model_fields_set,
+        move_from_others=body.move_from_others,
+        expected_owner_ids=body.expected_owner_ids,
+    )
 
 
 @router.delete("/expenses/{item_id}/attachments/{digest}", status_code=204)
 def detach(item_id: str, digest: Digest, app: AppService):
-    app.detach(item_id, digest)
-    return Response(status_code=204)
+    removed = app.detach(item_id, digest)
+    headers = {"X-Expense-Removed": "1"} if item_id in removed else None
+    return Response(status_code=204, headers=headers)
 
 
 @router.get("/expenses/{item_id}/material-options")
@@ -803,6 +831,33 @@ def _read_companion(ocr_image):
     if len(raw) > MAX_UPLOAD:
         raise HTTPException(413, "识别副本上限为 32 MiB")
     return raw
+
+
+@router.post("/files/{digest}/recognize")
+def recognize_material(digest: Digest, body: RecognizeRequest, app: AppService):
+    return app.recognize_material(digest, body.channel)
+
+
+@router.post("/files/{digest}/recognition-proposal")
+def decide_recognition_proposal(digest: Digest, body: RecognitionProposalDecision, app: AppService):
+    return app.resolve_recognition_proposal(
+        digest,
+        body.decision,
+        proposal_id=body.proposal_id,
+        expected_updated_at=body.expected_updated_at,
+    )
+
+
+@router.post("/files/{digest}/vision-candidate")
+def decide_vision_candidate(digest: Digest, body: VisionCandidateDecision, app: AppService):
+    return app.resolve_vision_candidate(
+        digest,
+        body.decision,
+        expected_role=body.expected_role,
+        expected_amount_cents=body.expected_amount_cents,
+        expected_event_date=body.expected_event_date,
+        expected_invoice=body.expected_invoice,
+    )
 
 
 @router.post("/files/{digest}/reprocess", status_code=202)

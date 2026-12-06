@@ -9,7 +9,7 @@ from threading import Event
 from zipfile import ZipFile
 
 from openpyxl import load_workbook
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 import pytest
 
 from backend.infra.backup import create_backup, restore_backup, verify_backup
@@ -232,7 +232,11 @@ def test_trip_group_confirmation_and_duplicate_pdf(api, pdf, xml, cents, tmp_pat
     target = api.expense("合成候选事项", total, expense_date="2026-11-25")
     hashes = {a["sha256"] for a in item["attachments"]}
     assert hashes.isdisjoint(f["sha256"] for f in api.request("GET", target + "/candidates").json())
-    assert hashes.isdisjoint(r["file"]["sha256"] for r in api.request("GET", target + "/material-options").json())
+    assert {
+        r["file"]["sha256"]: r["owner_ids"]
+        for r in api.request("GET", target + "/material-options").json()
+        if r["file"]["sha256"] in hashes
+    } == {h: [owner] for h in hashes}
     for h in hashes:
         assert api.request("PUT", target + "/attachments/" + h).status == 409
     late = upload(api, "late.png", "订单详情\n订单编号 TRIP0000\n商品名称：合成补充材料".encode())
@@ -250,6 +254,7 @@ def test_trip_group_confirmation_and_duplicate_pdf(api, pdf, xml, cents, tmp_pat
     assert api.request("PUT", target + "/attachments/" + sha256(trip).hexdigest()).status == 409
     from test_progress import progress
     progress(api, "submitted" if len(cents) == 1 else "reimbursed", get(api, path))
+    assert hashes.isdisjoint(r["file"]["sha256"] for r in api.request("GET", target + "/material-options").json())
     sealed = get(api, path)
     change(api, path + "/itineraries/reason", {"reason": "新事由", "expected_reason": "样件复验"}, status=409)
     assert get(api, path) == sealed and sealed["submitted_amount_cents"] == total
@@ -804,7 +809,14 @@ def test_protected_materials_unavailable_and_stale_attach_rolls_back(api, xml, s
     before = lookup(owner)
     digests = {a["sha256"] for a in before["attachments"]}
     assert digests.isdisjoint(r["sha256"] for r in lookup(target + "/candidates"))
-    assert digests.isdisjoint(r["file"]["sha256"] for r in lookup(target + "/material-options"))
+    if state == "green":
+        assert {
+            r["file"]["sha256"]: r["owner_ids"]
+            for r in lookup(target + "/material-options")
+            if r["file"]["sha256"] in digests
+        } == {h: [before["id"]] for h in digests}
+    else:
+        assert digests.isdisjoint(r["file"]["sha256"] for r in lookup(target + "/material-options"))
     assert all(before["id"] not in {m["expense_id"] for m in c["members"]} for c in get(api, "/bundle/suggestions"))
     for h in digests:
         assert api.request("PUT", target + "/attachments/" + h).status == 409
@@ -866,7 +878,7 @@ def test_reclassify_rolls_back_role_job_and_link_on_write_failure(tmp_path, monk
     link = ExpenseAttachment(expense_id=item.id, sha256=original.sha256)
     def fail_after_role(db, *args, **kwargs):
         assert source(db, original.sha256).role == "invoice"
-        assert db.execute("SELECT count(*) FROM recognition_jobs").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM recognition_jobs").fetchone()[0] == 0
         raise bundles.StateConflict("模拟关联冲突")
     monkeypatch.setattr(bundles, "attach", fail_after_role)
     with pytest.raises(bundles.StateConflict):
@@ -974,3 +986,768 @@ def test_confirm_amount_inline_voucher_correction_and_repair_protection(api, xml
     }, "PUT")
     assert get(api, second + "?accounting=true")["confirmed_amount_cents"] == 1500
     assert get(api, "/files/" + ambiguous_pay)["paid_amount_cents"] == 5254
+
+
+def test_cross_expense_move_auto_draft_cleanup_and_manual_recognition_channels(api, tmp_path, monkeypatch, xml, pdf):
+    from backend.core.models import SourceFile, VisionCandidate
+    from backend.infra.db import Database, source
+    from backend.infra.ocr import llm_vision, text_llm
+
+    # 1. Auto-created singleton (even when dated!) is exposed in unified material-options and auto-deleted when moved.
+    target = api.expense("主报销事项", 0)
+    target_id = target.split("/")[-1]
+    dated_auto = upload(api, "voucher.png", payment(4200, "MOVE0001"))
+    supp_auto = upload(api, "supplement.png", "补充权益页面截图".encode())
+
+    opts = api.request("GET", target + "/material-options").json()
+    by_owner = {tuple(r["owner_ids"]): r for r in opts if r["owner_ids"]}
+    assert (dated_auto,) in by_owner and (supp_auto,) in by_owner
+    supp_sha = by_owner[(supp_auto,)]["file"]["sha256"]
+    pay_sha = by_owner[(dated_auto,)]["file"]["sha256"]
+    stale = change(api, target.removeprefix("/api") + "/attachments/" + pay_sha,
+                   {"expected_role": "payment", "expected_owner_ids": []}, "PUT", 409)
+    assert stale["detail"] == "材料归属已变更，请刷新材料列表"
+    assert get(api, "/expenses/" + dated_auto)["attachments"][0]["sha256"] == pay_sha
+
+    # Stale expected_owner_ids must reject with 409 without mutating owners.
+    assert api.request(
+        "PUT",
+        f"{target}/attachments/{supp_sha}",
+        body={
+            "expected_role": "other",
+            "expected_role_version": 0,
+            "target_role": "detail",
+            "move_from_others": True,
+            "expected_owner_ids": ["wrong-owner"],
+        },
+    ).status == 409
+    assert api.request("GET", "/api/expenses/" + supp_auto).status == 200
+
+    # Moving both materials into target deletes both empty auto-created expenses (including dated_auto) and queues 0 jobs!
+    with Database(tmp_path / "data/reimburse.sqlite3").transaction() as db:
+        jobs_before = db.execute("SELECT count(*) FROM recognition_jobs").fetchone()[0]
+
+    assert api.request(
+        "PUT",
+        f"{target}/attachments/{supp_sha}",
+        body={
+            "expected_role": "other",
+            "expected_role_version": 0,
+            "target_role": "detail",
+            "move_from_others": True,
+            "expected_owner_ids": [supp_auto],
+        },
+    ).status == 200
+    assert api.request("GET", "/api/expenses/" + supp_auto).status == 404
+
+    pay_file = get(api, "/files/" + pay_sha)
+    assert api.request(
+        "PUT",
+        f"{target}/attachments/{pay_sha}",
+        body={
+            "expected_role": pay_file["role"],
+            "expected_role_version": pay_file["role_version"],
+            "target_role": "payment",
+            "move_from_others": True,
+            "expected_owner_ids": [dated_auto],
+        },
+    ).status == 200
+    assert api.request("GET", "/api/expenses/" + dated_auto).status == 404
+
+    with Database(tmp_path / "data/reimburse.sqlite3").transaction() as db:
+        assert db.execute("SELECT count(*) FROM recognition_jobs").fetchone()[0] == jobs_before
+
+    # 2. Manual detach deletes an unedited auto_created expense (X-Expense-Removed: 1),
+    #    but preserves an auto_created expense that has manual edits (reason) and preserves manual expenses.
+    detach_auto = upload(api, "dated_detach.png", payment(4100, "DETACH01"))
+    dated_sha = get(api, "/expenses/" + detach_auto)["attachments"][0]["sha256"]
+    detach_sha = api.add("temp_detach.png", "待解绑截图".encode())
+    api.attach("/api/expenses/" + detach_auto, detach_sha)
+    assert get(api, "/expenses/" + detach_auto)["expense_date"] == "2026-11-25"
+    assert api.request("DELETE", f"/api/expenses/{detach_auto}/attachments/{dated_sha}").status == 204
+    remaining = get(api, "/expenses/" + detach_auto)
+    assert remaining["expense_date"] is None and [a["sha256"] for a in remaining["attachments"]] == [detach_sha]
+    resp_removed = api.request("DELETE", f"/api/expenses/{detach_auto}/attachments/{detach_sha}")
+    assert resp_removed.status == 204 and resp_removed.headers.get("x-expense-removed") == "1"
+    assert api.request("GET", "/api/expenses/" + detach_auto).status == 404
+
+    edited_auto = upload(api, "edited_auto.png", "带手工备注截图".encode())
+    edited_sha = get(api, "/expenses/" + edited_auto)["attachments"][0]["sha256"]
+    change(api, "/expenses/" + edited_auto, {"reason": "手工补充说明"}, "PATCH")
+    resp_kept = api.request("DELETE", f"/api/expenses/{edited_auto}/attachments/{edited_sha}")
+    assert resp_kept.status == 204 and resp_kept.headers.get("x-expense-removed") is None
+    assert api.request("GET", "/api/expenses/" + edited_auto).status == 200
+
+    for i, (saved_date, move) in enumerate([("2026-12-01", True), (None, False), ("2026-11-25", True)]):
+        owner = upload(api, "dated.png", payment(4300 + i, f"DATED00{i}"))
+        path = "/expenses/" + owner
+        material = get(api, path)["attachments"][0]["sha256"]
+        assert change(api, path, {"expense_date": saved_date}, "PATCH")["expense_date"] == saved_date
+        if move:
+            change(api, target.removeprefix("/api") + "/attachments/" + material,
+                   {"move_from_others": True, "expected_owner_ids": [owner]}, "PUT")
+            assert api.request("DELETE", f"{target}/attachments/{material}").status == 204
+        else:
+            assert api.request("DELETE", f"/api{path}/attachments/{material}").status == 204
+        kept_draft = get(api, path)
+        assert kept_draft["attachments"] == [] and kept_draft["expense_date"] == saved_date
+
+    # 3. Role change preserves extracted fields, queues 0 jobs, and never fabricates valid_paid_amount on detail -> payment.
+    detail_sha = api.add("order_detail.png", "订单详情\n商品名称：通用扩展坞\n实付款 ¥88.00\n下单时间 2026-11-25".encode())
+    detail_before = SourceFile.model_validate(get(api, "/files/" + detail_sha))
+    assert detail_before.role == "detail" and detail_before.amount_cents == 8800
+    switched = change(
+        api,
+        f"/files/{detail_sha}/role",
+        {"role": "payment", "expected_role_version": detail_before.role_version},
+        "PATCH",
+    )
+    switched_model = SourceFile.model_validate(switched)
+    assert switched_model.role == "payment" and switched_model.amount_cents == 8800
+    assert switched_model.item_title == detail_before.item_title
+    assert switched_model.valid_paid_amount is None
+    order_sha = api.add("order.png", "订单详情\n实付款 ¥88.00".encode())
+    change(api, f"/files/{order_sha}/role", {"role": "payment"}, "PATCH")
+
+    # 4. Explicit 3-channel recognition + all 7 review invariants through real parsers:
+    from test_orientation import png
+
+    # Finding #1 check: target_role without move_from_others cannot steal from target, and move_from_others requires expected_owner_ids
+    steal_target = api.expense("另一事项", 0)
+    assert api.request(
+        "PUT",
+        f"{steal_target}/attachments/{pay_sha}",
+        body={"expected_role": "payment", "expected_role_version": get(api, "/files/" + pay_sha)["role_version"], "target_role": "payment"},
+    ).status == 409
+    assert api.request(
+        "PUT",
+        f"{steal_target}/attachments/{pay_sha}",
+        body={"expected_role": "payment", "target_role": "payment", "move_from_others": True},
+    ).status == 409
+
+    # Finding #6 check: reclassifying a manually verified payment clears manually_verified while preserving amount
+    target_acc = get(api, target.removeprefix("/api") + "?accounting=true")
+    change(
+        api,
+        target.removeprefix("/api") + "/confirm-amount",
+        {
+            "paid_cents": 4200,
+            "expected_amount_version": target_acc["amount_version"],
+            "payments": [{"sha256": pay_sha, "paid_amount_cents": 4200}],
+        },
+        "PUT",
+    )
+    assert get(api, "/files/" + pay_sha)["manually_verified"] is True
+    reclassed_pay = change(
+        api,
+        f"/files/{pay_sha}/role",
+        {"role": "invoice", "expected_role_version": get(api, "/files/" + pay_sha)["role_version"]},
+        "PATCH",
+    )
+    assert reclassed_pay["manually_verified"] is False and reclassed_pay["amount_cents"] == 4200
+    change(
+        api,
+        f"/files/{pay_sha}/role",
+        {"role": "payment", "expected_role_version": reclassed_pay["role_version"]},
+        "PATCH",
+    )
+
+    # Finding #3 check: HEIC/HEIF without replacement PNG rejects manual recognition without wiping fields
+    heic_resp = api.upload("phone_photo.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")
+    assert heic_resp.status == 201
+    heic_sha = heic_resp.json()["sha256"]
+    for ch in ("local", "vision", "text"):
+        h_denial = api.request("POST", f"/api/files/{heic_sha}/recognize", body={"channel": ch})
+        assert h_denial.status == 409 and "补传识别 PNG" in h_denial.json()["detail"]
+
+    real_other_sha = api.add("supplement_real.png", png())
+    real_detail_sha = api.add("detail_real.png", png([[11, 22, 33], [44, 55, 66]]))
+    real_detail_before = get(api, "/files/" + real_detail_sha)
+    change(
+        api,
+        f"/files/{real_detail_sha}/role",
+        {"role": "detail", "expected_role_version": real_detail_before["role_version"]},
+        "PATCH",
+    )
+
+    # Vision off -> clear Settings refusal (409 StateConflict)
+    denial = api.request("POST", f"/api/files/{real_detail_sha}/recognize", body={"channel": "vision"})
+    assert denial.status == 409 and "视觉识图" in denial.json()["detail"]
+
+    # Text LLM off -> clear Settings refusal
+    text_denial = api.request("POST", f"/api/files/{detail_sha}/recognize", body={"channel": "text"})
+    assert text_denial.status == 409 and "纯文本字段整理" in text_denial.json()["detail"]
+
+    # Enable Vision LLM, keep detail disclosure off -> role-specific Settings refusal
+    assert api.request(
+        "PATCH",
+        "/api/settings",
+        body={
+            "llm": {
+                "enabled": True,
+                "api_protocol": "chat_completions",
+                "base_url": "https://api.example.com/v1",
+                "expected_base_url": "",
+                "model": "vision-model",
+                "api_key": "sk-test-vision",
+                "timeout_seconds": 15,
+                "send_payment_images": False,
+                "send_detail_images": False,
+                "send_invoice_images": False,
+            },
+        },
+    ).status == 200
+    detail_denial = api.request("POST", f"/api/files/{real_detail_sha}/recognize", body={"channel": "vision"})
+    assert detail_denial.status == 409 and "商品详情截图" in detail_denial.json()["detail"]
+
+    # Unrecognized role ('other') requires selecting a role or enabling all 3 image disclosure switches
+    other_denial = api.request("POST", f"/api/files/{real_other_sha}/recognize", body={"channel": "vision"})
+    assert other_denial.status == 409 and "开启全部图片外发权限" in other_denial.json()["detail"]
+
+    assert api.request(
+        "PATCH",
+        "/api/settings",
+        body={
+            "llm": {
+                "enabled": True,
+                "send_payment_images": True,
+                "send_detail_images": True,
+                "send_invoice_images": True,
+            },
+        },
+    ).status == 200
+
+    # Finding #7 check: exercise real llm_vision.parse_response via _completion with empty role="other" JSON
+    monkeypatch.setattr(
+        llm_vision,
+        "_completion",
+        lambda *a, **kw: {"role": "other", "amount": None, "invoice_no": None, "date": None},
+    )
+    empty_vision = api.request("POST", f"/api/files/{real_detail_sha}/recognize", body={"channel": "vision"})
+    assert empty_vision.status == 200
+    empty_data = empty_vision.json()
+    assert empty_data["last_recognition"]["outcome"] == "empty"
+    assert empty_data["last_recognition"]["proposal"] is None and empty_data["amount_cents"] is None
+    sf_with_rec = SourceFile.model_validate(empty_data)
+    sf_without_rec = sf_with_rec.model_copy(update={"last_recognition": None})
+    assert sf_with_rec.source_json(diagnostics=False) == sf_without_rec.source_json(diagnostics=False)
+
+    def recognize(digest, channel):
+        return change(api, f"/files/{digest}/recognize", {"channel": channel})
+
+    def resolve(digest, decision, proposal_id, status=200, **extra):
+        return change(api, f"/files/{digest}/recognition-proposal",
+                      {"decision": decision, "proposal_id": proposal_id, **extra}, status=status)
+
+    def pending(record, channel):
+        feedback = record["last_recognition"]
+        assert feedback["channel"] == channel and feedback["outcome"] == "pending"
+        proposal = feedback["proposal"]
+        assert proposal["channel"] == channel and proposal["diffs"]
+        return proposal
+
+    # The same neutral result can be closed, but a timer cannot close a later result.
+    stamp = empty_data["last_recognition"]["updated_at"]
+    resolve(real_detail_sha, "dismiss", "", 409)
+    resolve(real_detail_sha, "dismiss", "", 409, expected_updated_at="old")
+    assert get(api, "/files/" + real_detail_sha)["last_recognition"]["updated_at"] == stamp
+    assert resolve(real_detail_sha, "dismiss", "", expected_updated_at=stamp)["last_recognition"] is None
+
+    # A conflicting vision result leaves the confirmed detail untouched until adoption.
+    monkeypatch.setattr(
+        llm_vision,
+        "_completion",
+        lambda *a, **kw: {"role": "invoice", "amount": "20.00", "invoice_no": "8" * 20, "date": "2026-11-25"},
+    )
+    conflict = recognize(real_detail_sha, "vision")
+    assert conflict["role"] == "detail" and conflict["amount_cents"] is None and conflict["invoice"] is None
+    prop = pending(conflict, "vision")
+    assert prop["role"] == "invoice" and prop["invoice"]["amount_cents"] == 2000
+    for decision in ("adopt", "dismiss"):
+        resolve(real_detail_sha, decision, "wrong-id", 409)
+    kept = resolve(real_detail_sha, "dismiss", prop["id"])
+    assert kept["last_recognition"] is None and kept["role"] == "detail" and kept["amount_cents"] is None
+    conflict = recognize(real_detail_sha, "vision")
+    change(api, f"/files/{real_detail_sha}/role", {"role": "payment", "expected_role_version": conflict["role_version"]}, "PATCH")
+    resolve(real_detail_sha, "adopt", pending(conflict, "vision")["id"], 409)
+    assert get(api, "/files/" + real_detail_sha)["invoice"] is None
+
+    # A proposal cannot grant image disclosure permission on a manually selected 'other'.
+    change(
+        api,
+        f"/files/{real_other_sha}/role",
+        {"role": "other", "expected_role_version": get(api, "/files/" + real_other_sha)["role_version"]},
+        "PATCH",
+    )
+    monkeypatch.setattr(
+        llm_vision,
+        "_completion",
+        lambda *a, **kw: {"role": "detail", "amount": "36.00", "invoice_no": None, "date": "2026-11-25"},
+    )
+    first_vision = recognize(real_other_sha, "vision")
+    assert first_vision["role"] == "other" and first_vision["manual_role"] and first_vision["amount_cents"] is None
+    first_prop = pending(first_vision, "vision")
+    assert first_prop["role"] == "detail" and first_prop["amount_cents"] == 3600
+
+    # Turning off payment/invoice switches denies re-sending unconfirmed AI-classified detail image!
+    assert api.request(
+        "PATCH",
+        "/api/settings",
+        body={"llm": {"enabled": True, "send_payment_images": False, "send_detail_images": True, "send_invoice_images": False}},
+    ).status == 200
+    unconfirmed_denial = api.request("POST", f"/api/files/{real_other_sha}/recognize", body={"channel": "vision"})
+    assert unconfirmed_denial.status == 409 and "开启全部图片外发权限" in unconfirmed_denial.json()["detail"]
+
+    confirmed_detail = resolve(real_other_sha, "adopt", first_prop["id"])
+    assert confirmed_detail["role"] == "detail" and confirmed_detail["amount_cents"] == 3600
+    assert confirmed_detail["manual_role"] and not confirmed_detail["role_review_required"]
+    assert recognize(real_other_sha, "vision")["last_recognition"]["outcome"] == "unchanged"
+
+    # Historical candidates stored before manual recognition proposals retain their original decision API.
+    assert api.request(
+        "PATCH",
+        "/api/settings",
+        body={"llm": {"enabled": True, "send_payment_images": True, "send_detail_images": True, "send_invoice_images": True}},
+    ).status == 200
+    database = Database(tmp_path / "data/reimburse.sqlite3")
+    with database.transaction(write=True) as db:
+        previous = source(db, real_other_sha)
+        candidate = VisionCandidate(role="payment", amount_cents=4200, event_date="2026-11-25", conflicts=["role"])
+        legacy = previous.model_copy(update={"vision_candidate": candidate, "last_recognition": None})
+        db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (legacy.source_json(), real_other_sha))
+
+    # Mismatched expected_event_date rejects with 409
+    assert api.request(
+        "POST",
+        f"/api/files/{real_other_sha}/vision-candidate",
+        body={"decision": "adopt", "expected_role": "payment", "expected_amount_cents": 4200, "expected_event_date": "2026-11-24"},
+    ).status == 409
+
+    adopted = api.request(
+        "POST",
+        f"/api/files/{real_other_sha}/vision-candidate",
+        body={"decision": "adopt", "expected_role": "payment", "expected_amount_cents": 4200, "expected_event_date": "2026-11-25"},
+    )
+    assert adopted.status == 200
+    adopted_json = adopted.json()
+    assert adopted_json["vision_candidate"] is None
+    assert adopted_json["role"] == "payment" and adopted_json["amount_cents"] == 4200
+
+    with database.transaction(write=True) as db:
+        with_candidate = source(db, real_other_sha).model_copy(update={"vision_candidate": candidate})
+        db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (with_candidate.source_json(), real_other_sha))
+    latest = pending(recognize(real_other_sha, "vision"), "vision")
+    dismissed = change(api, f"/files/{real_other_sha}/vision-candidate", {
+        "decision": "dismiss", "expected_role": "payment", "expected_amount_cents": 4200, "expected_event_date": "2026-11-25",
+    })
+    assert dismissed["vision_candidate"] is None and dismissed["last_recognition"]["proposal"]["id"] == latest["id"]
+    assert resolve(real_other_sha, "adopt", latest["id"])["role"] == latest["role"]
+
+    # Round-2 check: agreeing vision on a locally parsed payment preserves valid_paid_amount;
+    # conflicting 'other' amount keeps existing amount pending candidate review;
+    # adopting conflicting payment amount clears superseded paid_amount_cents!
+    import conftest
+    orig_fake_rec = conftest.FakeOCR.recognize
+    local_pay_png = png([[77, 88, 99], [12, 34, 56]])
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: payment(1000, "PAY1000").decode())
+    parsed_pay_sha = api.add("parsed_pay.png", local_pay_png)
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", orig_fake_rec)
+    parsed_pay_before = get(api, "/files/" + parsed_pay_sha)
+    assert parsed_pay_before["paid_amount_cents"] == 1000
+
+    # Vision agrees (payment ¥10.00) -> preserves valid_paid_amount == 1000!
+    monkeypatch.setattr(
+        llm_vision,
+        "_completion",
+        lambda *a, **kw: {"role": "payment", "amount": "10.00", "invoice_no": None, "date": "2026-11-25"},
+    )
+    agree_pay = SourceFile.model_validate(
+        api.request("POST", f"/api/files/{parsed_pay_sha}/recognize", body={"channel": "vision"}).json()
+    )
+    assert agree_pay.valid_paid_amount == 1000 and not agree_pay.role_review_required
+
+    assert agree_pay.last_recognition.outcome == "unchanged"
+
+    # Vision can propose an amount without changing or verifying the paid amount.
+    monkeypatch.setattr(
+        llm_vision,
+        "_completion",
+        lambda *a, **kw: {"role": "other", "amount": "12.00", "invoice_no": None, "date": None},
+    )
+    other_conflict = recognize(parsed_pay_sha, "vision")
+    other_prop = pending(other_conflict, "vision")
+    assert other_conflict["amount_cents"] == 1000 and other_prop["amount_cents"] == 1200
+    assert other_prop["invalidate_paid"] and other_prop["paid_amount_cents"] is None
+
+    monkeypatch.setattr(
+        llm_vision,
+        "_completion",
+        lambda *a, **kw: {"role": "payment", "amount": "12.00", "invoice_no": None, "date": "2026-11-25"},
+    )
+    pay_prop = pending(recognize(parsed_pay_sha, "vision"), "vision")
+    assert pay_prop["amount_cents"] == 1200 and pay_prop["id"] != other_prop["id"]
+    resolve(parsed_pay_sha, "adopt", other_prop["id"], 409)
+    pay_adopted = resolve(parsed_pay_sha, "adopt", pay_prop["id"])
+    assert pay_adopted["amount_cents"] == 1200 and pay_adopted["paid_amount_cents"] is None
+    assert pay_adopted["last_recognition"] is None
+
+    # Round-3 check #3: empty role='other' Vision response on stored ¥12 material keeps ¥12 but reports what Vision actually found
+    monkeypatch.setattr(
+        llm_vision,
+        "_completion",
+        lambda *a, **kw: {"role": "other", "amount": None, "invoice_no": None, "date": None},
+    )
+    empty_on_valued = api.request("POST", f"/api/files/{parsed_pay_sha}/recognize", body={"channel": "vision"}).json()
+    assert empty_on_valued["amount_cents"] == 1200
+    assert empty_on_valued["last_recognition"]["outcome"] == "empty"
+    assert empty_on_valued["last_recognition"]["proposal"] is None
+
+    # Round-3 check #1 & #5: refund payment_exception survives detail -> other -> detail, and role change resets local_repair_version
+    refund_sha = api.add("refund_order.png", "订单详情\n已全额退款\n实付款 ¥10.00".encode())
+    refund_before = SourceFile.model_validate(get(api, "/files/" + refund_sha))
+    assert refund_before.payment_exceptions
+    r_other = change(api, f"/files/{refund_sha}/role", {"role": "other", "expected_role_version": refund_before.role_version}, "PATCH")
+    r_back = change(api, f"/files/{refund_sha}/role", {"role": "detail", "expected_role_version": r_other["role_version"]}, "PATCH")
+    assert SourceFile.model_validate(r_back).payment_exceptions == refund_before.payment_exceptions
+    assert r_back.get("local_repair_version", 0) == 0
+
+    # A filename can suggest a type for 'other'. Only adoption confirms the change.
+    assert api.request("PATCH", "/api/settings", body={"llm": {"enabled": False}}).status == 200
+    guess_png = png([[21, 31, 41], [51, 61, 71]])
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: "")
+    guess_sha = api.add("订单详情截图.png", guess_png)
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", orig_fake_rec)
+    g_other = change(api, f"/files/{guess_sha}/role", {"role": "other", "expected_role_version": get(api, "/files/" + guess_sha)["role_version"]}, "PATCH")
+    assert g_other["manual_role"] is True
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: "")
+    g_local = api.request("POST", f"/api/files/{guess_sha}/recognize", body={"channel": "local"}).json()
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", orig_fake_rec)
+    guess_prop = pending(g_local, "local")
+    assert g_local["role"] == "other" and g_local["manual_role"]
+    assert guess_prop["diffs"] == [dict(field="role", label="类型", before="其他材料", after="订单详情")]
+    g_detail = resolve(guess_sha, "adopt", guess_prop["id"])
+    assert g_detail["role"] == "detail" and g_detail["manual_role"] and not g_detail["role_review_required"]
+    assert g_detail["role_version"] == g_other["role_version"] + 1
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: "")
+    change(api, f"/files/{guess_sha}/role", {"role": "payment", "expected_role_version": g_detail["role_version"]}, "PATCH")
+    ignored_guess = recognize(guess_sha, "local")
+    assert ignored_guess["role"] == "payment" and ignored_guess["last_recognition"]["outcome"] == "empty"
+    weak_pay_sha = api.add("支付凭据.png", png([[22, 32, 42]]))
+    weak_title_sha = api.add("支付凭据.png", png([[13, 14, 15]]))
+    assert recognize(weak_pay_sha, "local")["last_recognition"]["outcome"] == "empty"
+    weak_detail_sha = api.add("订单详情.png", png([[23, 33, 43]]))
+    change(api, "/settings", {"llm": {"enabled": True, "send_detail_images": True, "send_payment_images": False}}, "PATCH")
+    weak_denial = change(api, f"/files/{weak_detail_sha}/recognize", {"channel": "vision"}, status=409)
+    assert "开启全部图片外发权限" in weak_denial["detail"]
+    change(api, "/settings", {"llm": {"enabled": False}}, "PATCH")
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: "订单详情")
+    same_role = pending(recognize(weak_detail_sha, "local"), "local")
+    assert same_role["diffs"] == [dict(field="role", label="类型", before="订单详情（待核对）", after="订单详情")]
+
+    # Confirming the role during attachment changes the source fingerprint, even with the same proposal ID.
+    change(api, target.removeprefix("/api") + "/attachments/" + weak_detail_sha, {"expected_role": "detail"}, "PUT")
+    stale = resolve(weak_detail_sha, "adopt", same_role["id"], 409)
+    assert "材料内容已更新" in stale["detail"]
+
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: payment(1600).decode())
+    weak = recognize(weak_pay_sha, "local")
+    assert weak["role_review_required"] and not weak["manual_role"] and weak["paid_amount_cents"] is None
+    resolved_pay = SourceFile.model_validate(resolve(weak_pay_sha, "adopt", pending(weak, "local")["id"]))
+    assert resolved_pay.manual_role and not resolved_pay.role_review_required and resolved_pay.valid_paid_amount == 1600
+    assert resolved_pay.role_version == weak["role_version"] + 1
+
+    for warning, should_verify in [("只有优惠信息或缺少实付凭据", True), ("非人民币交易", False)]:
+        with database.transaction(write=True) as db:
+            prior = source(db, weak_pay_sha)
+            warning_fact = dict(field="payment_exception", value=warning)
+            prior = prior.model_copy(update={"extracted_facts": [*prior.extracted_facts, warning_fact]})
+            db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (prior.source_json(), weak_pay_sha))
+        monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: payment(1700 if should_verify else 1800).decode())
+        reread = pending(recognize(weak_pay_sha, "local"), "local")
+        repaired = SourceFile.model_validate(resolve(weak_pay_sha, "adopt", reread["id"]))
+        assert repaired.valid_paid_amount == (1700 if should_verify else None)
+        assert repaired.payment_exceptions == ([] if should_verify else [warning])
+        assert recognize(weak_pay_sha, "local")["last_recognition"]["outcome"] == "unchanged"
+
+    # Older records can have a correct material amount and date but different invoice fields.
+    bill_sha = api.add("发票.xml", xml("20.00", "6" * 20))
+    with database.transaction(write=True) as db:
+        original_bill = source(db, bill_sha)
+        prior_invoice = original_bill.invoice.model_copy(update={"issue_date": None, "amount_cents": 1900})
+        prior_bill = original_bill.model_copy(update={"invoice": prior_invoice})
+        db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (prior_bill.source_json(), bill_sha))
+    bill_prop = pending(recognize(bill_sha, "local"), "local")
+    assert {d["field"] for d in bill_prop["diffs"]} == {"invoice_amount_cents", "invoice_issue_date"}
+    assert SourceFile.model_validate(resolve(bill_sha, "adopt", bill_prop["id"])).invoice == original_bill.invoice
+
+    # Enable Text LLM and run manual text extraction + organization without sending image bytes
+    assert api.request(
+        "PATCH",
+        "/api/settings",
+        body={
+            "text_llm": {
+                "enabled": True,
+                "bundle_assist_enabled": False,
+                "api_protocol": "chat_completions",
+                "base_url": "https://api.example.com/v1",
+                "expected_base_url": "",
+                "model": "text-model",
+                "api_key": "sk-test-text",
+                "timeout_seconds": 15,
+                "max_input_chars": 4000,
+                "monthly_max_calls": 100,
+            },
+        },
+    ).status == 200
+
+    # Round-3 check #4: truncated/corrupt PDF raises handled 409 instead of unhandled 500 on manual text recognition
+    corrupt_pdf_sha = api.add("broken.pdf", b"%PDF-1.4\ntruncated")
+    bad_pdf_res = api.request("POST", f"/api/files/{corrupt_pdf_sha}/recognize", body={"channel": "text"})
+    assert bad_pdf_res.status == 409 and "PDF" in bad_pdf_res.json()["detail"]
+    encrypted_pdf = BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    writer.encrypt("locked")
+    writer.write(encrypted_pdf)
+    for digest, message in [(corrupt_pdf_sha, "格式损坏"), (api.add("locked.pdf", encrypted_pdf.getvalue()), "已加密")]:
+        assert message in change(api, f"/files/{digest}/recognize", {"channel": "local"}, status=409)["detail"]
+        assert get(api, "/files/" + digest)["last_recognition"] is None
+
+    # A manually relabeled order may supply an amount and title, but cannot establish a debit.
+    order_text = "订单详情\n实付款 ¥88.00\n商品名称：办公收纳盒"
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: order_text)
+    monkeypatch.setattr(text_llm, "_completion", lambda *args: {"paid_line_id": "L2", "item_title": "办公收纳盒"})
+    for channel in ("text", "local"):
+        proposal = pending(recognize(order_sha, channel), channel)
+        assert not any("已核实" in d["after"] for d in proposal["diffs"])
+        saved = SourceFile.model_validate(resolve(order_sha, "adopt", proposal["id"]))
+        assert saved.valid_paid_amount is None
+        assert next(f["value"] for f in saved.extracted_facts if f["field"] == "role") == "detail"
+
+    # A filename-only role remains unconfirmed after adopting text fields, including a cited amount.
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: "账单详情\n实付款 ¥18.00\n商品名称：办公收纳盒")
+    fields = pending(recognize(weak_title_sha, "text"), "text")
+    assert fields["paid_amount_cents"] is None and all(d["field"] != "role" for d in fields["diffs"])
+    saved = SourceFile.model_validate(resolve(weak_title_sha, "adopt", fields["id"]))
+    assert saved.role_review_required and saved.role_source == "filename" and not saved.manual_role and saved.valid_paid_amount is None
+    change(api, "/settings", {"llm": {"enabled": True, "send_payment_images": True, "send_invoice_images": False}}, "PATCH")
+    assert "开启全部图片外发权限" in change(api, f"/files/{weak_title_sha}/recognize", {"channel": "vision"}, status=409)["detail"]
+    receipt_text = "账单详情\n本次扣款:12.34\n品名:办公收纳盒\n商户名称:综合百货店"
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: receipt_text)
+
+    def selection(config, messages, send):
+        assert isinstance(messages[1]["content"], str) and "L2" in messages[1]["content"]
+        return dict(role="other", paid_line_id="L2", item_title="办公收纳盒", merchant="综合百货店")
+
+    monkeypatch.setattr(text_llm, "_completion", selection)
+    with database.transaction(write=True) as db:
+        prior_text = source(db, detail_sha).model_copy(update={
+            "text_llm_notice": "纯文本字段整理暂不可用",
+            "text_llm_notice_code": "model_endpoint_virtual_ip",
+        })
+        db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (prior_text.source_json(), detail_sha))
+
+    text_record = recognize(detail_sha, "text")
+    assert text_record["item_title"] == detail_before.item_title and text_record["amount_cents"] == 8800
+    text_prop = pending(text_record, "text")
+    assert text_record["text_llm_notice"] == prior_text.text_llm_notice
+    assert text_record["text_llm_notice_code"] == prior_text.text_llm_notice_code
+    assert text_prop["role"] == "payment" and text_prop["paid_amount_cents"] == 1234
+    organized = SourceFile.model_validate(resolve(detail_sha, "adopt", text_prop["id"]))
+    assert organized.valid_paid_amount == 1234 and organized.role_version == switched_model.role_version
+    assert (organized.item_title, organized.merchant) == ("办公收纳盒", "综合百货店")
+    assert organized.text_llm_notice is None and organized.text_llm_notice_code is None
+    assert recognize(detail_sha, "text")["last_recognition"]["outcome"] == "unchanged"
+
+    receipt_text = "交易单号 FLOW0012"
+    monkeypatch.setattr(text_llm, "_completion", lambda *a: {"order_placeholder": "[ORD_1]"})
+    number_prop = pending(recognize(detail_sha, "text"), "text")
+    assert number_prop["diffs"] == [dict(field="payment_no", label="交易单号", before="未填写", after="FLOW0012")]
+    assert resolve(detail_sha, "adopt", number_prop["id"])["payment_no"] == "FLOW0012"
+
+    receipt_text = "账单详情\n费用性质待核对"
+    monkeypatch.setattr(text_llm, "_completion", lambda *a: {"is_non_expense": True})
+    refund_result = recognize(detail_sha, "text")
+    assert SourceFile.model_validate(refund_result).valid_paid_amount == 1234
+    refund_prop = pending(refund_result, "text")
+    assert [d["field"] for d in refund_prop["diffs"]] == ["payment_exceptions"]
+    blocked = SourceFile.model_validate(resolve(detail_sha, "adopt", refund_prop["id"]))
+    assert blocked.valid_paid_amount is None and blocked.payment_exceptions == [refund_prop["diffs"][0]["after"]]
+
+    receipt_text = "账单详情\n退款金额 12.34"
+    monkeypatch.setattr(text_llm, "_completion", lambda *a: {"role": "other", "paid_line_id": "L2"})
+    refund = pending(recognize(detail_sha, "text"), "text")
+    refund_warning = "交易方向或状态不符合已支付支出"
+    expected = {*blocked.payment_exceptions, refund_warning}
+    assert {f["value"] for f in refund["extracted_facts"] if f["field"] == "payment_exception"} == expected
+    assert set(SourceFile.model_validate(resolve(detail_sha, "adopt", refund["id"])).payment_exceptions) == expected
+
+    # The PDF import selects the payment page. Text recognition also reads the refund on the order page.
+    writer = PdfWriter()
+    for lines in (["付款成功", "支付金额 12.34"], ["订单详情", "已全额退款"]):
+        writer.add_page(PdfReader(BytesIO(pdf(lines))).pages[0])
+    document = BytesIO()
+    writer.write(document)
+    pdf_sha = api.add("交易记录.pdf", document.getvalue())
+    monkeypatch.setattr(text_llm, "_completion", lambda *a: {"is_non_expense": False})
+    reread = recognize(pdf_sha, "text")
+    assert SourceFile.model_validate(reread).valid_paid_amount == 1234
+    refund = pending(reread, "text")
+    assert {d["field"] for d in refund["diffs"]} == {"payment_exceptions", "paid_invalidate"}
+    adopted = SourceFile.model_validate(resolve(pdf_sha, "adopt", refund["id"]))
+    assert adopted.payment_exceptions == [refund_warning] and adopted.paid_amount_cents is None
+
+    change(api, "/settings", {"llm": {"enabled": False}, "text_llm": {"enabled": False}}, "PATCH")
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: "")
+    date_sha = api.add("note.png", png([[24, 34, 44]]))
+    change(api, "/settings", {"text_llm": {"enabled": True}}, "PATCH")
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: "交易日期 2026-12-01")
+    monkeypatch.setattr(text_llm, "_completion", lambda *a: {"date_line_id": "L1"})
+    record = recognize(date_sha, "text")
+    assert record["status"] == "unrecognized" and record["event_date"] is None
+    date_prop = pending(record, "text")
+    assert [d["field"] for d in date_prop["diffs"]] == ["event_date"]
+    dated = resolve(date_sha, "adopt", date_prop["id"])
+    assert dated["status"] == "parsed" and dated["event_date"] == "2026-12-01"
+
+    monkeypatch.setattr(conftest.FakeOCR, "recognize", lambda self, p: "商品名称：地铁车票")
+    monkeypatch.setattr(text_llm, "_completion", lambda *a: {"category": "transport"})
+    category = pending(recognize(date_sha, "text"), "text")
+    assert [d["field"] for d in category["diffs"]] == ["category"]
+    categorized = resolve(date_sha, "adopt", category["id"])
+    assert [f["value"] for f in categorized["extracted_facts"] if f["field"] == "category"] == ["transport"]
+    assert recognize(date_sha, "text")["last_recognition"]["outcome"] == "unchanged"
+    assert target_id in {row["id"] for row in get(api)}
+
+
+def test_strong_keys_after_adopting_corrected_orders_and_invoice_remarks(api, xml, tmp_path):
+    from backend.core.bundler import strong_keys
+    from backend.core.models import SourceFile
+    from backend.infra.db import Database, source
+
+    pay = api.add("pay.png", payment(2000, "NEW12345") + "\n交易单号 FLOW2345".encode())
+    inv = api.add("bill.xml", bill(xml, 2000, "3" * 20, "NEW12345"))
+    item = api.expense("核对单号", 0)
+    for digest in (pay, inv):
+        api.attach(item, digest)
+    database = Database(tmp_path / "data/reimburse.sqlite3")
+
+    def propose_corrections(digest):
+        with database.transaction(write=True) as db:
+            record = source(db, digest)
+            fields = {"order_no": "OLD12345"}
+            evidence = [dict(field="order_no", value="OLD12345"), dict(field="legacy_identifier", value="OLD12345")]
+            if record.role == "invoice":
+                fields["remarks"] = "订单号：OLD12345"
+                evidence += [dict(field="invoice_order_refs", value=["OLD12345"]), dict(field="multiple_order_numbers", value=True)]
+            else:
+                fields["payment_no"] = "OLD23456"
+                evidence.append(dict(field="payment_no", value="OLD23456"))
+            old = record.model_copy(update={**fields, "extracted_facts": evidence})
+            db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (old.source_json(), digest))
+        feedback = change(api, f"/files/{digest}/recognize", {"channel": "local"})["last_recognition"]
+        assert feedback["outcome"] == "pending"
+        return feedback["proposal"]
+
+    for digest, expected in [(pay, {("payment", "FLOW2345")}), (inv, {("invoice", "3" * 20)})]:
+        proposal = propose_corrections(digest)
+        if digest == inv:
+            assert proposal["remarks"] == "订单号：NEW12345" and any(d["field"] == "remarks" for d in proposal["diffs"])
+        adopted = change(api, f"/files/{digest}/recognition-proposal", {"decision": "adopt", "proposal_id": proposal["id"]})
+        material = SourceFile.model_validate(adopted)
+        assert strong_keys(material) == expected | {("order", "NEW12345")}
+        assert all("OLD" not in str(f["value"]) for f in material.extracted_facts)
+        assert change(api, f"/files/{digest}/recognize", {"channel": "local"})["last_recognition"]["outcome"] == "unchanged"
+
+    for digest in (pay, inv):
+        with database.transaction(write=True) as db:
+            undated = source(db, digest).model_copy(update={"event_date": None})
+            db.execute("UPDATE sources SET parse_json=? WHERE sha256=?", (undated.source_json(), digest))
+        assert change(api, f"/files/{digest}/recognize", {"channel": "local"})["last_recognition"]["outcome"] == "pending"
+    path = item.removeprefix("/api")
+    change(api, path + "/confirm-amount", {
+        "paid_cents": 2000, "expected_amount_version": get(api, path)["amount_version"],
+        "payments": [{"sha256": pay, "paid_amount_cents": 2000}],
+        "invoices": [{"sha256": inv, "invoice_no": "3" * 20, "amount_cents": 2000}],
+    }, "PUT")
+    for digest in (pay, inv):
+        verified = get(api, "/files/" + digest)
+        assert verified["manually_verified"] and verified["last_recognition"] is None
+
+    standalone = api.add("standalone.xml", bill(xml, 1200, "4" * 20, "NEW12345"))
+    propose_corrections(standalone)
+    verified = change(api, f"/files/{standalone}/invoice", {"invoice_no": "4" * 20, "amount_cents": 1200}, "PATCH")
+    assert verified["manually_verified"] and get(api, "/files/" + standalone)["last_recognition"] is None
+
+
+@pytest.mark.parametrize("intervening", ["new_result", "denied_request", "dismiss"])
+def test_overlapping_manual_recognition_keeps_latest_feedback(api, monkeypatch, intervening):
+    from backend.infra import service
+
+    digest = api.add("receipt.png", payment(1500))
+    path = f"/files/{digest}/recognize"
+    initial = change(api, path, {"channel": "local"})["last_recognition"]
+    started, resume = Event(), Event()
+    inspect = service.inspect_source
+
+    def delay_first(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            assert resume.wait(5)
+        return inspect(*args, **kwargs)
+
+    monkeypatch.setattr(service, "inspect_source", delay_first)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        slow = pool.submit(change, api, path, {"channel": "local"}, status=409)
+        try:
+            assert started.wait(5)
+            if intervening == "new_result":
+                expected = change(api, path, {"channel": "local"})["last_recognition"]
+                assert expected["updated_at"] != initial["updated_at"]
+            elif intervening == "denied_request":
+                change(api, path, {"channel": "vision"}, status=409)
+                expected = initial
+            else:
+                change(api, f"/files/{digest}/recognition-proposal",
+                       {"decision": "dismiss", "proposal_id": "", "expected_updated_at": initial["updated_at"]})
+                expected = None
+        finally:
+            resume.set()
+        assert "已更新" in slow.result()["detail"]
+    assert get(api, "/files/" + digest)["last_recognition"] == expected
+
+
+def test_v10_upgrade_preserves_manual_expense_date_on_auto_draft(tmp_path):
+    from datetime import date
+    import sqlite3
+    from backend.infra.service import Service
+    from conftest import FakeOCR
+
+    svc = Service(tmp_path, FakeOCR(), None)
+    svc.initialize()
+    rec1, _ = svc.capture_file("补充无日期截图".encode(), "undated.png", "cap-undated", device_id=None, group_mode="auto")
+    rec2, _ = svc.capture_file(payment(2800, "UPG0001"), "dated.png", "cap-dated", device_id=None, group_mode="auto")
+    assert svc.process_next_job() and svc.process_next_job()
+    items_by_sha = {i["attachments"][0]["sha256"]: i["id"] for i in svc.items()}
+    manual_dated_id = items_by_sha[rec1.sha256]
+    derived_dated_id = items_by_sha[rec2.sha256]
+    db_file = svc.db.location
+    svc.db.close()
+
+    # Simulate a v1.0.0 database prior to expense_date_locked where the user set 2026-12-03 on manual_dated_id.
+    with sqlite3.connect(db_file) as raw:
+        raw.execute("UPDATE expenses SET expense_date='2026-12-03' WHERE id=?", (manual_dated_id,))
+        raw.execute("ALTER TABLE expenses DROP COLUMN expense_date_locked")
+        raw.execute("DELETE FROM runtime_meta WHERE key IN ('schema_fp', 'projection_version')")
+
+    upgraded = Service(tmp_path, FakeOCR(), None)
+    upgraded.initialize()
+    try:
+        by_id = {i["id"]: i for i in upgraded.items()}
+        assert by_id[manual_dated_id]["expense_date"] == date(2026, 12, 3)
+        assert by_id[derived_dated_id]["expense_date"] == date(2026, 11, 25)
+        assert upgraded.detach(manual_dated_id, rec1.sha256) == []
+        assert upgraded.items(manual_dated_id)[0]["expense_date"] == date(2026, 12, 3)
+        assert upgraded.detach(derived_dated_id, rec2.sha256) == [derived_dated_id]
+    finally:
+        upgraded.db.close()

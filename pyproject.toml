@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "personal-reimburse"
-version = "1.0.0"
+version = "1.1.0"
 description = "Local reimbursement evidence and export service"
 license = {file = "LICENSE"}
 requires-python = ">=3.11"

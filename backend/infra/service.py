@@ -40,6 +40,7 @@ from backend.core.orientation import image_info
 from backend.core.reconcile import solve
 from backend.core.text_assist import needs_assist, retain_on_fallback
 from backend.core.parsers.pdf_parser import parse_pdf
+from backend.core.parsers.screenshot_parser import parse_screenshot
 from backend.core.product_names import extended_name, needs_product_name
 from backend.core.matcher import candidates, content_hash, invoice_index, matches, trip_rows
 from backend.core.models import (
@@ -50,12 +51,14 @@ from backend.core.models import (
     ExpenseFields,
     ExpenseItem,
     InvoiceRecord,
+    ManualRecognitionFeedback,
     Mode,
     ProgressChange,
     PayoutQuery,
     PayoutConfirm,
     Role,
     SourceFile,
+    VisionCandidate,
 )
 
 from backend.core.bundler import denied, draft_title, expense_draft_title, lock_evidence, order_numbers, reconcile_expense, duplicate_payment_warnings
@@ -64,12 +67,31 @@ from .bundle_assist import Candidates, fingerprint
 from .bundles import StateConflict
 from .backup import active_workspace
 from .db import Database, MissingRecord, PROJECTION_VERSION, SCHEMA_VERSION, expense, prune_corrupt_retired_rows, settle_completed_cleanups, source, source_from_row, sources
-from .documents import HEIF_FORMATS, OCR_FORMATS, PARSERS, PREVIEW_TYPES, RASTER_TYPES, SUPPORTED, inspect_source, preview_type, source_format, system_font
+from .documents import (
+    HEIF_FORMATS,
+    OCR_FORMATS,
+    PARSERS,
+    PREVIEW_TYPES,
+    RASTER_TYPES,
+    SUPPORTED,
+    build_manual_feedback,
+    enhance_image,
+    extract_source_text,
+    format_recognition_summary,
+    inspect_source,
+    manual_vision_denial,
+    preview_type,
+    recognition_details,
+    recognize_vision_observation,
+    source_format,
+    system_font,
+    verified_recognition_paid,
+    vision_allowed,
+)
 from .filestore import FileStore, is_safe_real_dir
-from .documents import enhance_image, vision_allowed
 from .ocr import LocalOCR, OCRProvider, _ORIG_RUN_BYTES, _ORIG_SUBPROCESS_RUN, llm_vision
 from .ocr.text_llm import TextAssistant
-from .settings import SettingsStore
+from .settings import SettingsStore, VirtualEndpointError
 from .worker import WritebackError
 
 _CAPTURE_ID = TypeAdapter(CaptureId)
@@ -262,8 +284,8 @@ def _fast_pdf_pages_info(data: bytes) -> dict | None:
         return None
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+def _utc_now(*, timespec="seconds") -> str:
+    return datetime.now(timezone.utc).isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 def _trip_date(record):
@@ -295,6 +317,7 @@ class Service:
         self.llm_transport = llm_transport
         self._review_locks = WeakValueDictionary()
         self._review_locks_guard = Lock()
+        self._recognition_sequences: dict[str, int] = {}
         self.db = Database(root / "reimburse.sqlite3")
         self.text_assistant = TextAssistant(self.db, llm_transport)
         self._assist_plans = {}
@@ -1147,57 +1170,46 @@ class Service:
         with self._review_lock(digest), self._copy_change() as db:
             record = self._change_role(db, digest, role, expected_version)
             self._reconcile(db)
-        if self._wake:
-            self._wake()
         return record
 
     def _change_role(self, db, digest, role, expected_version):
         current = self._editable_material(db, digest)
         if expected_version is not None and expected_version != current.role_version:
             raise StateConflict("材料角色已更新，请刷新后重试")
-        changes = dict(role=role, role_review_required=False, manual_role=True, role_source=None,
-                       role_version=current.role_version+1, local_repair_version=0)
+        changes: dict[str, Any] = dict(
+            role=role,
+            role_review_required=False,
+            manual_role=True,
+            role_source=None,
+            local_repair_version=0,
+            last_recognition=None,
+            role_version=current.role_version + 1,
+        )
         if role != current.role:
-            keep_warnings = [f for f in current.extracted_facts if f.get("field") == "payment_exception"
-                             and f.get("value") in PAYMENT_BLOCKERS]
-            changes.update(amount_cents=None, paid_amount_cents=None, list_amount_cents=None,
-                           discount_amount_cents=None, remarks=None, order_no=None, payment_no=None, event_date=None,
-                           paid_at=None, paid_at_precision=None, ordered_at=None, ordered_at_precision=None,
-                           extracted_facts=keep_warnings if role in ("payment","detail") else [],
-                           item_title=None, merchant=None, provider=None,
-                           status="unrecognized", text_llm_notice=None, text_llm_notice_code=None)
-            if not current.manually_verified:
+            facts = list(current.extracted_facts)
+            if not any(f.get("field") == "role" for f in facts):
+                facts.append(dict(field="role", value=current.role, source="initial"))
+            changes["extracted_facts"] = facts
+            if current.role == "payment" and not current.manually_verified:
+                changes["paid_amount_cents"] = None
+            if current.role == "invoice":
                 changes["invoice"] = None
-            elif role == "invoice" and current.invoice:
-                changes.update(status="parsed", amount_cents=current.invoice.amount_cents, event_date=current.invoice.issue_date)
-            else:
+            if current.manually_verified:
                 changes["manually_verified"] = False
         candidate = current.vision_candidate
         if candidate and candidate.weak_role:
             changes.update(vision_candidate=None, llm_error=None, llm_error_code=None)
             if candidate.role == role and role in ("detail", "payment") and current.amount_cents is None:
                 changes.update(amount_cents=candidate.amount_cents, event_date=current.event_date or candidate.event_date)
-                changes["extracted_facts"] = [*changes.get("extracted_facts", current.extracted_facts),
-                    dict(field="amount_cents", value=candidate.amount_cents, source="vision")]
+                base_facts = list(changes.get("extracted_facts", current.extracted_facts))
+                changes["extracted_facts"] = [*base_facts, dict(field="amount_cents", value=candidate.amount_cents, source="vision")]
         elif not candidate:
-            # Old releases stored only this role/field conflict as a string.
             if current.llm_error == "大模型结果与本地材料不一致，请人工核对":
                 changes.update(llm_error=None, llm_error_code=None)
         record = current.model_copy(update=changes)
         self._save_source(db, record, reconcile=False)
         if role != "itinerary":
             db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (digest,))
-        now = _utc_now()
-        # A pending import must read the newly confirmed role locally too.
-        db.execute("""UPDATE recognition_jobs SET local_repair=1, text_role_check=0
-                   WHERE sha256=? AND status='queued' AND NOT title_only AND orientation_version IS NULL""", (digest,))
-        # A running capture cannot write across the role change. Keep its input for the local retry.
-        running = db.execute("""SELECT capture_id, ocr_copy_hash FROM recognition_jobs
-                             WHERE sha256=? AND status='running' AND capture_id IS NOT NULL""", (digest,)).fetchone()
-        capture_id, ocr_copy_hash = running or (None, None)
-        db.execute("""INSERT INTO recognition_jobs(sha256,local_repair,capture_id,ocr_copy_hash,status,created_at,updated_at)
-                   SELECT ?,1,?,?,'queued',?,? WHERE NOT EXISTS (SELECT 1 FROM recognition_jobs
-                   WHERE sha256=? AND local_repair=1 AND status='queued')""", (digest,capture_id,ocr_copy_hash,now,now,digest))
         return record
 
     def verify_invoice(self, digest: str, invoice: InvoiceRecord):
@@ -1206,7 +1218,8 @@ class Service:
             record = current.model_copy(update={
                 "role": "invoice", "status": "parsed", "invoice": invoice, "amount_cents": invoice.amount_cents,
                 "event_date": invoice.issue_date, "manually_verified": True, "role_review_required": False,
-                "role_version": current.role_version+1, "vision_candidate": None, "llm_error": None, "llm_error_code": None})
+                "role_version": current.role_version+1, "vision_candidate": None, "llm_error": None, "llm_error_code": None,
+                "last_recognition": None})
             self._save_source(db, record)
             db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (digest,))
             return record
@@ -1292,10 +1305,12 @@ class Service:
             if ("claim_amount_cents" in changes and changes["claim_amount_cents"] != old.claim_amount_cents
                     or changes.get("amount_locked") and not old.amount_locked):
                 changes = {**changes, "manual_amount_cents": changes.get("claim_amount_cents", old.claim_amount_cents)}
+            if old.auto_created and "expense_date" in changes:
+                changes = {**changes, "expense_date_locked": True}
             updated = ExpenseItem(**(old.model_dump() | changes))
             values = updated.model_dump(mode="json")
             columns = [k for k in ("title", "category", "reason", "expense_date", "title_locked", "category_locked",
-                                   "reason_locked", "amount_locked", "lock_evidence", "manual_amount_cents") if k in changes]
+                                   "reason_locked", "expense_date_locked", "amount_locked", "lock_evidence", "manual_amount_cents") if k in changes]
             if columns:
                 assignments = ", ".join(f"{k}=:{k}" for k in columns)
                 db.execute(f"UPDATE expenses SET {assignments} WHERE id=:id", values)
@@ -1341,7 +1356,7 @@ class Service:
                         "status": "parsed", "paid_amount_cents": u.paid_amount_cents, "amount_cents": u.paid_amount_cents,
                         "manually_verified": True, "role_review_required": False, "role_version": current.role_version + 1,
                         "vision_candidate": None, "ocr_error": None, "llm_error": None, "llm_error_code": None,
-                        "extracted_facts": kept_facts,
+                        "extracted_facts": kept_facts, "last_recognition": None,
                     })
                     self._save_source(db, record, reconcile=False)
                     db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (u.sha256,))
@@ -1357,7 +1372,7 @@ class Service:
                         "role": "invoice", "status": "parsed", "invoice": invoice_rec, "amount_cents": invoice_rec.amount_cents,
                         "event_date": invoice_rec.issue_date, "manually_verified": True, "role_review_required": False,
                         "role_version": current.role_version + 1, "vision_candidate": None, "ocr_error": None,
-                        "llm_error": None, "llm_error_code": None,
+                        "llm_error": None, "llm_error_code": None, "last_recognition": None,
                     })
                     self._save_source(db, record, reconcile=False)
                     db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (inv.sha256,))
@@ -1579,19 +1594,9 @@ class Service:
                         for companion in companions:
                             self.store.check_cleanup_path(self.store.path(self.store.ocr_staging, companion))
 
-                        if record.event_date:
-                            db.execute("""UPDATE expenses SET expense_date=NULL WHERE auto_created AND expense_date=?
-                                       AND id IN (SELECT expense_id FROM attachments WHERE sha256=?)""",
-                                       (record.event_date.isoformat(), digest))
                         db.execute("DELETE FROM attachments WHERE sha256=?", (digest,))
                         bundles.prune(db)
-                        for item_id, _ in links:
-                            db.execute("""DELETE FROM expenses WHERE id=? AND auto_created AND NOT sealed
-                                       AND NOT (title_locked OR category_locked OR reason_locked OR amount_locked)
-                                       AND reason='' AND manual_amount_cents IS NULL AND lock_evidence=''
-                                       AND expense_date IS NULL
-                                       AND NOT EXISTS (SELECT 1 FROM attachments WHERE expense_id=expenses.id)""",
-                                       (item_id,))
+                        self._cleanup_empty_auto_expenses(db, [item_id for item_id, _ in links])
                         db.execute("DELETE FROM recognition_jobs WHERE sha256=?", (digest,))
                         db.execute("DELETE FROM bundle_rejections WHERE left_sha=? OR right_sha=?", (digest, digest))
                         db.execute("DELETE FROM captures WHERE sha256=?", (digest,))
@@ -1746,7 +1751,7 @@ class Service:
             return None
         item = expense(db, owner)
         if (not item.auto_created or item.sealed or item.title_locked or item.category_locked or item.reason_locked
-                or item.amount_locked or item.reason or item.manual_amount_cents is not None or item.lock_evidence
+                or item.amount_locked or item.expense_date_locked or item.reason or item.manual_amount_cents is not None or item.lock_evidence
                 or (item.expense_date is not None and item.expense_date != record.event_date)):
             return None
         if db.execute("SELECT 1 FROM attachments WHERE expense_id=? AND sha256!=?", (owner, record.sha256)).fetchone():
@@ -1756,56 +1761,153 @@ class Service:
             return None
         return owner
 
-    def attach(self, link: ExpenseAttachment, *, expected_role: Role | None = None,
-               target_role: Role | None = None, expected_role_version=None, replace_allocation=None):
-        review = self._review_lock(link.sha256) if expected_role or target_role else nullcontext()
+    @staticmethod
+    def _cleanup_empty_auto_expenses(db, candidate_ids) -> list[str]:
+        removed: list[str] = []
+        seen: set[str] = set()
+        for eid in candidate_ids:
+            if not eid or eid in seen:
+                continue
+            seen.add(eid)
+            if db.execute("SELECT 1 FROM attachments WHERE expense_id=? LIMIT 1", (eid,)).fetchone():
+                continue
+            db.execute("UPDATE captures SET auto_handled=1 WHERE expense_id=?", (eid,))
+            deleted = db.execute(
+                """DELETE FROM expenses
+                   WHERE id=? AND auto_created=1 AND NOT sealed
+                     AND NOT (title_locked OR category_locked OR reason_locked OR amount_locked OR expense_date_locked)
+                     AND reason='' AND manual_amount_cents IS NULL AND lock_evidence=''
+                     AND NOT EXISTS (SELECT 1 FROM attachments WHERE expense_id=expenses.id)""",
+                (eid,),
+            ).rowcount
+            if deleted:
+                removed.append(eid)
+        return removed
+
+    def attach(
+        self,
+        link: ExpenseAttachment,
+        *,
+        expected_role: Role | None = None,
+        target_role: Role | None = None,
+        expected_role_version=None,
+        replace_allocation=None,
+        move_from_others: bool = False,
+        expected_owner_ids: list[str] | None = None,
+    ):
+        review = self._review_lock(link.sha256) if expected_role or target_role or move_from_others else nullcontext()
         with review, self._copy_change() as db:
             bundles.editable(db, link.expense_id)
             record = source(db, link.sha256)
-            explicit_share = link.allocation_cents is not None and record.role == "payment" and target_role is None
-            if not explicit_share:
-                bundles.check_cross_owner(db, link.expense_id, link.sha256)
-            if expected_role is not None and record.role != expected_role:
-                raise StateConflict("材料角色已变更，请刷新后重新确认")
-            owner = self._singleton_draft(db, record, link.expense_id) if link.allocation_cents is None else None
-            changed_role = False
-            if target_role is not None:
-                if expected_role_version != record.role_version:
-                    raise StateConflict("材料角色已更新，请刷新后重试")
-                used = db.execute("SELECT 1 FROM attachments WHERE sha256=?", (link.sha256,)).fetchone()
-                if used and not owner:
+            other_owners = []
+            if expected_owner_ids is not None:
+                other_owners = [r[0] for r in db.execute(
+                    "SELECT expense_id FROM attachments WHERE sha256=? AND expense_id!=? ORDER BY expense_id",
+                    (link.sha256, link.expense_id),
+                )]
+                if other_owners != sorted(set(expected_owner_ids)):
                     raise StateConflict("材料归属已变更，请刷新材料列表")
-                if target_role != record.role or record.role_review_required:
+            if move_from_others:
+                if expected_owner_ids is None:
+                    raise StateConflict("跨事项移入需携带原归属事项校验")
+                if self._material_sealed(db, link.sha256):
+                    raise StateConflict("已封板事项包含此材料，请先解封后再移入")
+                if expected_role is not None and record.role != expected_role:
+                    raise StateConflict("材料角色已变更，请刷新后重新确认")
+                if expected_role_version is not None and expected_role_version != record.role_version:
+                    raise StateConflict("材料角色已更新，请刷新后重试")
+                if db.execute(
+                    "SELECT 1 FROM attachments WHERE expense_id=? AND sha256=?",
+                    (link.expense_id, link.sha256),
+                ).fetchone() and not replace_allocation:
+                    raise StateConflict("此材料已关联到当前事项")
+                for old_owner in other_owners:
+                    peers = {
+                        r[0]
+                        for r in db.execute(
+                            "SELECT sha256 FROM attachments WHERE expense_id=? AND sha256!=?",
+                            (old_owner, link.sha256),
+                        ).fetchall()
+                    }
+                    if peers:
+                        bundles.reject(db, {link.sha256}, peers, "detach")
+                    db.execute("DELETE FROM attachments WHERE expense_id=? AND sha256=?", (old_owner, link.sha256))
+                    db.execute(
+                        "UPDATE captures SET expense_id=? WHERE sha256=? AND expense_id=?",
+                        (link.expense_id, link.sha256, old_owner),
+                    )
+                if target_role is not None and (target_role != record.role or record.role_review_required):
                     self._change_role(db, link.sha256, target_role, expected_role_version)
-                    changed_role = True
-            elif expected_role and expected_role != "other" and record.role_review_required:
-                self._editable_material(db, link.sha256)
-                record = record.model_copy(update={"role_review_required": False, "manual_role": True,
-                                                   "role_version": record.role_version + 1})
-                self._save_source(db, record, reconcile=False)
-            if owner and (target_role or expected_role):
-                db.execute("UPDATE captures SET expense_id=? WHERE expense_id=?", (link.expense_id, owner))
-                db.execute("DELETE FROM expenses WHERE id=?", (owner,))
-            if replace_allocation is None:
-                replace_allocation = "allocation_cents" in link.model_fields_set
-            bundles.attach(db, link.expense_id, link.sha256, link.allocation_cents, replace=replace_allocation)
-            db.execute("DELETE FROM ignored_candidates WHERE expense_id=? AND sha256=?", (link.expense_id, link.sha256))
-            self._reconcile(db)
-            result = db.execute("SELECT allocation_cents,transaction_id FROM attachments WHERE expense_id=? AND sha256=?",
-                                (link.expense_id, link.sha256)).fetchone()
-        if changed_role and self._wake:
-            self._wake()
+                elif expected_role and expected_role != "other" and record.role_review_required:
+                    self._editable_material(db, link.sha256)
+                    record = record.model_copy(
+                        update={
+                            "role_review_required": False,
+                            "manual_role": True,
+                            "role_version": record.role_version + 1,
+                        }
+                    )
+                    self._save_source(db, record, reconcile=False)
+                bundles.prune(db)
+                if replace_allocation is None:
+                    replace_allocation = "allocation_cents" in link.model_fields_set
+                bundles.attach(db, link.expense_id, link.sha256, link.allocation_cents, replace=replace_allocation)
+                db.execute("DELETE FROM ignored_candidates WHERE expense_id=? AND sha256=?", (link.expense_id, link.sha256))
+                self._cleanup_empty_auto_expenses(db, other_owners)
+                self._reconcile(db)
+            else:
+                explicit_share = link.allocation_cents is not None and record.role == "payment" and target_role is None
+                if not explicit_share:
+                    bundles.check_cross_owner(db, link.expense_id, link.sha256)
+                if expected_role is not None and record.role != expected_role:
+                    raise StateConflict("材料角色已变更，请刷新后重新确认")
+                owner = self._singleton_draft(db, record, link.expense_id) if link.allocation_cents is None else None
+                if target_role is not None:
+                    if expected_role_version != record.role_version:
+                        raise StateConflict("材料角色已更新，请刷新后重试")
+                    used = db.execute("SELECT 1 FROM attachments WHERE sha256=?", (link.sha256,)).fetchone()
+                    if used and not owner:
+                        raise StateConflict("材料已关联到其他事项，请刷新材料列表")
+                    if target_role != record.role or record.role_review_required:
+                        self._change_role(db, link.sha256, target_role, expected_role_version)
+                elif expected_role and expected_role != "other" and record.role_review_required:
+                    self._editable_material(db, link.sha256)
+                    record = record.model_copy(
+                        update={
+                            "role_review_required": False,
+                            "manual_role": True,
+                            "role_version": record.role_version + 1,
+                        }
+                    )
+                    self._save_source(db, record, reconcile=False)
+                if owner and (expected_role or target_role is not None):
+                    db.execute("UPDATE captures SET expense_id=? WHERE sha256=? AND expense_id=?", (link.expense_id, link.sha256, owner))
+                    db.execute("DELETE FROM attachments WHERE expense_id=? AND sha256=?", (owner, link.sha256))
+                    bundles.prune(db)
+                    self._cleanup_empty_auto_expenses(db, [owner])
+                if replace_allocation is None:
+                    replace_allocation = "allocation_cents" in link.model_fields_set
+                bundles.attach(db, link.expense_id, link.sha256, link.allocation_cents, replace=replace_allocation)
+                db.execute("DELETE FROM ignored_candidates WHERE expense_id=? AND sha256=?", (link.expense_id, link.sha256))
+                self._reconcile(db)
+            result = db.execute(
+                "SELECT allocation_cents,transaction_id FROM attachments WHERE expense_id=? AND sha256=?",
+                (link.expense_id, link.sha256),
+            ).fetchone()
         return link.model_copy(update=dict(result)) if result else link
 
-    def detach(self, item_id, digest):
+    def detach(self, item_id, digest) -> list[str]:
         with self._copy_change() as db:
             bundles.editable(db, item_id)
             others = {r[0] for r in db.execute("SELECT sha256 FROM attachments WHERE expense_id=?", (item_id,))}
             bundles.reject(db, {digest}, others, "detach")
             if not db.execute("DELETE FROM attachments WHERE expense_id=? AND sha256=?", (item_id, digest)).rowcount:
                 raise MissingRecord("附件关联不存在")
+            db.execute("UPDATE captures SET expense_id=NULL, auto_handled=1 WHERE sha256=? AND expense_id=?", (digest, item_id))
             bundles.prune(db)
+            removed = self._cleanup_empty_auto_expenses(db, [item_id])
             self._recalculate_all(db)
+            return removed
 
     @staticmethod
     def _graph_with_conflicts(db, item_id=None):
@@ -2227,22 +2329,24 @@ class Service:
             if expense(db, item_id).sealed:
                 return []
             all_sources = sources(db)
-            by_hash = {s.sha256: s for s in all_sources}
-            protected = bundles.protected_owners(db, by_hash=by_hash)
             owners = defaultdict(set)
             for owner, digest in db.execute("SELECT expense_id,sha256 FROM attachments"):
                 owners[digest].add(owner)
-            titles = {r["id"]: r["title"] for r in db.execute("SELECT id, title FROM expenses")}
-            free, drafts = [], []
+            expense_rows = {r["id"]: (r["title"], bool(r["sealed"])) for r in db.execute("SELECT id, title, sealed FROM expenses")}
+            free, owned = [], []
             for record in all_sources:
-                origin = owners[record.sha256]
+                origin = sorted(owners[record.sha256])
                 if not origin:
-                    free.append({"file": record, "draft_title": None})
-                elif item_id not in origin and not origin & protected:
-                    owner = self._singleton_draft(db, record, item_id)
-                    if owner:
-                        drafts.append({"file": record, "draft_title": titles[owner]})
-            return free + drafts
+                    free.append({"file": record, "draft_title": None, "owner_ids": [], "owner_titles": []})
+                elif item_id not in origin and not any(expense_rows.get(oid, ("", True))[1] for oid in origin):
+                    otitles = [expense_rows[oid][0] for oid in origin if oid in expense_rows]
+                    owned.append({
+                        "file": record,
+                        "draft_title": "、".join(otitles) or None,
+                        "owner_ids": origin,
+                        "owner_titles": otitles,
+                    })
+            return free + owned
 
     def ignore_candidate(self, item_id, digest, ignore):
         with self.db.transaction(write=True) as db:
@@ -2874,11 +2978,12 @@ class Service:
         return db.execute("""SELECT 1 FROM attachments JOIN expenses ON expenses.id=attachments.expense_id
                           WHERE attachments.sha256=? AND expenses.sealed=1 LIMIT 1""", (digest,)).fetchone() is not None
 
-    def _text_review_open(self, db, previous):
+    def _text_review_open(self, db, previous, is_current=None):
         current = source(db, previous.sha256)
         return (not current.manually_verified and current.rotation_version == previous.rotation_version and current.role == previous.role
                 and current.role_version == previous.role_version
-                and current.manual_role == previous.manual_role and not self._material_sealed(db, previous.sha256))
+                and current.manual_role == previous.manual_role and not self._material_sealed(db, previous.sha256)
+                and (is_current is None or is_current(current)))
 
     def _save_product_name(self, db, previous, parsed):
         current = source(db, previous.sha256)
@@ -2910,12 +3015,12 @@ class Service:
                 continue
             db.execute("UPDATE expenses SET title=? WHERE id=?", (expense_draft_title(groups, reason), item_id))
 
-    def _enhance_text(self, local, previous, text, config):
+    def _enhance_text(self, local, previous, text, config, *, is_current=None):
         @contextmanager
         def authorize():
             with self._review_lock(local.sha256), self.settings.lock:
                 with self.db.transaction() as db:
-                    allowed = self._text_review_open(db, previous)
+                    allowed = self._text_review_open(db, previous, is_current)
                 if not allowed or self.settings.load().text_llm != config:
                     raise llm_vision.VisionCancelled("纯文本字段整理授权已变更")
                 yield
@@ -3102,9 +3207,21 @@ class Service:
                 ).rowcount
                 # Complete the job and retire its staging image even when progress changed during OCR.
                 current = source(db, digest) if claimed else None
-                editable = (current and current.rotation_version == src.rotation_version
-                            and current.role_version == src.role_version and not self._material_sealed(db, digest))
+                unsealed = current is not None and not self._material_sealed(db, digest)
+                editable = bool(
+                    unsealed
+                    and current.rotation_version == src.rotation_version
+                    and current.role_version == src.role_version
+                )
                 finish_capture = claimed and job["orientation_version"] is None and not job["title_only"] and not job["local_repair"] and not job["text_only"]
+                initial_capture_open = bool(
+                    unsealed
+                    and finish_capture
+                    and job["capture_id"] is not None
+                    and src.status == "unrecognized"
+                    and current.rotation_version == src.rotation_version
+                    and not current.manually_verified
+                )
                 if job["orientation_version"] is not None:
                     # Jobs queued by older releases also use the non-destructive writeback.
                     if editable and current == src and not current.manually_verified and parsed is not None:
@@ -3121,7 +3238,7 @@ class Service:
                         self._save_source(db, parsed, reconcile=False)
                 elif editable and parsed is not None and job["title_only"]:
                     self._save_product_name(db, src, parsed)
-                elif editable and parsed is not None and not current.manually_verified:
+                elif (editable or initial_capture_open) and parsed is not None and not current.manually_verified:
                     if before_text is not None and not self._text_review_open(db, src):
                         parsed = before_text
                     if notice:
@@ -3135,8 +3252,8 @@ class Service:
                         finish_capture = db.execute("""SELECT 1 FROM captures WHERE sha256=? AND group_mode='auto'
                                                        AND auto_handled=0 LIMIT 1""", (digest,)).fetchone() is not None
                     else:
-                        self._save_source(db, self._with_direction(merge_background_parse(current, parsed), latest, current),
-                                          reconcile=False)
+                        merged = merge_background_parse(current, parsed, first_capture=initial_capture_open)
+                        self._save_source(db, self._with_direction(merged, latest, current), reconcile=False)
                 reconciled = False
                 if finish_capture and not db.execute("""SELECT 1 FROM recognition_jobs WHERE sha256=? AND status='queued'
                                                      AND NOT title_only AND orientation_version IS NULL""",
@@ -3211,4 +3328,312 @@ class Service:
         if self._wake:
             self._wake()
         return {"sha256": digest, "job_id": job_id, "job_status": "queued"}
+
+    def recognize_material(self, digest: str, channel: str) -> SourceFile:
+        if channel not in ("local", "vision", "text"):
+            raise ValueError("不支持的识别通道")
+        with self._review_lock(digest), self.db.transaction() as db:
+            src = source(db, digest)
+            if self._material_sealed(db, digest):
+                raise StateConflict("已封板事项包含此材料，请先解封后再识别")
+            if src.manually_verified:
+                raise StateConflict("此材料已人工核定，如需重新识别请先修改核定内容")
+            if db.execute(
+                "SELECT 1 FROM recognition_jobs WHERE sha256=? AND status IN ('queued','running') LIMIT 1",
+                (digest,),
+            ).fetchone():
+                raise StateConflict("材料正在识别中，请稍候重试")
+            if src.format.lower() in HEIF_FORMATS:
+                raise StateConflict("HEIC/HEIF 原件需在手机快传页补传识别 PNG 后再识别")
+            src_fp = src.source_json(diagnostics=False)
+            sequence = self._recognition_sequences.get(digest, 0) + 1
+            self._recognition_sequences[digest] = sequence
+
+        def is_current(record):
+            return (self._recognition_sequences[digest] == sequence and record.import_epoch == src.import_epoch
+                    and record.last_recognition == src.last_recognition and record.source_json(diagnostics=False) == src_fp)
+
+        if channel == "vision":
+            vcfg = self.settings.load().llm
+            denial = manual_vision_denial(src, vcfg)
+            if denial:
+                raise StateConflict(denial)
+        elif channel == "text":
+            tcfg = self.settings.load().text_llm
+            if not tcfg.enabled:
+                raise StateConflict("尚未开启「纯文本字段整理」，请先在设置与关于中打开")
+            if not tcfg.base_url.strip() or not tcfg.model.strip():
+                raise StateConflict("纯文本字段整理尚未填写服务地址或模型名称，请先在设置与关于中完善")
+
+        data = self.store.verified_original(digest)
+
+        if channel == "local":
+            observed = inspect_source(
+                data,
+                src.original_name,
+                digest,
+                self.store,
+                self.ocr,
+                src.format,
+                orientation=src,
+                requested_role="detail" if src.manual_role and src.role == "detail" else None,
+            )
+            if observed.status == "encrypted":
+                raise StateConflict("PDF 文件已加密，无法本地识别")
+            if observed.status == "invalid":
+                raise StateConflict("文件格式损坏，无法本地识别")
+            if observed.ocr_error:
+                raise StateConflict(f"本地识别失败：{observed.ocr_error}")
+        elif channel == "vision":
+            @contextmanager
+            def authorize():
+                with self._review_lock(digest), self.settings.lock:
+                    with self.db.transaction() as db:
+                        current = source(db, digest)
+                        if self._material_sealed(db, digest) or current.manually_verified:
+                            raise llm_vision.VisionCancelled()
+                    latest_cfg = self.settings.load().llm
+                    if (
+                        latest_cfg != vcfg
+                        or not is_current(current)
+                        or manual_vision_denial(current, latest_cfg) is not None
+                    ):
+                        raise llm_vision.VisionCancelled()
+                    yield
+
+            send = llm_vision.guarded_transport(self.llm_transport, authorize, vcfg)
+            try:
+                observed = recognize_vision_observation(src, data, None, vcfg, send, self.upright_png)
+            except llm_vision.VisionCancelled:
+                raise StateConflict("材料状态或模型设置已变更，请重试") from None
+            except llm_vision.VisionError as exc:
+                if exc.code == "model_endpoint_virtual_ip":
+                    raise VirtualEndpointError() from None
+                raise StateConflict(str(exc)) from None
+            except ValueError as exc:
+                raise StateConflict(str(exc)) from None
+
+        else:
+            try:
+                text = extract_source_text(data, src, self.store, self.ocr)
+            except ValueError as exc:
+                raise StateConflict(str(exc)) from None
+            if not text:
+                raise StateConflict("当前材料无可整理的本地文本，请先点本地识别或使用大模型识图")
+            # The selected display role guides field selection. Only the original text can prove a payment.
+            local_read = parse_screenshot(text)
+            facts = [f for f in src.extracted_facts if f.get("field") == "payment_exception"]
+            facts.extend(f for f in local_read.extracted_facts if f.get("field") == "payment_exception" and f not in facts)
+            if not local_read.payment_exceptions:
+                facts.extend(f for f in local_read.extracted_facts if f.get("field") == "role")
+            probe = SourceFile(
+                sha256=digest, original_name=src.original_name, format=src.format, role=src.role,
+                role_source=src.role_source, manual_role=src.manual_role, extracted_facts=facts,
+            )
+            observed, notice = self._enhance_text(probe, src, text, tcfg, is_current=is_current)
+            if notice:
+                if observed.text_llm_notice_code == "model_endpoint_virtual_ip":
+                    raise VirtualEndpointError()
+                raise StateConflict(notice)
+
+        with self._review_lock(digest), self._copy_change() as db:
+            current = self._editable_material(db, digest)
+            if current.manually_verified:
+                raise StateConflict("此材料已人工核定")
+            if not is_current(current):
+                raise StateConflict("材料内容或识别结果已更新，请重试")
+            fb = build_manual_feedback(channel, current, src_fp, observed, _utc_now(timespec="microseconds"))
+            self._save_source(db, current.model_copy(update={"last_recognition": fb}), reconcile=False)
+            return source(db, digest)
+
+    def resolve_recognition_proposal(
+        self,
+        digest: str,
+        decision: str,
+        *,
+        proposal_id: str,
+        expected_updated_at: str | None = None,
+    ) -> SourceFile:
+        if decision not in ("adopt", "dismiss"):
+            raise ValueError("不支持的识别确认操作")
+        with self._review_lock(digest), self._copy_change() as db:
+            current = self._editable_material(db, digest)
+            if current.manually_verified:
+                raise StateConflict("此材料已人工核定")
+            rec = current.last_recognition
+            if rec is not None and expected_updated_at is not None and rec.updated_at != expected_updated_at:
+                raise StateConflict("识别结果已更新，请刷新后重新确认")
+            if rec is None:
+                if decision == "dismiss" and not proposal_id:
+                    return current
+                raise StateConflict("当前没有待确认的识别结果")
+            if rec.proposal is None:
+                if decision == "dismiss" and not proposal_id:
+                    if not expected_updated_at:
+                        raise StateConflict("识别结果已更新，请刷新后重新确认")
+                    self._save_source(db, current.model_copy(update={"last_recognition": None}), reconcile=False)
+                    return source(db, digest)
+                raise StateConflict("当前没有待确认的识别结果")
+            prop = rec.proposal
+            if prop.id != proposal_id:
+                raise StateConflict("识别结果已更新，请刷新后重新确认")
+            if decision == "dismiss":
+                self._save_source(db, current.model_copy(update={"last_recognition": None}), reconcile=False)
+                return source(db, digest)
+
+            cur_sha = content_hash(current.source_json(diagnostics=False).encode())
+            if cur_sha != prop.source_sha:
+                raise StateConflict("材料内容已更新，请重新运行识别后再采用")
+
+            confirm_role = any(d.field == "role" for d in prop.diffs)
+            role_changed = prop.role != current.role
+            exceptions = [f for f in prop.extracted_facts if f.get("field") == "payment_exception"]
+            has_blockers = bool(PAYMENT_BLOCKERS.intersection(current.payment_exceptions)) or any(
+                f.get("value") in PAYMENT_BLOCKERS for f in exceptions)
+            verified_paid = verified_recognition_paid(prop.channel, current, prop.role, confirm_role, prop)
+            updates: dict[str, Any] = {
+                "role": prop.role,
+                "local_repair_version": 0 if role_changed else current.local_repair_version,
+                "amount_cents": prop.amount_cents,
+                "paid_amount_cents": None if has_blockers else prop.paid_amount_cents,
+                "event_date": prop.event_date,
+                "invoice": prop.invoice if prop.role == "invoice" else None,
+                "item_title": prop.item_title,
+                "merchant": prop.merchant,
+                "order_no": prop.order_no,
+                "payment_no": prop.payment_no,
+                "vision_candidate": None,
+                "ocr_error": None,
+                "llm_error": None,
+                "llm_error_code": None,
+                "text_llm_notice": None,
+                "text_llm_notice_code": None,
+                "last_recognition": None,
+            }
+            if confirm_role:
+                updates.update(manual_role=True, role_review_required=current.role_review_required and prop.role == "other",
+                               role_source=None)
+            if any(d.field == "remarks" for d in prop.diffs):
+                updates["remarks"] = prop.remarks
+            if prop.role == "payment" and verified_paid is None and prop.paid_amount_cents != current.valid_paid_amount:
+                updates["paid_amount_cents"] = None
+
+            replaced = {name for name in ("order_no", "payment_no", "invoice", "item_title", "merchant",
+                                          "remarks", "amount_cents", "paid_amount_cents", "event_date")
+                        if name in updates and updates[name] != getattr(current, name)}
+            if replaced & {"order_no", "payment_no", "remarks"}:
+                replaced.add("legacy_identifier")
+            if replaced & {"order_no", "remarks"}:
+                replaced.update(("order_no", "invoice_order_refs", "multiple_order_numbers"))
+            if "invoice" in replaced:
+                replaced.update(("invoice_no", "invoice_amount_cents", "invoice_issue_date"))
+            if verified_paid is not None:
+                replaced.update(("role", "paid_amount_cents"))
+                if prop.channel == "local":
+                    replaced.add("payment_exception")
+            details = recognition_details(prop.extracted_facts)
+            replaced.update(details)
+            facts = [f for f in current.extracted_facts if f.get("field") not in replaced]
+            facts.extend(f for f in prop.extracted_facts if f.get("field") in replaced
+                         and not (f.get("field") == "paid_amount_cents" and updates["paid_amount_cents"] is None))
+            facts.extend(f for f in exceptions if f not in facts)
+            if role_changed and not any(f.get("field") == "role" for f in facts):
+                facts.append(dict(field="role", value=current.role, source="initial"))
+            for name in ("amount_cents", "event_date"):
+                value = updates[name]
+                if name in replaced and value is not None and not any(f.get("field") == name for f in facts):
+                    facts.append(dict(field=name, value=value.isoformat() if name == "event_date" else value, source=prop.channel))
+            updates["extracted_facts"] = facts
+            if (
+                prop.amount_cents is not None
+                or prop.event_date is not None
+                or details.get("statement_row")
+                or details.get("trip_row")
+                or prop.invoice is not None
+                or prop.item_title
+                or prop.merchant
+                or prop.order_no
+                or prop.payment_no
+                or current.status == "parsed"
+            ):
+                updates["status"] = "parsed"
+            adopted = current.model_copy(update=updates)
+            self._save_source(db, adopted)
+            if prop.role != "itinerary":
+                db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (digest,))
+            return source(db, digest)
+
+    def resolve_vision_candidate(
+        self,
+        digest: str,
+        decision: str,
+        *,
+        expected_role: Role,
+        expected_amount_cents: int | None = None,
+        expected_event_date: date | None = None,
+        expected_invoice: InvoiceRecord | None = None,
+    ) -> SourceFile:
+        if decision not in ("adopt", "dismiss"):
+            raise ValueError("不支持的模型建议操作")
+        with self._review_lock(digest), self._copy_change() as db:
+            current = self._editable_material(db, digest)
+            if current.manually_verified:
+                raise StateConflict("此材料已人工核定")
+            cand: VisionCandidate | None = current.vision_candidate
+            if cand is None:
+                raise StateConflict("当前没有待确认的大模型识图建议")
+            if (
+                cand.role != expected_role
+                or cand.amount_cents != expected_amount_cents
+                or cand.event_date != expected_event_date
+                or cand.invoice != expected_invoice
+            ):
+                raise StateConflict("模型建议已更新，请刷新后重新确认")
+            if decision == "dismiss":
+                updated = current.model_copy(
+                    update={"vision_candidate": None, "llm_error": None, "llm_error_code": None}
+                )
+                # Dismissing a candidate changes the fingerprint of an otherwise still applicable proposal.
+                rec = current.last_recognition
+                if rec and rec.proposal and rec.proposal.source_sha == content_hash(current.source_json(diagnostics=False).encode()):
+                    prop = rec.proposal.model_copy(update={"source_sha": content_hash(updated.source_json(diagnostics=False).encode())})
+                    updated = updated.model_copy(update={"last_recognition": rec.model_copy(update={"proposal": prop})})
+                self._save_source(db, updated)
+                return source(db, digest)
+
+            facts = list(current.extracted_facts)
+            if not any(f.get("field") == "role" for f in facts):
+                facts.append(dict(field="role", value=current.role, source="initial"))
+            if cand.amount_cents is not None and cand.amount_cents != current.amount_cents:
+                facts.append(dict(field="amount_cents", value=cand.amount_cents, source="vision"))
+            if cand.event_date is not None and cand.event_date != current.event_date:
+                facts.append(dict(field="event_date", value=cand.event_date.isoformat(), source="vision"))
+            updates: dict[str, Any] = {
+                "role": cand.role,
+                "manual_role": True,
+                "role_review_required": False,
+                "role_source": "llm",
+                "vision_candidate": None,
+                "llm_error": None,
+                "llm_error_code": None,
+                "extracted_facts": facts,
+                "amount_cents": cand.amount_cents if cand.amount_cents is not None else current.amount_cents,
+                "event_date": cand.event_date or current.event_date,
+                "invoice": cand.invoice if cand.role == "invoice" else None,
+            }
+            if cand.role != current.role:
+                updates["local_repair_version"] = 0
+                updates["role_version"] = current.role_version + 1
+            if current.paid_amount_cents is not None and (
+                cand.role != "payment"
+                or (cand.amount_cents is not None and cand.amount_cents != current.paid_amount_cents)
+            ):
+                updates["paid_amount_cents"] = None
+            if cand.amount_cents is not None or cand.invoice is not None or current.status == "parsed":
+                updates["status"] = "parsed"
+            adopted = current.model_copy(update={**updates, "last_recognition": None})
+            self._save_source(db, adopted)
+            if cand.role != "itinerary":
+                db.execute("UPDATE attachments SET copy_hash=NULL, copy_mode=NULL WHERE sha256=?", (digest,))
+            return source(db, digest)
 

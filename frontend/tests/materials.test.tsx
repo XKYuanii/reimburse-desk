@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ImportPanel, InvoiceReview, Library, ProductNameAction, uploadClipboardFiles, type useImport } from '../src/materials'
+import { ImportPanel, InvoiceReview, Library, needsProductName, ProductNameAction, uploadClipboardFiles, type useImport } from '../src/materials'
 import { Board, byProgress, readyForSubmission, Summary } from '../src/Board'
 import { MaterialPicker, pickerRows } from '../src/components/MaterialPicker'
 import { AmountReview } from '../src/ExpenseForm'
@@ -105,19 +105,67 @@ test('batch cards precede receipts and include historical members only once', ()
   assert.match(renderToStaticMarkup(<ImportPanel files={[f]} batch={onlyLibrary} refresh={async()=>{}}/>),/仅入材料库/)
 })
 
-test('only eligible legacy materials offer title-only recognition', () => {
-  const material = {sha256: 'old', original_name: 'scan.pdf', format: 'pdf', role: 'detail', status: 'parsed'} as SourceFile
-  const showsAction = (title: string | null, overrides: Partial<SourceFile> = {}, sealed = false) => {
-    const items = sealed ? [{sealed: true, attachments: [{sha256: material.sha256}]} as Expense] : []
-    const html = renderToStaticMarkup(<Library titleJobs={idleTitles} files={[{...material, item_title: title, ...overrides}]}
-      items={items} refresh={async () => {}} onDeleted={() => {}} />)
-    return html.includes('补识别商品名')
+test('product-name eligibility follows title, status and verification', () => {
+  const base = {sha256: 'old', original_name: 'scan.pdf', format: 'pdf', role: 'detail', status: 'parsed'} as SourceFile
+  for (const title of [null, '  ', '资料夹（加厚', '投影幕…', '办公用品...']) {
+    assert.equal(needsProductName({...base, item_title: title}), true)
   }
-  for (const title of [null, '  ', '资料夹（加厚', '投影幕…', '办公用品...']) assert.equal(showsAction(title), true)
-  for (const title of ['资料夹（加厚）', '六角扳手']) assert.equal(showsAction(title), false)
-  assert.equal(showsAction(null, {status: 'unrecognized'}), false)
-  assert.equal(showsAction(null, {manually_verified: true}), false)
-  assert.equal(showsAction(null, {}, true), true)
+  for (const title of ['资料夹（加厚）', '六角扳手']) {
+    assert.equal(needsProductName({...base, item_title: title}), false)
+  }
+  assert.equal(needsProductName({...base, item_title: null, status: 'unrecognized'}), false)
+  assert.equal(needsProductName({...base, item_title: null, manually_verified: true}), false)
+})
+
+function renderLibraryRow(overrides: Partial<SourceFile>, sealed = false) {
+  const file = {sha256: 'scan', original_name: 'scan.pdf', format: 'pdf', role: 'detail', status: 'parsed', ...overrides} as SourceFile
+  const items = sealed ? [{id: 's1', sealed: true, progress: 'submitted', title: '封板事项', attachments: [{sha256: file.sha256}]} as Expense] : []
+  return renderToStaticMarkup(<Library titleJobs={idleTitles} files={[file]} items={items} refresh={async () => {}} onDeleted={() => {}} />)
+}
+
+test('library rows expose one collapsed recognition menu and protect sealed and verified files', () => {
+  for (const [sealed, verified] of [[false, false], [true, false], [false, true]]) {
+    const html = renderLibraryRow({manually_verified: verified}, sealed)
+    const button = html.match(/<button[^>]*class="recognition-menu-btn"[^>]*>识别<span[^>]*>▾<\/span><\/button>/g)
+    assert.equal(button?.length, 1)
+    assert.match(button![0], /aria-haspopup="menu" aria-expanded="false"/)
+    assert.equal(button![0].includes('disabled=""'), sealed || verified)
+    assert.doesNotMatch(html, /role="menuitem"|补识别商品名/)
+  }
+})
+
+test('the row-wide strip presents proposals, neutral feedback and legacy candidates once', () => {
+  const common = {channel: 'local', updated_at: '2026-12-06T00:00:00Z'} as const
+  const diagnostic = {ocr_error: '未能读取文字'}
+  assert.match(renderLibraryRow(diagnostic), /recognition-notes/)
+  const proposal = {id:'p1', source_sha:'source', channel:'local', role:'detail', amount_cents:1600,
+    paid_amount_cents:null, invalidate_paid:false, event_date:null, invoice:null, item_title:null,
+    merchant:null, order_no:null, payment_no:null,
+    diffs:[{field:'amount_cents', label:'金额', before:'¥12.35', after:'¥16.00'}]} as const
+  const pending = {...common, outcome:'pending' as const, summary:'检出 1 项字段变更，请确认是否采用',
+    proposal:{...proposal, diffs:[...proposal.diffs]}}
+  const historical = {role:'detail' as const, amount_cents:1640, event_date:'2026-11-25', invoice:null, conflicts:['role']}
+  for (const [file, heading, before, after] of [
+    [{...diagnostic, vision_candidate:historical, last_recognition:pending}, '本地识别 · 待确认变更', '¥12.35', '¥16.00'],
+    [{...diagnostic, role:'payment', vision_candidate:historical}, '大模型识图 · 待确认建议', '支付记录', '订单详情'],
+  ] as const) {
+    for (const sealed of [false, true]) {
+      const html = renderLibraryRow(file, sealed)
+      assert.equal(html.match(/class="recognition-strip candidate"/g)?.length, 1)
+      assert.ok(html.includes(heading) && html.includes('class="diff-chip"'))
+      assert.ok(html.includes('<s>' + before + '</s>') && html.includes('<b>' + after + '</b>'))
+      assert.equal(html.includes('>采用结果</button>'), !sealed)
+      assert.equal(html.includes('>保留原值</button>'), !sealed)
+      assert.doesNotMatch(html, /recognition-notes/)
+    }
+  }
+
+  for (const [outcome, summary] of [['empty', '未检出金额、日期或单号字段'], ['unchanged', '识别结果与当前记录一致']] as const) {
+    const html = renderLibraryRow({...diagnostic, vision_candidate:historical, last_recognition:{...common, outcome, summary}})
+    assert.equal(html.match(/class="recognition-strip neutral"/g)?.length, 1)
+    assert.ok(html.includes(summary) && html.includes('aria-label="关闭识别结果"'))
+    assert.doesNotMatch(html, /diff-chip|保留原值|采用结果|recognition-notes/)
+  }
 })
 
 test('legacy HEIC and HEIF links open the PNG upload for the matching original', t => {
@@ -348,13 +396,15 @@ test('empty slots open a role-specific picker and pending export has no numeric 
   assert.match(html, /事项详情<\/button>/)
   const dialog = renderToStaticMarkup(<MaterialPicker initialRole="detail" itemId="a" close={() => {}} refresh={refresh} />)
   assert.match(dialog, /value="detail" selected=""/)
-  const options = ['detail','detail','other','detail'].map((role,i) => ({
-    file:{role, original_name:'样本' + i, role_review_required:i === 3} as SourceFile,
+  const options = ['detail','detail','other','invoice'].map((role,i) => ({
+    file:{sha256: String(i), role, original_name:'样本' + i, role_review_required:i === 2} as SourceFile,
     draft_title:i === 1 ? '合成草稿' : null,
+    owner_ids:i === 1 ? ['draft-1'] : [],
+    owner_titles:i === 1 ? ['合成草稿'] : [],
   }))
-  assert.deepEqual(pickerRows(options, 'detail', false, ''), options.slice(0,2))
-  assert.deepEqual(pickerRows(options, 'detail', false, '草稿'), [options[1]])
-  assert.deepEqual(pickerRows(options, 'detail', true, ''), options.slice(2))
+  assert.deepEqual(pickerRows(options, 'detail', ''), [options[0], options[2], options[3], options[1]])
+  assert.deepEqual(pickerRows(options, 'detail', '草稿'), [options[1]])
+  assert.deepEqual(pickerRows(options, 'invoice', ''), [options[3], options[2], options[0], options[1]])
   const payments = [3000,3000,990].map((c,i) => ({id:String(i), title:'测试支付', paid_cents:c,
     original_paid_cents:c, invoice_cents:null} as Transaction))
   const review = renderToStaticMarkup(<AmountReview item={{...item, transactions:payments, invoice_total_cents:7000,

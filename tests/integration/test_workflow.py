@@ -9,7 +9,7 @@ from pypdf import PdfReader
 
 from backend.core.matcher import content_hash
 from test_capture_api import REMOTE, capture, pair, wait_done
-from test_v21b_bundling import upload
+from test_v21b_bundling import change, upload
 
 
 @pytest.mark.parametrize("order", [(0, 1, 2), (2, 0, 1), (1, 2, 0)])
@@ -53,6 +53,47 @@ def test_manual_attach_adopts_only_unprotected_draft(api):
     assert api.request("PATCH", locked, body={"reason": "人工事由"}).status == 200
     assert api.request("PUT", target + "/attachments/" + digest, body={"expected_role": "detail"}).status == 200
     assert api.request("GET", locked).json()["reason"] == "人工事由"
+
+
+@pytest.mark.parametrize("row_field", ["statement_row", "trip_row"])
+def test_manual_recognition_adopts_changed_rows(api, monkeypatch, row_field):
+    from backend.core.models import ParseResult
+    from backend.infra import service
+
+    path = "/files/" + api.add("rows.png", b"pending table")
+    rows = [dict(field=row_field, value=dict(date="2026-11-25", amount_cents=cents)) for cents in (800, 800)]
+    if row_field == "trip_row":
+        for number, row in enumerate(rows, 1):
+            row.update(page=1, row=number)
+        rows.append(dict(field="trip_rows_verified", value=False))
+    monkeypatch.setattr(service, "inspect_source", lambda *a, **kw: ParseResult(extracted_facts=rows))
+
+    def recognize():
+        return change(api, path + "/recognize", {"channel": "local"})
+
+    def adopt(proposal):
+        return change(api, path + "/recognition-proposal", {"decision": "adopt", "proposal_id": proposal["id"]})
+
+    initial = recognize()
+    assert initial["status"] == "unrecognized"
+    proposal = initial["last_recognition"]["proposal"]
+    assert {d["field"] for d in proposal["diffs"]} == {r["field"] for r in rows}
+    saved = adopt(proposal)
+    assert saved["status"] == "parsed" and saved["extracted_facts"] == rows
+
+    rows[1]["value"]["amount_cents"] = 850
+    reread = recognize()
+    assert reread["extracted_facts"][1]["value"]["amount_cents"] == 800
+    proposal = reread["last_recognition"]["proposal"]
+    diff, = proposal["diffs"]
+    assert diff["field"] == row_field and "¥8.00" in diff["before"] and "¥8.50" in diff["after"]
+    assert adopt(proposal)["extracted_facts"] == rows
+    if row_field == "trip_row":
+        rows[-1]["value"] = True
+        proposal = recognize()["last_recognition"]["proposal"]
+        assert [d["field"] for d in proposal["diffs"]] == ["trip_rows_verified"]
+        assert adopt(proposal)["extracted_facts"] == rows
+    assert recognize()["last_recognition"]["outcome"] == "unchanged"
 
 
 def test_sync_state_tracks_mobile_arrival_running_and_completion(server):

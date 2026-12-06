@@ -196,19 +196,19 @@ main { max-width: 1520px; margin: auto; padding: 30px clamp(22px, 3.2vw, 54px) 4
 .library-selection small { color: var(--status-warn-fg); }
 .library-row {
   display: grid;
-  grid-template-columns: var(--control-height) minmax(0, 1fr) 112px 40%;
+  grid-template-columns: var(--control-height) minmax(0, 1fr) 104px auto;
   gap: 10px 14px;
 }
 .library-row .file-meta { text-align: right; }
-.library-row > .actions { min-width: 0; justify-content: flex-start; }
-@container material-library (max-width: 800px) {
-  .library-row { grid-template-columns: var(--control-height) minmax(0, 1fr) 112px; }
-  .library-row > .actions { grid-column: 2 / -1; }
+.library-row > .actions { min-width: 0; justify-content: flex-end; align-items: center; gap: 8px 10px; }
+@container material-library (max-width: 820px) {
+  .library-row { grid-template-columns: var(--control-height) minmax(0, 1fr) 104px; }
+  .library-row > .actions { grid-column: 2 / -1; justify-content: flex-start; }
 }
 @container material-library (max-width: 480px) {
   .library-selection .check-row { grid-template-columns: 44px auto; }
   .library-row { grid-template-columns: 44px minmax(0, 1fr) minmax(84px, 26%); }
-  .library-row > .actions { grid-column: 1 / -1; }
+  .library-row > .actions, .library-row > .recognition-strip { grid-column: 1 / -1; margin-left: 0; }
   .library-row .actions :is(button,select,a), .library-row > .check-row { min-width: 44px; min-height: 44px; }
   .library-row .actions a { display: inline-flex; align-items: center; }
 }
@@ -650,3 +650,123 @@ body:has(dialog[open]) { overflow: hidden; }
 .linked-progress { font-size:12px;color:var(--ink-secondary); }
 .linked-progress summary { cursor:pointer; }
 .board-list .table-foot { flex-wrap:wrap;gap:6px 12px; }
+.action-divider { width: 1px; height: 14px; background: var(--line); margin: 0 2px; flex: none; }
+.recognition-menu-wrap { position: relative; display: inline-flex; }
+.recognition-menu-btn {
+  height: var(--control-height, 31px);
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.recognition-menu-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink); }
+.recognition-menu-btn.open { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
+.recognition-menu-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.recognition-menu-btn .caret { font-size: 11px; opacity: 0.78; }
+.recognition-menu-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  width: 204px;
+  z-index: 40;
+  background: var(--surface-card, #fff);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: 0 12px 28px rgba(20, 40, 32, 0.16);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.recognition-menu-popover.flip-up { top: auto; bottom: calc(100% + 5px); }
+.recognition-menu-item {
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.recognition-menu-item:hover, .recognition-menu-item:focus-visible { background: var(--surface-subtle); outline: none; }
+.recognition-menu-item b { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.recognition-menu-item span { font-size: 11px; color: var(--muted); white-space: normal; line-height: 1.35; }
+
+.recognition-strip {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+.library-row > .recognition-strip { grid-column: 2 / -1; margin-left: 46px; }
+.detail-attachment-row > .recognition-strip { flex: 1 1 100%; }
+.recognition-strip.running { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); color: var(--accent-ink); }
+.recognition-strip.candidate { background: var(--status-warn-bg); border-color: color-mix(in srgb, var(--status-warn-fg) 32%, var(--line)); }
+.recognition-strip.error { background: var(--status-danger-bg); border-color: color-mix(in srgb, var(--status-danger-fg) 32%, var(--line)); color: var(--status-danger-fg); }
+.recognition-strip .strip-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.recognition-strip .strip-summary { color: var(--ink-secondary); }
+.recognition-strip .strip-pill {
+  font-size: 11px;
+  font-weight: 650;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent-ink);
+  flex: none;
+}
+.recognition-strip.candidate .strip-pill {
+  background: color-mix(in srgb, var(--status-warn-fg) 14%, transparent);
+  color: var(--status-warn-fg);
+}
+.recognition-strip .diff-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: color-mix(in srgb, var(--surface-card) 82%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-warn-fg) 22%, var(--line));
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--ink);
+}
+.recognition-strip .diff-chip s { color: var(--muted); text-decoration: none; }
+.recognition-strip .diff-chip .arrow { color: var(--status-warn-fg); font-weight: 700; }
+.recognition-strip .diff-chip b { color: var(--accent-ink); font-weight: 650; }
+.recognition-strip .strip-actions { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.recognition-strip .btn.sm { min-height: 27px; height: 27px; padding: 0 10px; font-size: 12px; border-radius: 6px; }
+.recognition-strip .strip-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.recognition-strip.error .strip-close { color: var(--status-danger-fg); }
+.recognition-strip .strip-close:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); }
+.recognition-strip .strip-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.review-role-item { display: flex; flex-direction: column; gap: 6px; }
+.review-role-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }

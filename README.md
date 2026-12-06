@@ -46,15 +46,15 @@
 
 | 分发包 | 体积 | 说明 |
 | --- | ---: | --- |
-| `reimburse-desk-1.0.0-win-x64-setup.exe` | 约 29.2 MB | 当前用户安装向导，自动创建开始菜单与桌面快捷方式，支持从 Windows 设置标准卸载 |
-| `reimburse-desk-1.0.0-win-x64-portable.zip` | 约 29.5 MB | 免安装便携版，完整解压至任意可写 NTFS 目录后运行 `报销台.exe`，数据默认保存在同级 `data/` 目录 |
+| `reimburse-desk-1.1.0-win-x64-setup.exe` | 约 27.7 MB | 当前用户安装向导，自动创建开始菜单与桌面快捷方式，支持从 Windows 设置标准卸载 |
+| `reimburse-desk-1.1.0-win-x64-portable.zip` | 约 28.3 MB | 免安装便携版，完整解压至任意可写 NTFS 目录后运行 `报销台.exe`，数据默认保存在同级 `data/` 目录 |
 
 > 当程序目录不可写时，数据目录自动回退至 `%LOCALAPPDATA%\报销台\data`；也可通过环境变量 `REIMBURSE_DATA` 指定独立账本路径。
 
 安装或解压前，可在下载目录打开 PowerShell 校验文件完整性：
 
 ```powershell
-$file = 'reimburse-desk-1.0.0-win-x64-setup.exe'
+$file = 'reimburse-desk-1.1.0-win-x64-setup.exe'
 $lines = Get-Content -LiteralPath SHA256SUMS.txt -Encoding utf8
 $entry = @($lines | Where-Object { $_ -match ('^[0-9a-fA-F]{64}  ' + [regex]::Escape($file) + '$') })
 if ($entry.Count -ne 1) { throw '校验清单缺少该文件或存在重复记录' }
@@ -163,15 +163,15 @@ Download the Windows 11 x64 installer or portable archive along with `SHA256SUMS
 
 | Package | Size | Description |
 | --- | ---: | --- |
-| `reimburse-desk-1.0.0-win-x64-setup.exe` | ~29.2 MB | Per-user NSIS installer with Start Menu / Desktop shortcuts and standard Windows uninstall support |
-| `reimburse-desk-1.0.0-win-x64-portable.zip` | ~29.5 MB | Portable archive; extract to any writable NTFS folder and launch `报销台.exe` (stores workspace data in `./data` by default) |
+| `reimburse-desk-1.1.0-win-x64-setup.exe` | ~27.7 MB | Per-user NSIS installer with Start Menu / Desktop shortcuts and standard Windows uninstall support |
+| `reimburse-desk-1.1.0-win-x64-portable.zip` | ~28.3 MB | Portable archive; extract to any writable NTFS folder and launch `报销台.exe` (stores workspace data in `./data` by default) |
 
 > If the application directory is read-only, workspace data falls back to `%LOCALAPPDATA%\报销台\data`. Set `REIMBURSE_DATA` to use a custom workspace path.
 
 Verify the SHA-256 checksum in PowerShell before installing or extracting:
 
 ```powershell
-$file = 'reimburse-desk-1.0.0-win-x64-portable.zip'
+$file = 'reimburse-desk-1.1.0-win-x64-portable.zip'
 $lines = Get-Content -LiteralPath SHA256SUMS.txt -Encoding utf8
 $entry = @($lines | Where-Object { $_ -match ('^[0-9a-fA-F]{64}  ' + [regex]::Escape($file) + '$') })
 if ($entry.Count -ne 1) { throw 'Missing or duplicate checksum entry' }
