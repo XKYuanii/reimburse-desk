@@ -10,7 +10,6 @@ import math
 import os
 import re
 import secrets
-import socket
 import sqlite3
 import struct
 import subprocess
@@ -62,7 +61,7 @@ from backend.core.models import (
 )
 
 from backend.core.bundler import denied, draft_title, expense_draft_title, lock_evidence, order_numbers, reconcile_expense, duplicate_payment_warnings
-from . import bundles
+from . import bundles, lan
 from .bundle_assist import Candidates, fingerprint
 from .bundles import StateConflict
 from .backup import active_workspace
@@ -2686,25 +2685,8 @@ class Service:
                 ).fetchone()
         return self._device_from_row(row)
 
-    @staticmethod
-    def lan_addresses() -> list[str]:
-        found: list[str] = []
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.connect(("10.255.255.255", 1))
-                ip = sock.getsockname()[0]
-                if ip and not ip.startswith("127."):
-                    found.append(ip)
-        except OSError:
-            pass
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                ip = info[4][0]
-                if ip and not ip.startswith("127.") and ip not in found:
-                    found.append(ip)
-        except OSError:
-            pass
-        return found
+    lan_addresses = staticmethod(lan.lan_addresses)
+    primary_lan_ipv4 = staticmethod(lan.primary_lan_ipv4)
 
     def _capture_receipt(self, db, row, *, file_reused: bool = False, jobs_by_sha: dict | None = None) -> CaptureReceipt:
         if jobs_by_sha is not None:

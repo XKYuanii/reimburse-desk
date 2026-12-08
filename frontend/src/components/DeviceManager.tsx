@@ -4,10 +4,19 @@ import { currentSessionGuard, get, mutate, errorText, localDateTime, type Device
 import { getDesktopRuntimeInfo } from '../desktop/bridge'
 import { copyText, Icon, Modal } from '../ui'
 
+function serviceOrigin(root: string) {
+  try {
+    const url = new URL(root.trim())
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+        url.pathname === '/' && !url.search && !url.hash) return url.origin
+  } catch { /* An address being edited may be incomplete. */ }
+  return ''
+}
+
 export function DeviceManager({ notify }: { notify: Notify }) {
   const [port, setPort] = useState<string | null>(null)
-  const [devices, setDevices] = useState<DeviceRecord[] | null>(null)
-  const [lanIps, setLanIps] = useState<string[]>([])
+  const [deviceList, setDeviceList] = useState<DeviceListResponse | null>(null)
+  const devices = deviceList?.devices
   const [deviceName, setDeviceName] = useState('我的 iPhone')
   const [minted, setMinted] = useState<{ device: DeviceRecord; token: string } | null>(null)
   const [deviceError, setDeviceError] = useState('')
@@ -24,25 +33,31 @@ export function DeviceManager({ notify }: { notify: Notify }) {
     const timer = window.setTimeout(() => setShortCode(null), shortCode.expires * 1000 - Date.now())
     return () => window.clearTimeout(timer)
   }, [shortCode])
-  const loadDevices = useCallback(async () => {
+  const loadDevices = useCallback(async (signal?: AbortSignal) => {
     const current = currentSessionGuard()
     try {
-      const [res, runtime] = await Promise.all([get<DeviceListResponse>('/devices'), getDesktopRuntimeInfo()])
-      if (!current()) return
+      const [res, runtime] = await Promise.all([get<DeviceListResponse>('/devices', signal), getDesktopRuntimeInfo()])
+      if (!current() || signal?.aborted) return
       setPort(new URL(runtime.backend_url).port)
-      setDevices(res.devices)
-      setLanIps(res.lan_ips)
-      setDeviceError('')
+      setDeviceList(res)
+      if (!signal) setDeviceError('')
     } catch (e) {
-      if (!current() || (e instanceof DOMException && e.name === 'AbortError')) return
+      if (signal || !current() || (e instanceof DOMException && e.name === 'AbortError')) return
       setDeviceError('无法读取配对设备，请重新加载')
-      setDevices(null)
+      setDeviceList(null)
     }
   }, [])
 
   useEffect(() => {
     void loadDevices()
   }, [loadDevices])
+
+  useEffect(() => {
+    if (!deviceList) return
+    const controller = new AbortController()
+    const timer = window.setInterval(() => void loadDevices(controller.signal), 15000)
+    return () => { window.clearInterval(timer); controller.abort() }
+  }, [deviceList, loadDevices])
 
   async function createDevice(event: FormEvent) {
     event.preventDefault()
@@ -106,14 +121,14 @@ export function DeviceManager({ notify }: { notify: Notify }) {
   }
 
   const revokedCount = devices?.filter(d => d.revoked_at).length ?? 0
-  const baseLanUrl = lanIps[0] && port !== null ? 'http://' + lanIps[0] + (port ? ':' + port : '') : ''
-  function dailyAddress() {
-    const base = new URL((customBase ?? baseLanUrl).trim())
-    if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
-      throw new Error('请填写完整的 HTTP 或 HTTPS 服务根地址')
-    }
-    return base.origin + '/capture'
-  }
+  const lanIp = deviceList?.lan_ips[0]
+  const host = deviceList?.mdns_active && deviceList.mdns_host
+  const portSuffix = port ? ':' + port : ''
+  const directBase = lanIp && port !== null ? 'http://' + lanIp + portSuffix : ''
+  const defaultBase = host && port !== null ? 'http://' + host + portSuffix : directBase
+  const origin = serviceOrigin(customBase ?? defaultBase)
+  const directPairing = customBase === null && !!directBase
+  const pairLabel = directPairing ? '复制直连 IP 配对链接' : customBase !== null ? '复制自定义地址配对链接' : '复制配对链接'
   async function generateShortCode(id: string) {
     const current = currentSessionGuard()
     setIssuing(true)
@@ -132,10 +147,11 @@ export function DeviceManager({ notify }: { notify: Notify }) {
     const current = currentSessionGuard()
     setPairLink(null)
     try {
-      const base = dailyAddress()
+      const base = directPairing ? directBase : origin
+      if (!base) throw new Error('请填写完整的 HTTP 或 HTTPS 服务根地址')
       const result = await (await mutate('/devices/' + encodeURIComponent(id) + '/pairing-code', 'POST')).json()
       if (!current()) return
-      const link = base + '?code=' + encodeURIComponent(result.code)
+      const link = base + '/capture?code=' + encodeURIComponent(result.code)
       const copied = await copyText(link)
       if (!current()) return
       if (copied) notify('已复制配对链接，5 分钟内可兑换一次')
@@ -162,19 +178,27 @@ export function DeviceManager({ notify }: { notify: Notify }) {
     </p>
     <div className="pairing-section">
       <h3>手机日常访问地址</h3>
-      <p className="hint">配对后可收藏此地址或添加到手机主屏幕。电脑 IP 或端口变化时，请使用新地址。</p>
+      <p className="hint">{customBase !== null ? '访问地址和配对链接均使用下方填写的地址。' : host
+        ? '在手机浏览器打开此 .local 地址，输入 6 位配对码。授权保存在此域名下，电脑更换 IP 后仍可访问。'
+        : '在手机浏览器打开此地址，输入 6 位配对码后可收藏此页。'}</p>
       <div className="token-bar"><input aria-label="手机日常访问地址" type="url" placeholder="http://电脑局域网IP:8000"
-        value={customBase ?? baseLanUrl} onFocus={e => e.target.select()} onChange={e => { setCustomBase(e.target.value); setPairLink(null) }} />
+        value={customBase ?? defaultBase} onFocus={e => e.target.select()} onChange={e => { setCustomBase(e.target.value); setPairLink(null) }} />
         <button className="btn secondary" onClick={async () => {
-          try {
-            const copied = await copyText(dailyAddress())
-            notify(copied ? '已复制手机日常访问地址' : '请选中地址并手动复制',copied ? 'success' : 'error')
-            setDeviceError('')
-          } catch { setDeviceError('请先填写有效的服务根地址') }
+          if (!origin) { setDeviceError('请先填写有效的服务根地址'); return }
+          const copied = await copyText(origin + '/capture')
+          notify(copied ? '已复制手机日常访问地址' : '请选中地址并手动复制',copied ? 'success' : 'error')
+          setDeviceError('')
         }}>复制访问地址</button></div>
+      {origin && <p className="hint">快捷指令上传接口：<code>{origin}/api/capture</code></p>}
     </div>
+    {host && directBase && <div className="pairing-section">
+      <h3>直连 IP 备选</h3>
+      <p className="hint"><code>{directBase}/capture</code>{' '}
+        <button type="button" className="text-button" onClick={() => void copyValue(directBase + '/capture', 'IP 地址')}>复制 IP 地址</button></p>
+      <p className="hint">{directPairing ? '域名无法打开时，可使用设备下方的直连 IP 配对链接。' : ''}
+        使用 IP 配对后请收藏此 IP 地址。切换到 .local 地址时，需在该页输入 6 位配对码。</p>
+    </div>}
     <div className="pairing-section"><h3>添加设备</h3>
-      <p className="hint">在手机上打开日常访问地址，输入 6 位配对码。浏览器授权持续到设备被吊销。</p>
       <form className="token-bar" onSubmit={createDevice}>
         <input aria-label="设备名称" value={deviceName} onChange={e => setDeviceName(e.target.value)} placeholder="设备名称，例如：我的 iPhone" maxLength={120} />
         <button className="btn primary" type="submit" disabled={issuing}>添加设备并生成 6 位配对码</button>
@@ -197,7 +221,7 @@ export function DeviceManager({ notify }: { notify: Notify }) {
                     aria-label={'删除设备记录：' + d.name} onClick={() => void deleteRevoked(d.device_id)}>删除</button>
                 </> : <>
                   <button type="button" className="btn secondary" disabled={issuing} onClick={() => void generateShortCode(d.device_id)}>生成 6 位配对码</button>
-                  <button type="button" className="text-button" onClick={() => void copyPairingLink(d.device_id)}>复制配对链接</button>
+                  <button type="button" className="text-button" onClick={() => void copyPairingLink(d.device_id)}>{pairLabel}</button>
                   <button type="button" className="text-button danger" onClick={() => { setRevokeError(''); setRevoking(d) }}>吊销</button>
                 </>}
               </div>

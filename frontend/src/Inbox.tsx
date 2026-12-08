@@ -18,12 +18,13 @@ async function reception(signal: AbortSignal, sync: Promise<SyncState>): Promise
   const active = devices.devices.filter(device => device.revoked_at === null)
   const paired = active.some(device => device.last_seen_at !== null)
   const url = new URL(desktop.backend_url)
-  if (devices.lan_ips.length === 1) url.hostname = devices.lan_ips[0]
+  const host = (devices.mdns_active && devices.mdns_host) || devices.lan_ips[0]
+  if (host) url.hostname = host
   return {
     ready: paired,
     message: paired ? '局域网接收已开启' : active.length ? '等待手机完成配对' : '尚未配对手机',
     action: paired ? undefined : active.length ? '继续配对' : '配对手机',
-    address: devices.lan_ips.length === 1 ? url.origin + '/capture' : undefined,
+    address: host ? url.origin + '/capture' : undefined,
     stopping: !saved.desktop.listen_lan,
   }
 }

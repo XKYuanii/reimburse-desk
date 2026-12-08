@@ -84,6 +84,36 @@ def test_pairing_and_mobile_workspace_access(server):
         assert len(api.request("GET", "/api/captures").json()) == 1
 
 
+def test_devices_reports_mdns_and_accepts_preexisting_credentials(server, monkeypatch):
+    from backend.infra.mdns import MdnsResponder
+
+    ip = "192.168.1.42"
+    host = "reimburse-desktop.local"
+    monkeypatch.setattr("backend.infra.mdns.mdns_hostname", lambda: host)
+    starts, stops = [], []
+    def start(responder):
+        responder.ip = ip
+        starts.append(responder)
+    monkeypatch.setattr(MdnsResponder, "start", start)
+    monkeypatch.setattr(MdnsResponder, "stop", lambda responder: stops.append(responder))
+    monkeypatch.setattr("backend.infra.service.Service.lan_addresses", staticmethod(lambda: [ip]))
+    for config in [dict(listen_lan=False, start_mdns=True), dict(listen_lan=True, start_mdns=False)]:
+        with server(start_worker=False, **config) as api:
+            state = api.request("GET", "/api/devices").json()
+            assert (state["mdns_active"], state["mdns_host"], state["mdns_ip"]) == (False, None, None)
+    assert starts == stops == []
+    with server(start_worker=False) as api:
+        existing = pair(api)
+    with server(listen_lan=True, start_worker=False) as api:
+        state = api.request("GET", "/api/devices").json()
+        assert (state["mdns_active"], state["mdns_host"], state["mdns_ip"]) == (True, host, ip)
+        assert state["lan_ips"] == [ip] and state["devices"] == [existing["device"]]
+        for address in [ip, host]:
+            assert api.request("GET", "/api/session",
+                               headers={"Host": address, "X-Device-Token": existing["token"]}).status == 204
+    assert len(starts) == 1 and stops == starts
+
+
 def test_delete_revoked_devices_preserves_capture_history(server, tmp_path):
     with server(start_worker=False) as api:
         active, single, batch, extra = (pair(api) for _ in range(4))

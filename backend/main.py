@@ -16,6 +16,7 @@ from .api.routes import router
 from .api.access import DEV_ORIGINS, TAURI_ORIGINS, WorkspaceAccess
 from .infra.themes import ThemeStore
 from .infra.db import MissingRecord
+from .infra.mdns import MdnsResponder
 from .infra.backup import active_workspace, workspace_lease
 from .infra.ocr.llm_vision import transport
 from .infra.settings import EndpointChanged, VirtualEndpointError
@@ -27,7 +28,8 @@ from .infra.worker import RecognitionWorker
 def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
                font_path: Path | None = None, static_dir: Path | None = None,
                instance_token: str | None = None,
-               listen_lan: bool | None = None, start_worker: bool = True, llm_transport=transport, autostart_registry=None) -> FastAPI:
+               listen_lan: bool | None = None, start_mdns: bool | None = None,
+               start_worker: bool = True, llm_transport=transport, autostart_registry=None) -> FastAPI:
     root = Path(__file__).resolve().parents[1]
     static_dir = (static_dir or root / "frontend" / "dist").resolve()
     data_dir = data_directory(data_dir, static_dir=static_dir)
@@ -35,6 +37,7 @@ def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
         font_path = Path(configured)
     service = Service(data_dir, LocalOCR() if ocr is None else ocr, font_path, llm_transport=llm_transport)
     worker = RecognitionWorker(service, lease=lambda: workspace_lease(data_dir))
+    mdns = MdnsResponder() if listen_lan and start_mdns is not False else None
     if start_worker:
         service.set_wake(worker.wake)
 
@@ -65,10 +68,14 @@ def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
             LocalOCR.retain_pool()
             if start_worker:
                 worker.start()
-            _signal_ready()
             try:
+                if mdns:
+                    mdns.start()
+                _signal_ready()
                 yield
             finally:
+                if mdns:
+                    mdns.stop()
                 if start_worker:
                     worker.stop()
                 LocalOCR.release_pool()
@@ -83,6 +90,7 @@ def create_app(data_dir: Path | None = None, *, ocr: OCRProvider | None = None,
     app.state.service = service
     app.state.themes = ThemeStore(data_dir)
     app.state.listen_lan = listen_lan
+    app.state.mdns = mdns
     app.state.worker = worker
     app.state.autostart_registry = autostart_registry
     app.add_middleware(WorkspaceAccess, origins=origins)

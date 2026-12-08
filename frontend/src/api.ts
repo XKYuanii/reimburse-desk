@@ -52,6 +52,9 @@ export interface DeviceRecord {
 export interface DeviceListResponse {
   devices: DeviceRecord[]
   lan_ips: string[]
+  mdns_host: string | null
+  mdns_active: boolean
+  mdns_ip: string | null
 }
 export interface CaptureReceipt {
   capture_id: string

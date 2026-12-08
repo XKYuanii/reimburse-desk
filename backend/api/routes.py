@@ -780,8 +780,11 @@ def export_snapshot(items: list[ExpectedProgress], app: AppService):
 
 
 @router.get("/devices")
-def list_devices(app: AppService):
-    return {"devices": app.list_devices(), "lan_ips": app.lan_addresses()}
+def list_devices(request: Request, app: AppService):
+    responder = request.app.state.mdns
+    ip = responder.ip if responder else None
+    return {"devices": app.list_devices(), "lan_ips": app.lan_addresses(),
+            "mdns_host": responder.host if responder else None, "mdns_active": ip is not None, "mdns_ip": ip}
 
 
 @router.post("/devices", status_code=201)
